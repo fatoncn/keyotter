@@ -80,7 +80,7 @@ ditto dist/NanoKey.app /Applications/NanoKey.app
 open /Applications/NanoKey.app
 ```
 
-再按上面第 3 步建立软链接。升级时先退出 App，删掉旧的 `/Applications/NanoKey.app` 再放入新版本，然后重新打开。
+再按上面第 3 步建立软链接。升级时先退出 App，删掉旧的 `/Applications/NanoKey.app` 再放入新版本，然后重新打开。有新的正式版时，NanoKey 会在屏幕右上角提醒，每 30 天最多一次，不会自动下载或安装。
 
 ### 首次使用
 
@@ -299,7 +299,7 @@ nanokey/
 ├── Sources/
 │   ├── CBSM/                      # 审计令牌相关的系统接口
 │   ├── NanoKeyCore/               # 主密钥封存、授权、进程核验、sops 对接
-│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、快速填密、初始化窗口
+│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、快速填密、初始化窗口、新版本提醒
 │   └── nanokey/                   # 命令行客户端
 ├── Tests/NanoKeyTests/            # 单元测试与真实 sops/age 端到端测试
 ├── scripts/
@@ -335,7 +335,7 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 
 ## 隐私承诺、本地数据与彻底卸载
 
-NanoKey 没有遥测、统计或崩溃上报，自身不发起任何网络请求。
+NanoKey 没有遥测、统计或崩溃上报。唯一的网络请求是检查新版本：App 启动约 10 秒后和此后每 24 小时，匿名读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号；距上次提醒不满 30 天时不请求。离线、限流或请求失败时没有任何提示。命令行工具不联网。
 
 本地数据都在 `~/Library/Application Support/NanoKey/`：
 
@@ -346,12 +346,15 @@ NanoKey 没有遥测、统计或崩溃上报，自身不发起任何网络请求
 - `recent.json`：最近填入的 5 个变量的保险库路径、变量名和时间，不含密钥值。
 - `agent.sock`：App 与命令行通信的套接字。
 
+此外，App 的系统偏好（`UserDefaults`，域 `com.fatoncn.nanokey`）里有一项 `NanoKeyLastUpdatePromptAt`，是上次提醒新版本的时间戳。
+
 **卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单里关闭它。然后退出 NanoKey，再执行：
 
 ```sh
 rm -rf /Applications/NanoKey.app
 rm -f ~/.local/bin/nanokey
 rm -rf ~/Library/Application\ Support/NanoKey
+defaults delete com.fatoncn.nanokey 2>/dev/null || true
 ```
 
 保险库文件不受影响，仍可用恢复码和 `sops` 解密。

@@ -164,6 +164,9 @@ public final class ApprovalQueue: @unchecked Sendable {
         condition.broadcast()
     }
 
+    /// Whether nobody is waiting for a decision or for Touch ID.
+    public var isEmpty: Bool { count == 0 }
+
     var count: Int {
         condition.lock()
         defer { condition.unlock() }
