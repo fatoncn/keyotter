@@ -57,6 +57,7 @@ struct ApprovalView: View {
     let request: ApprovalRequest
     let decide: (ApprovalDecision) -> Void
     @State private var decided = false
+    @State private var showsFullCommand = false
 
     private var isWrite: Bool { request.operation == .write }
 
@@ -66,12 +67,12 @@ struct ApprovalView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     section(isWrite ? "保险库与将写入的键" : "保险库与将注入的变量") {
-                        ForEach(request.vaults, id: \.path) { vault in
+                        ForEach(Array(request.vaults.enumerated()), id: \.offset) { _, vault in
                             code(DisplayText.plain(vault.path))
                             Text(vault.keys.map(DisplayText.plain).joined(separator: "、")).font(.callout.bold())
                         }
                     }
-                    section("将执行的命令") { code(DisplayText.command(request.command)) }
+                    section("将执行的命令") { command }
                     section("工作目录") { code(request.cwd.map(DisplayText.plain) ?? "无法读取") }
                     section("调用进程链（由内向外）") {
                         ForEach(Array(request.chain.enumerated()), id: \.offset) { _, node in process(node) }
@@ -79,7 +80,7 @@ struct ApprovalView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 340)
+            .frame(height: 470)
             Text(sessionNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("拒绝", role: .cancel) { choose(.deny) }.keyboardShortcut(.cancelAction)
@@ -96,7 +97,23 @@ struct ApprovalView: View {
     private var sessionNote: String {
         guard let anchor = request.anchor else { return "没有找到可以安全绑定的会话进程，只能单次允许。" }
         let action = isWrite ? "写入上述保险库的任意键" : "读取上述保险库的全部变量并执行任意命令"
-        return "选择「本会话允许」后，\(DisplayText.plain(anchor.name))(\(anchor.identity.pid)) 及其子进程 2 小时内可以\(action)，不再询问；锁屏即失效。"
+        return "选择「本会话允许」后，\(anchor.label) 及其子进程 2 小时内可以\(action)，不再询问；锁屏即失效。"
+    }
+
+    @ViewBuilder private var command: some View {
+        let full = DisplayText.command(request.command)
+        let short = DisplayText.shortened(full)
+        code(showsFullCommand ? full : short)
+        if full != short {
+            Button(showsFullCommand ? "收起" : "命令过长，显示全文") { showsFullCommand.toggle() }.buttonStyle(.link)
+        }
+        if let typedName = request.typedName {
+            Text(verbatim: "输入的命令名：\(DisplayText.argument(typedName))").font(.caption)
+        }
+        if request.operation == .read {
+            Text(request.pristine ? "纯净环境 (--pristine)" : "继承调用方环境（已剥离注入类环境变量）")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private func choose(_ decision: ApprovalDecision) {
@@ -120,12 +137,12 @@ struct ApprovalView: View {
         let isAnchor = node.identity == request.anchor?.identity
         return VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text("\(DisplayText.plain(node.name)) (\(node.identity.pid))").font(.callout.bold())
+                Text(verbatim: node.label).font(.callout.bold())
                 if isAnchor { Text("会话锚点").font(.caption.bold()).foregroundStyle(.orange) }
             }
             Text(DisplayText.plain(node.path)).font(.caption.monospaced()).foregroundStyle(.secondary)
             if !node.argv.isEmpty {
-                Text(DisplayText.command(node.argv)).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                Text(DisplayText.shortened(DisplayText.command(node.argv))).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
             }
         }
         .padding(6)

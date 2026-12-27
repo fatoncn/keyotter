@@ -5,7 +5,8 @@ import NanoKeyCore
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var service: AgentService!
     private var approvalWindow: ApprovalWindow!
-    private lazy var setupWindow = SetupWindow(service: service)
+    private let clipboard = RecoveryClipboard()
+    private lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -29,7 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeLockEvents()
     }
 
-    func applicationWillTerminate(_ notification: Notification) { service?.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        service?.stop()
+        clipboard.clearIfOwned()
+    }
 
     private func startService() throws {
         let store = KeyStore.standard
@@ -64,8 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func refreshIcon() {
-        let (symbol, label) = switch service.status.state {
+    private func refreshIcon() { showIcon(for: service.status.state) }
+
+    private func showIcon(for state: AgentStatus.State) {
+        let (symbol, label) = switch state {
         case .uninitialized: ("key", "NanoKey：未初始化")
         case .locked: ("lock.fill", "NanoKey：已锁定")
         case .unlocked: ("lock.open.fill", "NanoKey：已解锁")
@@ -78,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let status = service.status
+        showIcon(for: status.state)
         menu.removeAllItems()
         let title = switch status.state {
         case .uninitialized: "未初始化"
@@ -117,7 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func revokeAll() { service.revoke(id: nil) }
-    @objc private func lockNow() { service.lockNow() }
+    @objc private func lockNow() {
+        service.lockNow()
+        clipboard.clearIfOwned()
+    }
 
     /// Never visible for a menu-bar app, but without it ⌘V does nothing in text fields.
     private static func editMenu() -> NSMenu {

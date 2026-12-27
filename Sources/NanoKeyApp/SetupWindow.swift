@@ -2,21 +2,56 @@ import AppKit
 import NanoKeyCore
 import SwiftUI
 
+/// Puts the recovery code on the clipboard briefly, and removes it only while it is still ours.
 @MainActor
-final class SetupWindow {
+final class RecoveryClipboard {
+    private let pasteboard: NSPasteboard
+    private var ownedChange: Int?
+
+    init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
+
+    func copy(_ code: String, lifetime: TimeInterval = 60) {
+        pasteboard.clearContents()
+        pasteboard.setString(code, forType: .string)
+        // Ask clipboard managers not to record it.
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            pasteboard.setString("", forType: NSPasteboard.PasteboardType(marker))
+        }
+        let change = pasteboard.changeCount
+        ownedChange = change
+        DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) { [weak self] in
+            if self?.ownedChange == change { self?.clearIfOwned() }
+        }
+    }
+
+    func clearIfOwned() {
+        if let ownedChange, pasteboard.changeCount == ownedChange { pasteboard.clearContents() }
+        ownedChange = nil
+    }
+}
+
+@MainActor
+final class SetupWindow: NSObject, NSWindowDelegate {
     enum Mode { case generate, importCode }
     private let service: AgentService
+    private let clipboard: RecoveryClipboard
     private var window: NSWindow?
 
-    init(service: AgentService) { self.service = service }
+    init(service: AgentService, clipboard: RecoveryClipboard) {
+        self.service = service
+        self.clipboard = clipboard
+    }
+
+    func windowWillClose(_ notification: Notification) { window = nil }
 
     func show(_ mode: Mode) {
         window?.close()
-        let view = SetupView(mode: mode, service: service) { [weak self] in self?.window?.close() }
+        let view = SetupView(mode: mode, service: service, clipboard: clipboard) { [weak self] in self?.window?.close() }
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
         window.styleMask = [.titled, .closable]
         window.title = mode == .generate ? "初始化 NanoKey" : "导入恢复码"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         // Keeps the recovery code out of screenshots and screen recordings.
         window.sharingType = .none
         window.center()
@@ -29,6 +64,7 @@ final class SetupWindow {
 struct SetupView: View {
     let mode: SetupWindow.Mode
     let service: AgentService
+    let clipboard: RecoveryClipboard
     let close: () -> Void
     @State private var input = ""
     @State private var recoveryCode: String?
@@ -43,7 +79,7 @@ struct SetupView: View {
                 Text(recoveryCode).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     .padding(10).background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 6))
                 HStack {
-                    Button("复制（60 秒后清除）") { copyBriefly(recoveryCode) }
+                    Button("复制（60 秒后清除）") { clipboard.copy(recoveryCode) }
                     Spacer()
                     Button("我已保存") { close() }
                 }
@@ -78,25 +114,15 @@ struct SetupView: View {
                 try service.initialize(with: secret)
                 recoveryCode = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
             case .importCode:
-                try service.initialize(with: SopsAdapter.masterKey(in: Data(input.utf8)))
+                var data = Data(input.utf8)
+                defer { data.wipe() }
+                try service.initialize(with: SopsAdapter.masterKey(in: data))
                 input = ""
                 finished = true
             }
             error = nil
         } catch {
             self.error = error.localizedDescription
-        }
-    }
-
-    private func copyBriefly(_ code: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(code, forType: .string)
-        // Asks clipboard managers not to record it.
-        pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        let change = pasteboard.changeCount
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-            if pasteboard.changeCount == change { pasteboard.clearContents() }
         }
     }
 }
