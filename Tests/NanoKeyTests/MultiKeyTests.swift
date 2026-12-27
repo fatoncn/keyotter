@@ -477,7 +477,17 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
                 XCTAssertTrue(output.stderr.contains("set 必须用 -v <密钥库>") && output.stderr.hasSuffix("可选的密钥库：default、work\n"), output.stderr)
             }
         }
-        XCTAssertEqual(try cli("set", "--file", "a.yaml", "-p", "web", "-e", "dev", "ONE").status, 2, "still a mistake in the arguments")
+        // A mistake in the arguments comes first, above all a secret among them: adding -v would only repeat it.
+        for (arguments, part) in [
+            ([], "缺少键名"), (["ONE", "secretval"], "秘密不能通过命令行参数传入"), (["--scope", "bogus", "ONE"], "--scope 只能是"),
+            (["--unknown", "ONE"], "缺少键名"), (["ONE", "--unknown"], "无法识别的参数"), (["--key"], "--key 缺少取值"),
+            (["--file", "a.yaml", "ONE"], "二选一")
+        ] {
+            let output = try start(Self.cliPath, ["set", "-p", "web", "-e", "dev"] + arguments, input: "x")()
+            XCTAssertEqual(output.status, 2, "\(arguments)")
+            XCTAssertTrue(output.stderr.split(separator: "\n")[0].contains(part), output.stderr)
+            XCTAssertFalse(output.stderr.contains("secretval"))
+        }
         XCTAssertEqual(try snapshot(), before)
         for path in [personal, work] {
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: path), ["web"], "nothing is created, not even a directory")

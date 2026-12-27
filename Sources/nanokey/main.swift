@@ -99,19 +99,14 @@ struct Options {
         }
     }
 
-    /// Exactly one vault: `--file`, or project and environment. Reading may fall back to the vault directory around
-    /// the working directory or the default one; writing may not, as soon as there is more than one place to write to.
-    mutating func vault(forWriting: Bool = false) throws -> (path: String, isProject: Bool) {
-        let directory = try directory()
-        let (file, project) = (try value("--file"), try project())
-        guard (file == nil) != (project == nil) else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
-        if forWriting, !directory.isExplicit, file.map(KeyStore.isFileSystemPath) != true {
-            try KeyStore.standard.requireOnlyOneDestination()
+    /// Exactly one vault: `--file`, or project and environment. Only reads the arguments; `resolve` looks it up.
+    mutating func vault() throws -> VaultArgument {
+        let name = try value("--vault", short: "-v")
+        switch (try value("--file"), try project()) {
+        case (let file?, nil): return VaultArgument(vaultName: name, target: .file(file))
+        case (nil, let project?): return VaultArgument(vaultName: name, target: .project(project.name, environment: project.environment))
+        default: throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一")
         }
-        if let project {
-            return (try KeyStore.standard.vaultPath(project: project.name, environment: project.environment, in: directory.vault), true)
-        }
-        return (try Self.path(for: file ?? "", in: directory), false)
     }
 
     /// Resolves `--file`. A full path needs no `-v`, but must not contradict it.
@@ -151,6 +146,29 @@ struct Options {
     /// Does not echo the leftovers: one of them could be a secret typed by mistake.
     func finish() throws {
         guard arguments.isEmpty else { throw UsageError(message: "有多余或无法识别的参数（秘密不能通过命令行参数传入）") }
+    }
+}
+
+/// A vault as named on the command line. Resolve it after `Options.finish()`, so that a mistake in the arguments,
+/// such as a secret typed among them, is reported as one, whatever the state of the vault directories.
+struct VaultArgument {
+    enum Target { case file(String), project(String, environment: String) }
+    let vaultName: String?
+    let target: Target
+
+    /// Reading may fall back to the vault directory around the working directory or the default one; writing may
+    /// not, as soon as there is more than one place to write to.
+    func resolve(forWriting: Bool = false) throws -> (path: String, isProject: Bool) {
+        let store = KeyStore.standard
+        if forWriting, vaultName == nil {
+            if case .file(let file) = target, KeyStore.isFileSystemPath(file) {} else { try store.requireOnlyOneDestination() }
+        }
+        let vault = try store.selectedVault(vaultName)
+        switch target {
+        case .file(let file): return (try Options.path(for: file, in: (vault, vaultName != nil)), false)
+        case .project(let name, let environment):
+            return (try store.vaultPath(project: name, environment: environment, in: vault), true)
+        }
     }
 }
 
@@ -244,11 +262,12 @@ func showRecipient(_ options: inout Options) throws {
 }
 
 func setValue(_ options: inout Options) throws {
-    let (file, isProject) = try options.vault(forWriting: true)
+    let vault = try options.vault()
     let hints = try options.hints()
     let requested = try options.value("--key")
     let key = try options.positional("键名")
     try options.finish()
+    let (file, isProject) = try vault.resolve(forWriting: true)
     let directory = (file as NSString).deletingLastPathComponent
     if !isProject, access(directory, F_OK) != 0 {
         throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
@@ -422,9 +441,9 @@ func main(_ arguments: [String]) throws {
     case "config": try configure(&options)
     case "list": try listVaults(&options)
     case "keys":
-        let path = try options.vault().path
+        let vault = try options.vault()
         try options.finish()
-        try VaultFile(path: path).keys.forEach { print(DisplayText.plain($0)) }
+        try VaultFile(path: vault.resolve().path).keys.forEach { print(DisplayText.plain($0)) }
     case "set": try setValue(&options)
     case "run": try run(&options, command: split.command)
     case "revoke":
