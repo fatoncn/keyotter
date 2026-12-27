@@ -528,7 +528,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         try addKey("work")
         let unbound = try cli("set", "-p", "web", "-e", "dev", "ONE", input: "x")
         XCTAssertEqual(unbound.status, 1)
-        XCTAssertTrue(unbound.stderr.contains("可选的密钥库：default；主密钥 work 还没有绑定密钥库"), unbound.stderr)
+        XCTAssertTrue(unbound.stderr.contains("可选的密钥库：default；主密钥 work 还没有绑定密钥库，可用 nanokey config --bind-vault work --vault-dir <目录> 绑定\n"), unbound.stderr)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: personal), [])
         XCTAssertEqual(try cli("set", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "x").stderr, "")
 
@@ -537,7 +537,10 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         for target in [["-p", "web", "-e", "dev"], ["--file", "new.yaml", "--key", "work"]] {
             let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: "x", directory: personal)()
             XCTAssertEqual(output.status, 1)
-            XCTAssertTrue(output.stderr.contains("可选的密钥库：无；主密钥 default、work 还没有绑定"), output.stderr)
+            XCTAssertTrue(output.stderr.hasSuffix(
+                "可选的密钥库：无；主密钥 default 还没有绑定密钥库，可用 nanokey config --vault-dir <目录> 绑定"
+                    + "；主密钥 work 还没有绑定密钥库，可用 nanokey config --bind-vault work --vault-dir <目录> 绑定\n"
+            ), output.stderr)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/new.yaml"))
 

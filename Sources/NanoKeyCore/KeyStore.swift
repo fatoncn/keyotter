@@ -280,8 +280,9 @@ public struct KeyStore: Sendable {
         guard vaults.count > 1 || keys.count > 1 else { return }
         let names = vaults.isEmpty ? "无" : vaults.map(\.name).joined(separator: "、")
         // Otherwise the vaults on offer would look like the only choice.
-        let unbound = keys.filter { key in !vaults.contains { $0.key == key } }
-        let note = unbound.isEmpty ? "" : "；主密钥 \(unbound.joined(separator: "、")) 还没有绑定密钥库，可用 nanokey config --bind-vault 绑定"
+        let note = keys.filter { key in !vaults.contains { $0.key == key } }.map {
+            "；主密钥 \($0) 还没有绑定密钥库，可用 nanokey config \($0 == Self.defaultName ? "" : "--bind-vault \($0) ")--vault-dir <目录> 绑定"
+        }.joined()
         throw NanoKeyError("本机有多个密钥库或多把主密钥，set 必须用 -v <密钥库> 指明写到哪里，或用 /、~/、./、../ 开头的 --file 路径。可选的密钥库：\(names)\(note)")
     }
 

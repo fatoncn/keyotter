@@ -181,7 +181,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
 - Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
-- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`. With several vault directories, add `-v <directory>`; if unsure which one, ask the user first.
+- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
 
 ### 4. Choosing a scope

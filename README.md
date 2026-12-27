@@ -209,7 +209,7 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 - 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
 - 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
 - 退出码 1 且 stderr 以 `nanokey: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
-- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`；有多个密钥库时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
+- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`；有多个密钥库或多把主密钥时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
 ```
 
 ### 4. 四档授权范围怎么选
@@ -260,7 +260,7 @@ unset SOPS_AGE_KEY
 | `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
 | `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
 | `nanokey keys -p webapp -e dev` | 列出变量名，不解密 | 否 |
-| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。多个密钥库时必须加 `-v <密钥库>` | 更新已有文件时 |
+| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时 |
 | `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时 |
 | `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
 | `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
