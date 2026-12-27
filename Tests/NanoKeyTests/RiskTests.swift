@@ -407,6 +407,41 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(service.status.grants.count, 0, "wiped, not only ignored")
     }
 
+    /// `prod/eu/alias.yaml` is as much production as a link called `prod.yaml`, at any depth.
+    func testLinksBelowAProductionDirectoryAreAsset() throws {
+        try startService(deciding: .allow(.host, .sevenDays))
+        let recipient = try store.key(named: "default").recipient
+        try createVault(personal + "/dev.yaml", for: recipient)
+        try createVault(personal + "/prod/eu/real.yaml", for: recipient)
+        try makeDirectory(personal + "/shared")
+        for (target, link) in [("../../dev.yaml", "prod/eu/alias.yaml"), ("dev.yaml", "prod-link.yaml"), ("../dev.yaml", "shared/alias.yaml")] {
+            XCTAssertEqual(symlink(target, personal + "/" + link), 0)
+        }
+        XCTAssertEqual(symlink("prod", personal + "/live"), 0)
+        XCTAssertEqual(try VaultFile(path: personal + "/live/eu/alias.yaml").requestedPath, personal + "/prod/eu/alias.yaml")
+        XCTAssertEqual(try VaultFile(path: personal + "/live/eu/alias.yaml").path, personal + "/dev.yaml")
+
+        XCTAssertEqual(try read("dev.yaml").stdout, "v\n")
+        service.lockForScreenSleep()
+        XCTAssertEqual(try read("shared/alias.yaml").stdout, "v\n")
+        XCTAssertEqual(prompts, 1)
+        decide(.deny)
+        let links = ["prod/eu/alias.yaml", "live/eu/alias.yaml", "prod-link.yaml"]
+        for (index, link) in links.enumerated() {
+            XCTAssertEqual(try read(link).status, 1, link)
+            XCTAssertEqual(prompts, index + 2, link)
+            XCTAssertEqual(presented.values.last?.risk, .asset, link)
+            XCTAssertEqual(try cli("keys", "--file", link).stdout, "ONE [asset]\n", link)
+        }
+        XCTAssertEqual(try read(personal + "/prod/eu/alias.yaml").status, 1, "an absolute path")
+        XCTAssertEqual(try read("dev.yaml").stdout, "v\n", "the grant itself is still good")
+        XCTAssertEqual(prompts, links.count + 2)
+        let levels = try service.quickFillIndex().entries.map { "\($0.vaultRelativePath) \($0.risk)" }
+        XCTAssertEqual(levels.sorted(), [
+            "dev.yaml standard", "prod-link.yaml asset", "prod/eu/alias.yaml asset", "prod/eu/real.yaml asset", "shared/alias.yaml standard"
+        ])
+    }
+
     func testDamagedSettingsStopEverything() throws {
         try startService(deciding: .allow(.host, .sevenDays))
         try createVault(personal + "/a.yaml", for: store.key(named: "default").recipient)

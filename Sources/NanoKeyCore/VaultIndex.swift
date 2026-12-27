@@ -71,7 +71,7 @@ public struct VaultIndex: Sendable {
             let policy = try RiskPolicy.load(from: directory).policy
             for relative in paths {
                 guard let vault = try? VaultFile(path: binding.path + "/" + relative) else { continue }
-                let risk = FileRisk(path: vault.path, tier: vault.tier, directory: directory, policy: policy)
+                let risk = FileRisk(path: vault.path, tier: vault.tier(in: directory), directory: directory, policy: policy)
                 entries += vault.keys.map {
                     VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),

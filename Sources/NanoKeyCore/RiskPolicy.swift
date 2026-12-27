@@ -133,7 +133,9 @@ public struct FileRisk: Sendable {
     public let isConfigurable: Bool
 
     public init(_ vault: VaultFile, config: NanoKeyConfig) throws {
-        try self.init(path: vault.path, tier: vault.tier, config: config)
+        // A link may be in another vault directory than the file it leads to.
+        let directory = config.vault(containing: vault.requestedPath).map { canonicalPath($0.path) ?? $0.path }
+        try self.init(path: vault.path, tier: vault.tier(in: directory), config: config)
     }
 
     /// For a vault that may not exist yet.
