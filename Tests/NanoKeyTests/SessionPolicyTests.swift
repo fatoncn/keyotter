@@ -130,9 +130,16 @@ final class SessionPolicyTests: XCTestCase {
         let project = { CallerContext.projectDirectory($0, home: "/Users/demo") }
         for shared in [
             nil, "", "/", "/Users", "/Users/demo", "/tmp", "/private/tmp", "/var", "/private/var", "/private/var/tmp",
-            "/private/var/folders", "/opt/homebrew", "relative/a/b/c"
+            "/private/var/folders", "/opt/homebrew", "relative/a/b/c",
+            "/private/var/folders/ab", "/private/var/folders/ab/cdef", "/private/var/folders/ab/cdef/T",
+            "/private/var/folders/ab/cdef/C", "/var/folders/ab/cdef/T", "/Users/demo/Desktop", "/Users/demo/Library",
+            "/Users/demo/Documents", "/Users/demo/Downloads", "/Users/demo/Downloads/unpacked/x", "/Users/demo/Public/x",
+            "/Users/demo/Library/Caches", "/Users/demo/Library/Caches/x/y"
         ] { XCTAssertNil(project(shared), shared ?? "nil") }
-        for specific in ["/Users/demo/web", "/private/tmp/web", "/Volumes/Work/web"] { XCTAssertEqual(project(specific), specific) }
+        for specific in [
+            "/Users/demo/web", "/private/tmp/web", "/private/tmp/nk-abc/web", "/Volumes/Work/web", "/Users/demo/Documents/web",
+            "/Users/demo/Desktop/web", "/Users/demo/Downloads2", "/private/var/folders/ab/cdef/T/web"
+        ] { XCTAssertEqual(project(specific), specific) }
         XCTAssertNil(CallerContext.projectDirectory("/Network/Users/all", home: "/Network/Users/all/demo"))
     }
 

@@ -185,11 +185,20 @@ public struct CallerContext: Sendable {
         session = Set(SessionAnchor.session(of: chain).map(\.identity))
     }
 
-    /// Nil for directories that unrelated work shares: system and temporary ones, the home directory and its parents.
+    /// Nil for directories that unrelated work shares: system and temporary ones, the home directory and its
+    /// parents, and the folders in it where files from everywhere end up.
     static func projectDirectory(_ cwd: String?, home: String) -> String? {
         guard let cwd, cwd.hasPrefix("/") else { return nil }
-        let shared = ["/private/var/tmp", "/private/var/folders", home]
-        guard cwd.split(separator: "/").count >= 3, !shared.contains(cwd), !DisplayText.isPath(home, inside: cwd) else { return nil }
+        let depth = cwd.split(separator: "/").count
+        guard depth >= 3, cwd != "/private/var/tmp", !DisplayText.isPath(home, inside: cwd) else { return nil }
+        // Every user's `$TMPDIR` is /private/var/folders/xx/yyyy/T.
+        let isTemporary = ["/private/var/folders", "/var/folders"].contains { DisplayText.isPath(cwd, inside: $0) }
+        guard !isTemporary || depth > 6 else { return nil }
+        if home.hasPrefix("/") {
+            guard !["/Desktop", "/Library", "/Documents"].contains(where: { cwd == home + $0 }),
+                  !["/Downloads", "/Library/Caches", "/Public"].contains(where: { DisplayText.isPath(cwd, inside: home + $0) })
+            else { return nil }
+        }
         return cwd
     }
 
