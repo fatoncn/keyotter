@@ -153,12 +153,13 @@ public enum SopsKeyParser {
 
     // MARK: YAML
 
-    /// One `key: value` of a block mapping, after `- ` when it starts a list item.
+    /// One `key: value` of a block mapping, after `- ` when it starts a list item, or a `-` alone on its line.
     private struct Node {
         /// Where the dash is, when there is one.
         let item: Int?
         let column: Int
-        let key: String
+        /// nil after a `-` alone; the lines below it hold the item.
+        let key: String?
         let value: String
     }
 
@@ -247,11 +248,12 @@ public enum SopsKeyParser {
         var column = indentation(line)
         var body = line.dropFirst(column)
         var item: Int?
-        if body.hasPrefix("- ") {
+        if body == "-" || body.hasPrefix("- ") {
             item = column
             let spaces = body.dropFirst().prefix { $0 == " " }.count
             column += 1 + spaces
             body = body.dropFirst(1 + spaces)
+            if body.isEmpty || body.first == "#" { return Node(item: item, column: column, key: nil, value: "") }
         }
         guard let (key, value) = try? yamlPair(String(body)) else { return nil }
         return Node(item: item, column: column, key: key, value: value)
@@ -277,11 +279,12 @@ public enum SopsKeyParser {
             } else {
                 while let last = path.last, last.column >= node.column { path.removeLast() }
             }
+            guard let key = node.key else { continue }
             let isInRecipient = lists.contains(path.map(\.step))
-            path.append((node.column, .key(node.key)))
+            path.append((node.column, .key(key)))
             guard isInRecipient, let last = items.indices.last else { continue }
             let value = scalar(node.value)
-            switch node.key {
+            switch key {
             case "enc":
                 guard !items[last].encrypted else { throw duplicateMetadata }
                 items[last].encrypted = !value.isEmpty

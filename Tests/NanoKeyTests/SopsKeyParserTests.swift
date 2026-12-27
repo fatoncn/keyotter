@@ -129,6 +129,17 @@ final class SopsKeyParserTests: XCTestCase {
         XCTAssertEqual(try read("sops:\n    age:\n        - enc: x\n          recipient: age1a\n---\nB: ENC[y]\nsops:\n    age:\n        - enc: x\n          recipient: age1b\n"), ["age1a"], "sops uses the first document")
     }
 
+    /// Other tools write lists this way, and sops reads them.
+    func testYAMLListItemsMayStartOnTheNextLine() throws {
+        let read = { (metadata: String) in try self.recipients("A: ENC[x]\nsops:\n" + metadata, .yaml) }
+        for dash in ["-", "- ", "-   # note", "- # a: b"] {
+            XCTAssertEqual(try read("    age:\n        \(dash)\n          enc: |\n            -\n            recipient: age1fake\n          recipient: age1a\n        \(dash)\n            recipient: age1b\n            enc: x\n    mac: m\n"), ["age1a", "age1b"], dash)
+            XCTAssertEqual(try read("  age:\n  \(dash)\n    enc: x\n    recipient: age1a\n  mac: m\n"), ["age1a"], dash)
+            XCTAssertEqual(try read("    key_groups:\n        \(dash)\n          age:\n            \(dash)\n              enc: x\n              recipient: age1a\n"), ["age1a"], dash)
+            XCTAssertEqual(try read("    age:\n        - enc: x\n        \(dash)\n          recipient: age1fake\n"), [], dash)
+        }
+    }
+
     /// Keys that spell out the path of a list item once made the parser read past the end of an array.
     func testYAMLKeysAreNotMistakenForListItems() throws {
         let read = { (metadata: String) in try self.recipients("A: ENC[x]\nsops:\n" + metadata, .yaml) }

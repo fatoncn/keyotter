@@ -509,6 +509,18 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(service.status.keys.map(\.name), ["default", "work"])
     }
 
+    func testVaultReformattedByAnotherToolStillOpens() throws {
+        try startService(deciding: .once)
+        let path = work + "/a.yaml"
+        try createVault(path, for: workKey)
+        let written = try String(contentsOfFile: path, encoding: .utf8)
+        let changed = written.replacingOccurrences(of: "- enc: |", with: "-\n          enc: |")
+        XCTAssertNotEqual(changed, written)
+        try changed.write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try recipients(path), [workKey])
+        XCTAssertEqual(try read("--file", path).stdout, "v\n")
+    }
+
     /// sops does not protect the recipient's text, so it can promise a key that does not fit.
     func testForgedRecipientIsExplained() throws {
         try startService(deciding: .once)
