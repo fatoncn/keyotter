@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import XCTest
 @testable import NanoKeyApp
@@ -75,10 +76,12 @@ final class MenuTests: XCTestCase {
 
     private func fill(
         _ state: AgentStatus.State = .locked, grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
-        startsAtLogin: Bool = false, delegate: AppDelegate? = nil
+        hotKey: HotKeyManager.State = .active, startsAtLogin: Bool = false, delegate: AppDelegate? = nil
     ) {
         let status = AgentStatus(state: state, recipient: state == .uninitialized ? nil : "age1demo", grants: grants)
-        (delegate ?? AppDelegate()).fill(menu, for: status, config: config, startsAtLogin: startsAtLogin, version: "NanoKey v9.9.9")
+        (delegate ?? AppDelegate()).fill(
+            menu, for: status, config: config, hotKey: hotKey, startsAtLogin: startsAtLogin, version: "NanoKey v9.9.9"
+        )
     }
 
     private func titles(_ menu: NSMenu) -> [String] { menu.items.filter { !$0.isSeparatorItem }.map(\.title) }
@@ -91,19 +94,21 @@ final class MenuTests: XCTestCase {
 
     private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
 
-    private let preferences = ["默认密钥库：未设置", "免弹授权时长", "默认预选范围", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"]
+    private let preferences = [
+        "默认密钥库：未设置", "免弹授权时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"
+    ]
 
     func testStructureInEveryState() throws {
         fill(.uninitialized)
         XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…"] + preferences)
         fill(.locked)
-        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "复制公钥（age1…）"] + preferences)
+        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "复制公钥（age1…）"] + preferences)
 
         var config = NanoKeyConfig()
         config.defaultVaultDir = "/Users/demo/vaults"
         fill(.unlocked, grants: [grant], config: config)
-        XCTAssertEqual(Array(titles(menu).prefix(5)), [
-            "免弹授权中（1 条）", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟", "收回全部免弹授权（清内存）",
+        XCTAssertEqual(Array(titles(menu).prefix(6)), [
+            "免弹授权中（1 条）", "快速填密…", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟", "收回全部免弹授权（清内存）",
             "复制公钥（age1…）", "默认密钥库：\(DisplayText.path("/Users/demo/vaults"))"
         ])
         XCTAssertEqual(try item("收回").keyEquivalent, "l")
@@ -145,6 +150,25 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(try item("登录时自动启动").state, .on)
     }
 
+    func testQuickFillItemShowsTheStateOfTheHotKey() throws {
+        fill()
+        XCTAssertEqual(try item("快速填密…").keyEquivalent, "k")
+        XCTAssertEqual(try item("快速填密…").keyEquivalentModifierMask, [.option, .command])
+        XCTAssertEqual(try item("启用全局快捷键").state, .on)
+
+        fill(hotKey: .conflict)
+        XCTAssertEqual(try item("快速填密…").title, "快速填密…（快捷键被占用）")
+        XCTAssertEqual(try item("快速填密…").keyEquivalent, "")
+        XCTAssertTrue(try item("快速填密…").isEnabled, "the menu still opens the panel")
+
+        var config = NanoKeyConfig()
+        config.quickFillHotKeyEnabled = false
+        fill(config: config, hotKey: .off)
+        XCTAssertEqual(try item("快速填密…").title, "快速填密…")
+        XCTAssertEqual(try item("快速填密…").keyEquivalent, "")
+        XCTAssertEqual(try item("启用全局快捷键").state, .off)
+    }
+
     func testItemsDoWhatTheySay() throws {
         var template = Array("/private/tmp/nk-XXXXXX".utf8CString)
         let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
@@ -154,7 +178,9 @@ final class MenuTests: XCTestCase {
         let service = AgentService(store: store, sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false })
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+        let hotKey = HotKeyManager(keyCode: kVK_F19, modifiers: controlKey | optionKey | shiftKey | cmdKey)
+        defer { hotKey.setEnabled(false) }
+        let delegate = AppDelegate(service: service, pasteboard: pasteboard, hotKey: hotKey)
         let perform = { (item: NSMenuItem) in
             _ = (item.target as? NSObject)?.perform(try XCTUnwrap(item.action), with: item)
             self.fill(config: service.config, delegate: delegate)
@@ -170,6 +196,12 @@ final class MenuTests: XCTestCase {
         try perform(item("仅本次", in: submenu("默认预选范围")))
         XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
         XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory, "other preferences stay")
+        try perform(item("启用全局快捷键"))
+        XCTAssertFalse(try store.loadConfig().usesQuickFillHotKey)
+        XCTAssertEqual(hotKey.state, .off)
+        try perform(item("启用全局快捷键"))
+        XCTAssertTrue(try store.loadConfig().usesQuickFillHotKey)
+        XCTAssertNotEqual(hotKey.state, .off, "takes effect without a restart")
         try perform(item("清除", in: submenu("默认密钥库")))
         XCTAssertNil(try store.loadConfig().defaultVaultDir)
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)

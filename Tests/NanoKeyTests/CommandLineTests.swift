@@ -218,6 +218,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertNil(old.defaultScope)
         XCTAssertEqual(old.grantDuration, .twoHours)
         XCTAssertEqual(old.preselectedScope, .session)
+        XCTAssertTrue(old.usesQuickFillHotKey)
 
         // Changing one preference keeps the directory, even one that is not mounted right now.
         XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 0)
@@ -230,13 +231,14 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             #"{"defaultVaultDir":"/v","grantDurationSeconds":999999,"defaultScope":"host"}"#,
             #"{"defaultVaultDir":"/v","grantDurationSeconds":-1,"defaultScope":"project"}"#,
             #"{"defaultVaultDir":"/v","grantDurationSeconds":"8h","defaultScope":"forever"}"#,
-            #"{"defaultVaultDir":"/v","grantDurationSeconds":null,"defaultScope":7,"later":true}"#
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":null,"defaultScope":7,"quickFillHotKeyEnabled":"no","later":true}"#
         ] {
             try writeConfig(json)
             let config = try KeyStore(directory: directory).loadConfig()
             XCTAssertEqual(config.defaultVaultDir, "/v", json)
             XCTAssertEqual(config.grantDuration, .twoHours, json)
             XCTAssertEqual(config.preselectedScope, .session, json)
+            XCTAssertTrue(config.usesQuickFillHotKey, json)
         }
     }
 

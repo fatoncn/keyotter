@@ -11,7 +11,7 @@ Repository engineering constraints for **NanoKey**.
 ## Security Hard Rules
 
 - Never invoke `/usr/bin/security` and never read or write the login keychain.
-- Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. The only place decrypted values may land is the environment of the command the user approved.
+- Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. Decrypted values may land in two places only: the environment of the command the user approved, and, for a quick fill confirmed with Touch ID, the clipboard through `SecureClipboard`.
 - Every identity decision uses kernel-provided facts (`LOCAL_PEERTOKEN`, `libproc`, `sysctl`), never values claimed by the client.
 - A session grant must never extend to a multi-session host (terminal emulator, multiplexer, IDE, agent orchestrator). Only the `project` and `host` scopes may cross sessions, only when the user confirms them in the approval window (enforced by the agent), and `host` never for a production vault.
 
@@ -22,4 +22,4 @@ Repository engineering constraints for **NanoKey**.
 ## Verification
 
 - Every code change must pass `swift build` and `swift test`; changes to packaging must also pass `./scripts/build-app.sh`.
-- `swift test` must never trigger a real Touch ID prompt or a blocking GUI window, and must only touch temporary directories.
+- `swift test` must never trigger a real Touch ID prompt or a blocking GUI window, send keystrokes or touch the general clipboard, and must only touch temporary directories.
