@@ -276,7 +276,7 @@ final class QuickFillModel: ObservableObject {
         case .loading: break
         case .failure(let message): hint = message
         case .index(let index, _) where index.vaultNames.isEmpty:
-            hint = "还没有设置默认密钥库目录。\n请在 NanoKey 菜单栏的「默认密钥库」里选择。"
+            hint = "还没有设置默认密钥库目录。\n请在 NanoKey 菜单栏的「密钥与密钥库 → 选择默认密钥库目录…」里选择。"
         case .index(let index, _) where index.entries.isEmpty:
             hint = "密钥库里还没有密钥。\n可以用 nanokey set 添加。"
         case .index(let index, let recent):

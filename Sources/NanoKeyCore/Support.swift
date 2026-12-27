@@ -129,6 +129,7 @@ public enum DisplayText {
 
     /// Drops the middle of a long name, because both ends tell names apart.
     static func shortened(_ text: String, to limit: Int) -> String {
+        guard limit > 0 else { return "" }
         guard text.count > limit else { return text }
         return "\(text.prefix(limit / 2))…\(text.suffix(limit - limit / 2 - 1))"
     }

@@ -276,6 +276,17 @@ final class ApprovalSummaryTests: XCTestCase {
         }
     }
 
+    func testShorteningToAlmostNothingIsSafe() {
+        for limit in [Int.min, -1, 0] { XCTAssertEqual(DisplayText.shortened("hello", to: limit), "") }
+        XCTAssertEqual(DisplayText.shortened("", to: 0), "")
+        for (limit, expected) in [(1, "…"), (2, "h…"), (3, "h…o"), (4, "he…o"), (5, "hello")] {
+            XCTAssertEqual(DisplayText.shortened("hello", to: limit), expected)
+        }
+        // No room is left for the names: they go, and the rest stays readable.
+        let endless = grant([String(repeating: "K", count: 20)], operation: .write, secondsLeft: .max, isMixed: true, risk: .asset)
+        XCTAssertEqual(endless.compactSummary(in: []), " · 写入  [KKKKKKKKKKKK…] · 资产类 · 最长剩 \(Int.max / 86400) 天")
+    }
+
     func testReasonIsSanitised() throws {
         XCTAssertNil(RequestHints(reason: " \n ").reason)
         XCTAssertEqual(RequestHints(reason: "a\u{202E}b").reason, "a\\u{202e}b")

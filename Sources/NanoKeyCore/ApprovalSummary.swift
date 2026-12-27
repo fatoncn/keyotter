@@ -182,7 +182,7 @@ extension AgentStatus.Grant {
         }
         let end = "\(variables)\(riskNote) · \(timeNote) \(timeLeft.split(separator: " ").prefix(2).joined(separator: " "))"
         let vault = vaultLabel(in: bindings)
-        let room = Self.compactLimit - " · \(action)\(end)".count
+        let room = max(0, Self.compactLimit - " · \(action)\(end)".count)
         let labelRoom = min(label.count, max(room - vault.count, room * 2 / 5))
         return "\(DisplayText.shortened(label, to: labelRoom)) · \(action)\(DisplayText.shortened(vault, to: room - labelRoom))\(end)"
     }
