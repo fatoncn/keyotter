@@ -475,7 +475,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(service.status.grants.map(\.keyName), ["default", "work"])
 
         let status = try cli("status").stdout
-        XCTAssertTrue(status.contains("主密钥 work：\(workKey) · 已在内存解锁\n"), status)
+        XCTAssertTrue(status.contains("主密钥 work：\(DisplayText.recipient(workKey)) · 已在内存解锁\n"), status)
         XCTAssertTrue(status.contains("密钥库 work：\(work) · 主密钥 work\n"), status)
         XCTAssertTrue(status.contains("work · web / dev [ONE]") && status.contains("密钥库 work · 主密钥 work · PID"), status)
 
