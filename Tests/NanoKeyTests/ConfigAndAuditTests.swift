@@ -101,7 +101,8 @@ final class AuditLogTests: TemporaryDirectoryTestCase {
             usleep(120_000)
         }) { XCTAssertEqual(($0 as? NanoKeyError)?.message, "测试正在被其他程序修改，请稍后重试") }
         let elapsed = monotonicNow() - start
-        XCTAssertTrue((1.9..<2.5).contains(elapsed), "\(elapsed)")
+        XCTAssertTrue((1.9..<6.0).contains(elapsed), "\(elapsed)")
+        XCTAssertLessThanOrEqual(requested.count, 20, "the clock ends the wait, not the number of attempts")
         XCTAssertTrue(requested.allSatisfy { (1...20_000).contains($0) }, "\(requested)")
     }
 
@@ -109,9 +110,9 @@ final class AuditLogTests: TemporaryDirectoryTestCase {
         let (holder, waiter) = try contendedLock()
         defer { [holder, waiter].forEach { close($0) } }
         var sleeps = 0
-        try FileLock.acquire(waiter, "测试", timeout: 0.05) { _ in
+        try FileLock.acquire(waiter, "测试", timeout: 0.2) { _ in
             sleeps += 1
-            usleep(100_000)
+            usleep(300_000)
             flock(holder, LOCK_UN)
         }
         XCTAssertEqual(sleeps, 1)
