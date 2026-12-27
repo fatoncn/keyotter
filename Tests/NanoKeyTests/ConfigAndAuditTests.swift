@@ -492,6 +492,61 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(try read("web/dev.yaml", "web/prod.yaml").stdout, "URL=new\n")
     }
 
+    func testEncryptingIntoAVaultWithoutADirectory() throws {
+        try addKey("default", vaultDirectory: personal)
+        let bin = directory + "/bin"
+        try makeDirectory(bin)
+        XCTAssertEqual(symlink(try brokenSops(failing: "encrypt"), bin + "/sops"), 0)
+        let missing = { [self] in !FileManager.default.fileExists(atPath: personal + "/ghost") }
+        for file in ["ghost/dev.yaml", "ghost/deep/er/dev.yaml"] {
+            for isExisting in [true, false] {
+                XCTAssertEqual(try set(file, "URL", "old", "--risk", "config").stderr, "")
+                XCTAssertTrue(missing())
+                let before = try policy()
+                let failed = try start(
+                    Self.cliPath, ["set", "--file", file] + (isExisting ? ["--risk", "standard", "URL"] : ["ONE"]), input: "v",
+                    environment: ["PATH": bin], directory: project
+                )()
+                assertRefused(failed, "sops")
+                XCTAssertTrue(missing(), "nothing is left behind")
+                XCTAssertEqual(try policy(), before)
+                if isExisting {
+                    XCTAssertTrue(try set(file, "URL", "new", "--risk", "standard").stderr.contains("Git 历史"))
+                    XCTAssertEqual(try policy().configs, [:])
+                    XCTAssertEqual(try set(file, "NEXT", "n", "--risk", "config").stderr, "")
+                    XCTAssertEqual(try nanokey("keys", "--file", file).stdout, "URL\nNEXT [config]\n")
+                } else {
+                    XCTAssertEqual(try set(file, "ONE", "v").stderr, "")
+                    XCTAssertEqual(try nanokey("keys", "--file", file).stdout, "ONE\nURL [config]\n")
+                }
+                var folder = (personal + "/" + file as NSString).deletingLastPathComponent
+                while folder != personal {
+                    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: folder)[.posixPermissions] as? Int, 0o700, folder)
+                    folder = (folder as NSString).deletingLastPathComponent
+                }
+                try FileManager.default.removeItem(atPath: personal + "/ghost")
+                try FileManager.default.removeItem(atPath: policyPath)
+            }
+        }
+        assertRefused(try set("ghost/dev.yaml", "ONE", "v"), "目录不存在")
+        XCTAssertTrue(missing())
+    }
+
+    func testFailedEncryptionLeavesNoDirectory() throws {
+        struct Failure: Error {}
+        try makeDirectory(personal)
+        for file in ["ghost/dev.yaml", "ghost/deep/er/dev.yaml"] {
+            XCTAssertThrowsError(try Vault.withDirectory(for: personal + "/" + file) {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: (self.personal + "/" + file as NSString).deletingLastPathComponent))
+                throw Failure()
+            })
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: personal), [])
+        }
+        try makeDirectory(personal + "/kept")
+        XCTAssertThrowsError(try Vault.withDirectory(for: personal + "/kept/new/dev.yaml") { throw Failure() })
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: personal), ["kept"])
+    }
+
     // MARK: Mixed
 
     func testMixedRunAsksOnlyForWhatIsEncrypted() throws {

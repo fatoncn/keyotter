@@ -46,14 +46,30 @@ public struct Vault: Sendable {
     public func encryptIntoNewFile(_ value: String, _ change: RiskChange, recipient: String, sops: SopsAdapter) throws {
         guard let key = change.key else { return }
         try SopsAdapter.validate(key: key, value: value)
-        let directory = (path as NSString).deletingLastPathComponent
-        let isNewDirectory = !RiskPolicy.exists(directory)
-        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // Only removes the directory while it is empty.
-        defer { if isNewDirectory { rmdir(directory) } }
-        try levels.moveFromConfig(change) {
-            try sops.createVault(at: path, key: key, value: value, recipient: recipient)
-        } undo: { unlink(path) }
+        try Self.withDirectory(for: path) {
+            try levels.moveFromConfig(change) {
+                try sops.createVault(at: path, key: key, value: value, recipient: recipient)
+            } undo: { unlink(path) }
+        }
+    }
+
+    /// Creates whatever is missing of the directory for a new vault, and takes it away again when `body` leaves it empty.
+    public static func withDirectory(for path: String, _ body: () throws -> Void) throws {
+        var missing: [String] = []
+        var directory = (path as NSString).deletingLastPathComponent
+        while !RiskPolicy.exists(directory) {
+            missing.append(directory)
+            directory = (directory as NSString).deletingLastPathComponent
+        }
+        var created: [String] = []
+        // Only removes a directory while it is empty.
+        defer { created.reversed().forEach { rmdir($0) } }
+        for directory in missing.reversed() {
+            if mkdir(directory, 0o700) == 0 { created.append(directory) } else if errno != EEXIST {
+                throw NanoKeyError.posix("创建目录 \(DisplayText.plain(directory)) ")
+            }
+        }
+        try body()
     }
 }
 

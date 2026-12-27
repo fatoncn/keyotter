@@ -289,7 +289,8 @@ func setValue(_ options: inout Options) throws {
         try vault.levels.requireConfigurable()
         return try setConfig(key, in: vault, file: file, risk: risk, hints: hints)
     }
-    if !isProject, access(directory, F_OK) != 0 {
+    // One that holds nothing but `config` variables needs no directory until now.
+    if !isProject, vault.configs.isEmpty, access(directory, F_OK) != 0 {
         throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
     }
     // Decided before asking for the value: a refusal must not cost the user a secret typed for nothing.
@@ -310,15 +311,14 @@ func setValue(_ options: inout Options) throws {
     if exists {
         _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
     } else if let masterKey {
-        let isNewProject = isProject && mkdir(directory, 0o700) == 0
-        // Only removes the directory while it is empty.
-        defer { if isNewProject { rmdir(directory) } }
         let wasConfig = vault.configs[key] != nil
         try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) {
             if wasConfig {
                 try vault.encryptIntoNewFile(value, change, recipient: masterKey.recipient, sops: SopsAdapter())
             } else {
-                try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
+                try Vault.withDirectory(for: file) {
+                    try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
+                }
             }
         }
         // Only now does the file have a canonical path to save the level under.
