@@ -16,7 +16,24 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey lock
 
 --file 只写文件名时，在 config 设置的默认保险库目录里查找；带斜杠或未设置时，相对当前目录。
-set 和 import 只从隐藏输入或标准输入读取秘密，不接受命令行参数。
+
+AI agent 调用规范（你组装请求，人只把关）：
+1. 先自查。以下两条不解密、不弹窗：
+     nanokey status                    守护端是否就绪、默认保险库目录；报错说没有运行时，请用户启动 NanoKey.app
+     nanokey keys --file <保险库>      可用的变量名
+2. 只取必需的变量，让人一眼看清要批准什么：
+     nanokey run --file common.yaml --file prod.yaml --only API_TOKEN,DB_URL -- ./deploy.sh
+   多个 --file 按顺序叠加，同名键以后面的为准。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
+3. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
+4. 等人把关。run 和更新已有保险库的 set 会弹窗，等用户用 Touch ID 确认，最长 120 秒；
+   调用超时至少留 130 秒，另加命令自身的耗时。同一会话对该保险库有 2 小时授权时不弹窗，读写分开授权。
+5. 被拒就停。退出码 1 且 stderr 以「nanokey: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
+   严禁自动重试、反复弹窗。
+6. 写入秘密走管道，不放进命令行参数（set 和 import 只读隐藏输入或标准输入）：
+     printf '%s' "$VAL" | nanokey set --file <保险库> <键名>
+
+退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
+        127 找不到命令。run 开始执行后，透传目标命令自己的退出码。
 """
 
 struct UsageError: Error { let message: String }

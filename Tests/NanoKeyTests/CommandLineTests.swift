@@ -4,6 +4,26 @@ import XCTest
 final class CommandLineTests: TemporaryDirectoryTestCase {
     private let fakeKey = "AGE-SECRET-KEY-1NOTAREALKEY"
 
+    /// An agent learns how to call the tool from this text alone, so each rule has to be in it.
+    func testHelpTeachesAgentsHowToCall() throws {
+        let help = try cli("--help")
+        XCTAssertEqual(help.status, 0)
+        XCTAssertEqual(help.stderr, "")
+        let rules = [
+            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "--only API_TOKEN,DB_URL -- ",
+            "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
+            "2 小时授权时不弹窗", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
+            "printf '%s' \"$VAL\" | nanokey set --file", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
+        ]
+        for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
+        for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
+
+        let mistake = try cli("run")
+        XCTAssertEqual(mistake.status, 2)
+        XCTAssertTrue(mistake.stderr.hasPrefix("nanokey: "))
+        XCTAssertTrue(mistake.stderr.hasSuffix(help.stdout))
+    }
+
     func testInitRefusesToPrintRecoveryCodeWithoutATerminal() throws {
         let output = try cli("init")
         XCTAssertEqual(output.status, 1)
