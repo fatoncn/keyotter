@@ -1,8 +1,11 @@
+import CryptoKit
 import XCTest
 @testable import NanoKeyCore
 
 final class KeySealerTests: TemporaryDirectoryTestCase {
     func testSecureEnclaveRoundTripThroughKeystoreFile() throws {
+        // Virtual machines such as hosted CI runners have none.
+        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
         let sops = SopsAdapter()
         let secret = try sops.generateMasterKey()
         let store = KeyStore(directory: directory)
