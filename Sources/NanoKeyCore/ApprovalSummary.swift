@@ -10,6 +10,15 @@ public struct ApprovalSummary {
     }
 
     private static let systemDirectories = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew", "/usr/local"]
+    /// Usual as well, but shown with their path. Not all of /System: the writable data volume is mounted below it.
+    private static let otherUsualDirectories = [
+        "/System/Library", "/System/Applications", "/System/Cryptexes", "/Applications", "/nix/store"
+    ]
+    /// Where version managers and installers put a user's tools, relative to the home directory.
+    private static let userToolDirectories = [
+        ".local/bin", ".local/share", ".nvm", ".fnm", ".volta", ".asdf", ".mise", ".cargo/bin", ".rustup", ".bun",
+        ".pyenv", ".rbenv", "go/bin", "Library/pnpm", "Applications"
+    ]
     private let request: ApprovalRequest
 
     public init(_ request: ApprovalRequest) { self.request = request }
@@ -73,17 +82,17 @@ public struct ApprovalSummary {
     /// the project. A link counts by itself too: Python loads the packages found next to it.
     public var hasUnusualProgram: Bool {
         guard request.operation == .read else { return false }
-        return ([request.command.first, request.resolvedTarget].compactMap { $0 }).contains { path in
-            // The whole data volume is reachable below /System/Volumes.
-            let usual = Self.systemDirectories + ["/System", "/Applications"] + [trustedDirectory].compactMap { $0 }
-            return path.hasPrefix("/System/Volumes/") || !usual.contains { DisplayText.isPath(path, inside: $0) }
+        var usual = Self.systemDirectories + Self.otherUsualDirectories + [trustedDirectory].compactMap { $0 }
+        if request.home.hasPrefix("/") { usual += Self.userToolDirectories.map { request.home + "/" + $0 } }
+        return [request.command.first, request.resolvedTarget].compactMap { $0 }.contains { path in
+            // The whole data volume is reachable below /System/Volumes. `realpath` keeps the caller's spelling
+            // on a case-insensitive volume, so the comparison has to ignore case.
+            path.lowercased().hasPrefix("/system/volumes/") || !usual.contains { DisplayText.isPath(path, inside: $0) }
         }
     }
 
-    /// The caller chooses its working directory, so `/` or `/tmp` must not vouch for what is below it.
-    private var trustedDirectory: String? {
-        request.caller.cwd == request.home ? request.home : request.caller.projectDirectory
-    }
+    /// The caller chooses its working directory, so `/`, `/tmp` or `~` must not vouch for what is below it.
+    private var trustedDirectory: String? { request.caller.projectDirectory }
 
     // MARK: How far
 

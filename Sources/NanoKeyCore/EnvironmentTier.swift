@@ -6,7 +6,7 @@ public enum EnvironmentTier: Int, Codable, Comparable, Sendable {
 
     private static let names: [String: EnvironmentTier] = [
         "prod": .prod, "production": .prod,
-        "staging": .staging, "stage": .staging, "preview": .staging, "pre": .staging, "uat": .staging,
+        "staging": .staging, "stage": .staging, "preview": .staging, "pre": .staging, "preprod": .staging, "uat": .staging,
         "dev": .dev, "development": .dev, "local": .dev, "test": .dev
     ]
 

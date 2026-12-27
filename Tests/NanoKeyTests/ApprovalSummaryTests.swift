@@ -23,7 +23,7 @@ final class ApprovalSummaryTests: XCTestCase {
         let cases: [(String, EnvironmentTier)] = [
             ("/v/web/prod.yaml", .prod), ("/v/web/PRODUCTION.json", .prod), ("/v/prod/db.yaml", .prod), ("/v/api-prod.env", .prod),
             ("/v/web/staging.yaml", .staging), ("/v/web/stage.yaml", .staging), ("/v/web/preview.yaml", .staging),
-            ("/v/web/pre.yaml", .staging), ("/v/web/uat.yaml", .staging), ("/v/web/dev.yaml", .dev), ("/v/web/local.env", .dev),
+            ("/v/web/pre.yaml", .staging), ("/v/web/preprod.yaml", .staging), ("/v/web/pre-prod.yaml", .prod), ("/v/web/uat.yaml", .staging), ("/v/web/dev.yaml", .dev), ("/v/web/local.env", .dev),
             ("/v/web/development.yaml", .dev), ("/v/web/test.yml", .dev), ("/v/prod/dev.yaml", .prod),
             ("/v/shared/llm.yaml", .general), ("/v/web/product.yaml", .general), ("/prod/web/x.yaml", .general)
         ]
@@ -53,7 +53,7 @@ final class ApprovalSummaryTests: XCTestCase {
             (["/private/tmp/evil/python3"], "/usr/bin/python3", "/Users/demo/web", "/private/tmp/evil/python3", true),
             (["/private/tmp/evil"], nil, "/private/tmp", "/private/tmp/evil", true),
             (["/Users/demo/bin/x"], nil, "/", "~/bin/x", true),
-            (["/Users/demo/bin/x"], nil, "/Users/demo", "bin/x", false),
+            (["/Users/demo/bin/x"], nil, "/Users/demo", "~/bin/x", true),
             (["/usr/binary/x"], nil, "/Users/demo/web", "/usr/binary/x", true),
             (["/System/Volumes/Data/private/tmp/evil"], nil, "/Users/demo/web", "/System/…/tmp/evil", true),
             (["/bin/cat", "/private/var/folders/aa/bb/T/x.txt"], nil, "/Users/demo/web", "cat /private/…/T/x.txt", false)
@@ -66,6 +66,31 @@ final class ApprovalSummaryTests: XCTestCase {
         let write = ApprovalSummary(request(["/some/where/nanokey", "set", "KEY"], operation: .write))
         XCTAssertEqual(write.command, "nanokey set KEY")
         XCTAssertFalse(write.hasUnusualProgram)
+    }
+
+    func testUsualProgramLocations() {
+        let isUnusual = { (path: String, target: String?, cwd: String) in
+            ApprovalSummary(self.request([path], target: target, cwd: cwd)).hasUnusualProgram
+        }
+        for cwd in ["/Users/demo/web", home, "/"] {
+            // APFS ignores case, and `realpath` returns whatever spelling the caller used.
+            for volumes in ["/System/Volumes", "/System/volumes", "/system/VOLUMES", "/SYSTEM/Volumes"] {
+                XCTAssertTrue(isUnusual(volumes + "/Data/private/tmp/evil", nil, cwd), volumes)
+                XCTAssertTrue(isUnusual("/usr/bin/true", volumes + "/Data/private/tmp/evil", cwd), volumes)
+            }
+            for path in [
+                "/Users/demo/Downloads/evil", "/Users/demo/Desktop/evil", "/Users/demo/Library/Caches/evil", "/tmp/evil",
+                "/System/evil", "/Users/demo/.cargo/evil", "/Users/other/.local/bin/x", "/Users/demo/.local/binary/x"
+            ] { XCTAssertTrue(isUnusual(path, nil, cwd), path) }
+            for path in [
+                "/Users/demo/Library/pnpm/pnpm", "/Users/demo/.nvm/versions/node/v22/bin/node", "/Users/demo/.cargo/bin/cargo",
+                "/Users/demo/go/bin/x", "/nix/store/abc/bin/x", "/System/Library/x", "/System/Applications/X.app/Contents/MacOS/X"
+            ] { XCTAssertFalse(isUnusual(path, nil, cwd), path) }
+            XCTAssertFalse(isUnusual("/Users/demo/.local/bin/claude", "/Users/demo/.local/share/claude/versions/1.0", cwd))
+            XCTAssertTrue(isUnusual("/Users/demo/.local/bin/claude", "/private/tmp/evil", cwd), "the target counts too")
+        }
+        XCTAssertTrue(isUnusual("/Users/demo/Downloads/evil", nil, "/Users/demo/Downloads"))
+        XCTAssertEqual(ApprovalSummary(request(["/Users/demo/.local/bin/claude"])).command, "~/.local/bin/claude")
     }
 
     func testHeadlineAndSource() {
