@@ -530,6 +530,30 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(prompts, asked)
     }
 
+    /// A write grant would otherwise also cover a file created in its place, and keep the master key in memory.
+    func testNoGrantOutlivesTheVaultItIsFor() throws {
+        let recipient = try addKey("default", vaultDirectory: personal)
+        try startService()
+        for (file, risk) in [("prod/app.yaml", RiskLevel.asset), ("web/dev.yaml", .standard)] {
+            for command in ["risk", "set"] {
+                try createVault(personal + "/" + file, for: recipient)
+                decide(.allow(.project, .twoHours))
+                XCTAssertEqual(try set(file, "ONE", "w").stderr, "")
+                XCTAssertEqual(try read(file).stdout, "ONE=w\n")
+                XCTAssertEqual(Set(service.status.grants.map(\.risk)), [risk])
+                XCTAssertEqual(service.status.grants.count, 2, "one to write, one to read")
+                XCTAssertEqual(service.status.keys.map(\.isUnlocked), [true])
+                decide(.once)
+                let lowered = command == "risk" ? try nanokey("risk", "--file", file, "ONE", "config") : try set(file, "ONE", "x", "--risk", "config")
+                XCTAssertEqual(lowered.stderr, "")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/" + file))
+                XCTAssertEqual(service.status.grants, [])
+                XCTAssertEqual(service.status.keys.map(\.isUnlocked), [false])
+                try FileManager.default.removeItem(atPath: policyPath)
+            }
+        }
+    }
+
     func testFailedRemovalPutsTheSettingsBack() throws {
         let recipient = try addKey("default", vaultDirectory: personal)
         try createVault(personal + "/a.yaml", for: recipient)

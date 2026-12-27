@@ -368,6 +368,12 @@ public struct SessionPolicyStore {
         }
     }
 
+    /// Drops every grant for a vault that is gone, writes included: they must not open a new file in its place.
+    @discardableResult
+    mutating func removeAll(of vaultPath: String) -> Bool {
+        drop { $0.vaultPath == vaultPath ? Array($0.keyExpiries.keys) : [] }
+    }
+
     private mutating func drop(_ keys: (SessionGrant) -> [String]) -> Bool {
         var isChanged = false
         for index in grants.indices {

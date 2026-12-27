@@ -415,7 +415,11 @@ public final class AgentService: @unchecked Sendable {
         let vault = try? VaultFile(path: path)
         let levels = vault.flatMap { try? FileRisk($0, config: config) }
         let isChanged = lock.withLock {
-            let isOutdated = policy.removeOutdated(vaultPath: path, vaultDigest: vault?.digest ?? Data()) { levels?.level(of: $0) ?? .asset }
+            let isOutdated = if let vault {
+                policy.removeOutdated(vaultPath: path, vaultDigest: vault.digest) { levels?.level(of: $0) ?? .asset }
+            } else {
+                policy.removeAll(of: path)
+            }
             return wipeIfIdle() || isOutdated
         }
         if isChanged { onChange?() }
