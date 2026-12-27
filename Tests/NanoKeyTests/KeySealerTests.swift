@@ -18,7 +18,7 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
         // A new sealer and a fresh read: only the persisted representation connects the two halves.
         let sealed = try XCTUnwrap(KeyStore(directory: directory).load())
         XCTAssertTrue(sealed.recipient.hasPrefix("age1"))
-        let opened = try SecureEnclaveKeySealer(requireUserPresence: false).unseal(sealed, reason: "", timeout: 5)
+        let opened = try SecureEnclaveKeySealer(requireUserPresence: false).unseal(sealed)
         XCTAssertEqual(try opened.text, try secret.text)
 
         XCTAssertThrowsError(try store.create(
@@ -29,20 +29,74 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
     func testTamperedKeystoreDoesNotOpen() throws {
         let sealer = InMemoryKeySealer()
         let sealed = try sealer.seal(SecretBuffer(text: "master"), recipient: "age1real")
-        XCTAssertEqual(try sealer.unseal(sealed, reason: "", timeout: 1).text, "master")
+        XCTAssertEqual(try sealer.unseal(sealed).text, "master")
 
         var swapped = sealed
         swapped.recipient = "age1other"
-        XCTAssertThrowsError(try sealer.unseal(swapped, reason: "", timeout: 1))
+        XCTAssertThrowsError(try sealer.unseal(swapped))
         var flipped = sealed
         flipped.sealedMasterKey[flipped.sealedMasterKey.count - 1] ^= 1
-        XCTAssertThrowsError(try sealer.unseal(flipped, reason: "", timeout: 1))
-        XCTAssertThrowsError(try InMemoryKeySealer().unseal(sealed, reason: "", timeout: 1))
+        XCTAssertThrowsError(try sealer.unseal(flipped))
+        XCTAssertThrowsError(try InMemoryKeySealer().unseal(sealed))
     }
 
     func testDataDirectoryOpenToOthersIsRejected() throws {
         XCTAssertEqual(chmod(directory, 0o755), 0)
         XCTAssertThrowsError(try KeyStore(directory: directory).prepareDirectory())
+    }
+
+    func testKeystoreFileIsReadDefensively() throws {
+        let store = KeyStore(directory: directory)
+        XCTAssertNil(try store.load())
+        XCTAssertNil(try KeyStore(directory: directory + "/missing").load())
+        try store.create(secret: SopsAdapter().generateMasterKey(), sealer: InMemoryKeySealer(), sops: SopsAdapter())
+        XCTAssertNotNil(try store.load())
+
+        XCTAssertEqual(chmod(store.keystorePath, 0o644), 0)
+        XCTAssertThrowsError(try store.load(), "readable by others")
+        XCTAssertEqual(chmod(store.keystorePath, 0o600), 0)
+        XCTAssertEqual(chmod(directory, 0o755), 0)
+        XCTAssertThrowsError(try store.load(), "directory open to others")
+        XCTAssertEqual(chmod(directory, 0o700), 0)
+
+        XCTAssertEqual(rename(store.keystorePath, directory + "/real"), 0)
+        XCTAssertEqual(symlink(directory + "/real", store.keystorePath), 0)
+        XCTAssertThrowsError(try store.load(), "symlink")
+        XCTAssertEqual(unlink(store.keystorePath), 0)
+        XCTAssertEqual(mkfifo(store.keystorePath, 0o600), 0)
+        XCTAssertThrowsError(try store.load(), "must neither block on nor accept a FIFO")
+        XCTAssertEqual(unlink(store.keystorePath), 0)
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: store.keystorePath, contents: Data(count: 65 << 10), attributes: [.posixPermissions: 0o600]
+        ))
+        XCTAssertThrowsError(try store.load()) { XCTAssertTrue($0.localizedDescription.contains("超过")) }
+    }
+
+    func testCancellationReachesAHandlerRegisteredLate() {
+        let calls = Recorder<Int>()
+        let early = UnsealCancellation()
+        early.onCancel { calls.append(1) }
+        early.cancel()
+        let late = UnsealCancellation()
+        late.cancel()
+        late.onCancel { calls.append(2) }
+        XCTAssertEqual(calls.values, [1, 2])
+    }
+
+    /// The input is larger than a pipe buffer, so the writer is blocked when the timeout hits.
+    func testSubprocessTimeoutReleasesABlockedWriter() throws {
+        let input = SecretBuffer(text: String(repeating: "x", count: 300_000))
+        let start = monotonicNow()
+        XCTAssertThrowsError(try Subprocess("/bin/sleep", ["5"], environment: [:], input: input).run(timeout: 0.3))
+        input.wipe()
+        XCTAssertLessThan(monotonicNow() - start, 3)
+        XCTAssertThrowsError(try input.text)
+    }
+
+    func testDerivingTheRecipientLeavesTheKeyUsable() throws {
+        let key = try SopsAdapter().generateMasterKey()
+        XCTAssertEqual(try SopsAdapter().recipient(for: key), try SopsAdapter().recipient(for: key))
+        XCTAssertTrue(try key.text.hasPrefix("AGE-SECRET-KEY-1"))
     }
 
     func testWipedBufferCannotBeRead() throws {

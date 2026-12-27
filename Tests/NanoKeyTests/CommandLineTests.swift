@@ -5,7 +5,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     private let fakeKey = "AGE-SECRET-KEY-1NOTAREALKEY"
 
     func testInitRefusesToPrintRecoveryCodeWithoutATerminal() throws {
-        let output = try cli("init", "--vault-dir", directory)
+        let output = try cli("init")
         XCTAssertEqual(output.status, 1)
         XCTAssertFalse((output.stdout + output.stderr).contains("AGE-SECRET-KEY"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
@@ -13,18 +13,18 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
 
     /// Creating a user-presence key does not prompt; only using it would.
     func testInitShowsRecoveryCodeOnATerminal() throws {
-        let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init", "--vault-dir", directory])()
+        let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
         XCTAssertEqual(output.stdout.components(separatedBy: "AGE-SECRET-KEY-1").count, 2)
         XCTAssertNotNil(try KeyStore(directory: directory).load())
     }
 
     func testImportReadsStandardInputOnly() throws {
-        let rejected = try cli("import", "--vault-dir", directory, fakeKey)
+        let rejected = try cli("import", fakeKey)
         XCTAssertEqual(rejected.status, 2)
         XCTAssertFalse((rejected.stdout + rejected.stderr).contains(fakeKey))
 
         let key = try SopsAdapter().generateMasterKey()
-        let imported = try cli("import", "--vault-dir", directory, input: key.text + "\n")
+        let imported = try cli("import", input: key.text + "\n")
         XCTAssertEqual(imported.status, 0, imported.stderr)
         XCTAssertFalse((imported.stdout + imported.stderr).contains("AGE-SECRET-KEY"))
         XCTAssertEqual(try KeyStore(directory: directory).load()?.recipient, try SopsAdapter().recipient(for: key))
@@ -35,6 +35,54 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(output.status, 2)
         XCTAssertFalse((output.stdout + output.stderr).contains("hunter2"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/a.env"))
+    }
+
+    func testKeystoreLocationCannotBeChosen() throws {
+        for command in ["init", "import"] {
+            XCTAssertEqual(try cli(command, "--vault-dir", directory).status, 2, command)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
+    }
+
+    /// The whole first run, with the vault directory different from both the data directory and the cwd.
+    func testInitStatusSetAndDefaultVaultDirectory() throws {
+        _ = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
+        let service = AgentService(
+            store: KeyStore(directory: directory), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in true }
+        )
+        try service.start()
+        defer { service.stop() }
+        XCTAssertTrue(try cli("status").stdout.contains("已锁定"))
+        XCTAssertFalse(try cli("status").stdout.contains("默认保险库目录"))
+
+        let (vaults, other) = (directory + "/vaults", directory + "/other")
+        for path in [vaults, other] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false) }
+        XCTAssertEqual(symlink(vaults, directory + "/alias"), 0)
+        let configured = try cli("config", "--vault-dir", "../alias", in: other)
+        XCTAssertEqual(configured.stdout, "默认保险库目录：\(vaults)\n", configured.stderr)
+        XCTAssertTrue(try cli("status").stdout.contains("默认保险库目录：\(vaults)\n"))
+        let mode = try FileManager.default.attributesOfItem(atPath: directory + "/config.json")[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+
+        XCTAssertEqual(try cli("set", "--file", "work.yaml", "IN_DEFAULT", input: "v", in: other).status, 0)
+        XCTAssertEqual(try cli("set", "--file", "./work.yaml", "IN_CWD", input: "v", in: other).status, 0)
+        XCTAssertEqual(try cli("keys", "--file", "work.yaml", in: other).stdout, "IN_DEFAULT\n")
+        XCTAssertEqual(try cli("keys", "--file", vaults + "/work.yaml").stdout, "IN_DEFAULT\n")
+        XCTAssertEqual(try cli("keys", "--file", "./work.yaml", in: other).stdout, "IN_CWD\n")
+        XCTAssertEqual(try cli("config", "--clear-vault-dir").status, 0)
+        XCTAssertEqual(try cli("keys", "--file", "work.yaml", in: other).stdout, "IN_CWD\n")
+    }
+
+    func testConfigRejectsBadInput() throws {
+        try "x".write(toFile: directory + "/file", atomically: true, encoding: .utf8)
+        XCTAssertEqual(try cli("config", "--vault-dir", directory + "/missing").status, 1)
+        XCTAssertEqual(try cli("config", "--vault-dir", directory + "/file").status, 1)
+        XCTAssertEqual(try cli("config").status, 2)
+        XCTAssertEqual(try cli("config", "--vault-dir", directory, "--clear-vault-dir").status, 2)
+        let config = directory + "/config.json"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config))
+        XCTAssertEqual(symlink(directory + "/file", config), 0)
+        XCTAssertThrowsError(try KeyStore(directory: directory).loadConfig())
     }
 
     func testMissingAgentIsExplained() throws {

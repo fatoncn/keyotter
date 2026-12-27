@@ -4,7 +4,8 @@ import XCTest
 final class ApprovalQueueTests: XCTestCase {
     private func request(_ path: String = "/v") -> ApprovalRequest {
         ApprovalRequest(
-            operation: .read, vaults: [.init(path: path, keys: ["A"])], command: ["x"], cwd: nil,
+            operation: .read, vaults: [.init(path: path, keys: ["A"])], command: ["/x"],
+            typedName: nil, pristine: false, cwd: nil,
             chain: ProcessInspector.chain(from: getpid()), anchor: nil
         )
     }
@@ -29,20 +30,27 @@ final class ApprovalQueueTests: XCTestCase {
     func testRequestsArePresentedOneAtATimeInOrder() {
         let queue = ApprovalQueue()
         let events = Recorder<String>()
+        let allQueued = DispatchSemaphore(value: 0)
         queue.onPresent = { shown in
             events.append(shown?.vaults[0].path ?? "-")
             guard let shown else { return }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { queue.decide(shown.id, .once) }
+            DispatchQueue.global().async {
+                allQueued.wait()
+                allQueued.signal()
+                queue.decide(shown.id, .once)
+            }
         }
         let group = DispatchGroup()
         for index in 0..<3 {
+            group.enter()
             Thread.detachNewThread { [self] in
                 XCTAssertEqual(try? perform(queue, request("\(index)")), "ok")
                 group.leave()
             }
-            group.enter()
-            Thread.sleep(forTimeInterval: 0.03)
+            // Nothing is decided yet, so the count can only grow.
+            while queue.count <= index { usleep(1000) }
         }
+        allQueued.signal()
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(events.values, ["0", "-", "1", "-", "2", "-"])
     }

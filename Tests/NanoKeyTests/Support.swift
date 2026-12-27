@@ -14,10 +14,46 @@ final class InMemoryKeySealer: KeySealer, @unchecked Sendable {
         try Envelope.seal(secret, recipient: recipient, to: key.publicKey, keyRepresentation: Data())
     }
 
-    func unseal(_ sealed: SealedKey, reason: String, timeout: TimeInterval) throws -> SecretBuffer {
+    func unseal(
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+    ) throws -> SecretBuffer {
         lock.withLock { count += 1 }
         return try Envelope.open(sealed) { try key.sharedSecretFromKeyAgreement(with: $0) }
     }
+}
+
+extension KeySealer {
+    func unseal(_ sealed: SealedKey) throws -> SecretBuffer {
+        try unseal(sealed, reason: "", timeout: 5, cancellation: UnsealCancellation())
+    }
+}
+
+/// Behaves like an unanswered Touch ID prompt: only cancellation ends it.
+struct StuckSealer: KeySealer {
+    let inner = InMemoryKeySealer()
+    let waiting = DispatchSemaphore(value: 0)
+
+    func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
+
+    func unseal(
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+    ) throws -> SecretBuffer {
+        let cancelled = DispatchSemaphore(value: 0)
+        cancellation.onCancel { cancelled.signal() }
+        waiting.signal()
+        throw NanoKeyError(cancelled.wait(timeout: .now() + timeout) == .success ? "cancelled" : "never cancelled")
+    }
+}
+
+/// Starts a program with full control over argv, including argv[0].
+func spawn(_ path: String, _ arguments: [String], environment: [String] = []) throws -> pid_t {
+    var argv = arguments.map { strdup($0) } + [nil]
+    var envp = environment.map { strdup($0) } + [nil]
+    defer { (argv + envp).forEach { free($0) } }
+    var pid: pid_t = 0
+    let status = posix_spawn(&pid, path, nil, nil, &argv, &envp)
+    guard status == 0 else { throw NanoKeyError("posix_spawn: \(status)") }
+    return pid
 }
 
 extension SecretBuffer {
@@ -57,11 +93,13 @@ class TemporaryDirectoryTestCase: XCTestCase {
     }
 
     func start(
-        _ path: String, _ arguments: [String], input: String = "", environment extra: [String: String] = [:]
+        _ path: String, _ arguments: [String], input: String = "", environment extra: [String: String] = [:],
+        directory workingDirectory: String? = nil
     ) throws -> () -> Output {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
+        if let workingDirectory { process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory) }
         process.environment = ProcessInfo.processInfo.environment
             .merging(["NANOKEY_DATA_DIR": directory]) { $1 }.merging(extra) { $1 }
         let (stdin, stdout, stderr) = (Pipe(), Pipe(), Pipe())
@@ -83,7 +121,9 @@ class TemporaryDirectoryTestCase: XCTestCase {
         }
     }
 
-    func cli(_ arguments: String..., input: String = "", environment: [String: String] = [:]) throws -> Output {
-        try start(Self.cliPath, arguments, input: input, environment: environment)()
+    func cli(
+        _ arguments: String..., input: String = "", environment: [String: String] = [:], in workingDirectory: String? = nil
+    ) throws -> Output {
+        try start(Self.cliPath, arguments, input: input, environment: environment, directory: workingDirectory)()
     }
 }

@@ -11,6 +11,6 @@ let package = Package(
         .target(name: "NanoKeyCore", dependencies: ["CBSM"]),
         .executableTarget(name: "NanoKeyApp", dependencies: ["NanoKeyCore"]),
         .executableTarget(name: "nanokey", dependencies: ["NanoKeyCore"]),
-        .testTarget(name: "NanoKeyTests", dependencies: ["NanoKeyCore", "nanokey"])
+        .testTarget(name: "NanoKeyTests", dependencies: ["NanoKeyCore", "NanoKeyApp", "nanokey"])
     ]
 )
