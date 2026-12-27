@@ -216,10 +216,15 @@ public struct KeyStore: Sendable {
         throw NanoKeyError("设置正在被其他程序修改，请稍后重试")
     }
 
+    /// Replaces the `~` that the shell leaves alone inside quotes.
+    static func expandingHome(_ path: String) -> String {
+        path == "~" || path.hasPrefix("~/") ? userHomeDirectory() + path.dropFirst() : path
+    }
+
     /// The canonical form of a directory, which has to exist.
     public static func existingDirectory(_ requested: String) throws -> String {
         var info = stat()
-        guard let resolved = realpath(requested, nil) else { throw NanoKeyError("目录不存在：\(requested)") }
+        guard let resolved = realpath(expandingHome(requested), nil) else { throw NanoKeyError("目录不存在：\(requested)") }
         defer { free(resolved) }
         guard stat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw NanoKeyError("不是目录：\(requested)") }
         return String(cString: resolved)
@@ -419,7 +424,7 @@ public struct KeyStore: Sendable {
     /// Where a new key's vaults will go: a directory of the user's that only they can enter, or one still to be
     /// created in an existing directory. Changes nothing yet.
     private static func newVaultDirectory(_ requested: String) throws -> (path: String, isMissing: Bool) {
-        let expanded = requested.hasPrefix("~/") ? userHomeDirectory() + requested.dropFirst() : requested
+        let expanded = expandingHome(requested)
         if canonicalPath(expanded) != nil {
             let path = try existingDirectory(expanded)
             try validate(vaultDirectory: path)

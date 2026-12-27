@@ -201,6 +201,21 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         }
     }
 
+    func testQuotedTildeMeansTheHomeDirectory() throws {
+        let home = userHomeDirectory()
+        XCTAssertEqual(KeyStore.expandingHome("~"), home)
+        XCTAssertEqual(KeyStore.expandingHome("~/work-secrets"), home + "/work-secrets")
+        for path in ["~other/x", "./~", "/x/~", "", "a~"] { XCTAssertEqual(KeyStore.expandingHome(path), path) }
+        XCTAssertEqual(try KeyStore.existingDirectory("~"), canonicalPath(home))
+        XCTAssertEqual(try KeyStore.existingDirectory("~/Library"), canonicalPath(home + "/Library"))
+
+        // Understood, and refused for what it is.
+        try addKey("work")
+        XCTAssertTrue(try cli("config", "--bind-vault", "work", "--vault-dir", "~").stderr.contains("不能用作密钥库目录"))
+        assertThrows("不能用作密钥库目录") { try self.addKey("third", vaultDirectory: "~") }
+        XCTAssertNil(try store.loadConfig().vaults)
+    }
+
     func testDamagedBindingsAreAnError() throws {
         for vaults in [#"[{"name":"work"}]"#, "7"] {
             XCTAssertTrue(FileManager.default.createFile(
