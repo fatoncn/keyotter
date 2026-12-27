@@ -56,8 +56,9 @@ public struct Vault: Sendable {
     /// Creates whatever is missing of the directory for a new vault, and takes it away again when `body` leaves it empty.
     public static func withDirectory(for path: String, _ body: () throws -> Void) throws {
         var missing: [String] = []
-        var directory = (path as NSString).deletingLastPathComponent
-        while !RiskPolicy.exists(directory) {
+        // The parent of a relative path ends in "", which never exists and is its own parent.
+        var directory = (URL(fileURLWithPath: path).path as NSString).deletingLastPathComponent
+        while !directory.isEmpty, directory != "/", !RiskPolicy.exists(directory) {
             missing.append(directory)
             directory = (directory as NSString).deletingLastPathComponent
         }

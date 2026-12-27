@@ -82,6 +82,42 @@ final class AuditLogTests: TemporaryDirectoryTestCase {
         XCTAssertTrue((1.5...6).contains(monotonicNow() - start))
     }
 
+    /// Two descriptors for one file, the first of which holds the lock.
+    private func contendedLock() throws -> (holder: Int32, waiter: Int32) {
+        let path = directory + "/lock"
+        let (holder, waiter) = (open(path, O_RDWR | O_CREAT, 0o600), open(path, O_RDWR))
+        XCTAssertTrue(holder >= 0 && waiter >= 0)
+        XCTAssertEqual(flock(holder, LOCK_EX), 0)
+        return (holder, waiter)
+    }
+
+    func testStretchedSleepsDoNotStretchTheWait() throws {
+        let (holder, waiter) = try contendedLock()
+        defer { [holder, waiter].forEach { close($0) } }
+        var requested: [useconds_t] = []
+        let start = monotonicNow()
+        XCTAssertThrowsError(try FileLock.acquire(waiter, "测试") {
+            requested.append($0)
+            usleep(120_000)
+        }) { XCTAssertEqual(($0 as? NanoKeyError)?.message, "测试正在被其他程序修改，请稍后重试") }
+        let elapsed = monotonicNow() - start
+        XCTAssertTrue((1.9..<2.5).contains(elapsed), "\(elapsed)")
+        XCTAssertTrue(requested.allSatisfy { (1...20_000).contains($0) }, "\(requested)")
+    }
+
+    func testLockReleasedDuringTheLastSleepIsStillTaken() throws {
+        let (holder, waiter) = try contendedLock()
+        defer { [holder, waiter].forEach { close($0) } }
+        var sleeps = 0
+        try FileLock.acquire(waiter, "测试", timeout: 0.05) { _ in
+            sleeps += 1
+            usleep(100_000)
+            flock(holder, LOCK_UN)
+        }
+        XCTAssertEqual(sleeps, 1)
+        XCTAssertEqual(flock(holder, LOCK_EX | LOCK_NB), -1, "the waiter holds it now")
+    }
+
     func testDamagedLinesAreCountedAndSkipped() throws {
         try log.append(event())
         let file = try XCTUnwrap(FileHandle(forWritingAtPath: log.path))
@@ -602,6 +638,30 @@ final class ConfigTests: MultiKeyTestCase {
         try makeDirectory(personal + "/kept")
         XCTAssertThrowsError(try Vault.withDirectory(for: personal + "/kept/new/dev.yaml") { throw Failure() })
         XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: personal), ["kept"])
+    }
+
+    func testDirectoryOfARelativePath() throws {
+        struct Failure: Error {}
+        try makeDirectory(personal)
+        let previous = FileManager.default.currentDirectoryPath
+        XCTAssertTrue(FileManager.default.changeCurrentDirectoryPath(personal))
+        defer { XCTAssertTrue(FileManager.default.changeCurrentDirectoryPath(previous)) }
+        for (file, created) in [("rel.yaml", []), ("relsub/rel.yaml", ["relsub"])] {
+            var calls = 0
+            XCTAssertThrowsError(try Vault.withDirectory(for: file) {
+                calls += 1
+                XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: self.personal), created, file)
+                throw Failure()
+            }) { XCTAssertTrue($0 is Failure, "\($0)") }
+            XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: personal), [], file)
+            try Vault.withDirectory(for: file) {
+                calls += 1
+                XCTAssertTrue(FileManager.default.createFile(atPath: file, contents: nil))
+            }
+            XCTAssertEqual(calls, 2, file)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: personal + "/" + file), file)
+            try FileManager.default.removeItem(atPath: personal + "/" + (created.first ?? file))
+        }
     }
 
     // MARK: Mixed

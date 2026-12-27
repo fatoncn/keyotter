@@ -254,13 +254,20 @@ struct RegularFile {
 enum FileLock {
     /// Waits about two seconds rather than forever: the app also locks on its main thread, which has to react when
     /// the screen is locked. Closing `fd` unlocks.
-    static func acquire(_ fd: Int32, _ what: String) throws {
-        for _ in 0..<100 {
+    ///
+    /// The clock decides, not the number of attempts: a loaded system can stretch every sleep several times over.
+    static func acquire(
+        _ fd: Int32, _ what: String, timeout: TimeInterval = 2, sleep: (useconds_t) -> Void = { _ = usleep($0) }
+    ) throws {
+        let deadline = monotonicNow() + timeout
+        while true {
+            // Before looking at the clock, so that a sleep that ends too late is still followed by one last attempt.
             if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
             guard errno == EWOULDBLOCK || errno == EINTR else { throw NanoKeyError.posix("锁定\(what)") }
-            usleep(20_000)
+            let remaining = deadline - monotonicNow()
+            guard remaining > 0 else { throw NanoKeyError("\(what)正在被其他程序修改，请稍后重试") }
+            sleep(max(1, useconds_t(min(remaining, 0.02) * 1_000_000)))
         }
-        throw NanoKeyError("\(what)正在被其他程序修改，请稍后重试")
     }
 }
 
