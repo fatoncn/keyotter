@@ -100,7 +100,7 @@ To put a secret into a web page or any other app without opening a terminal:
 
 1. With the cursor in the input field, press `⌥⌘K` or choose 「快速填密…」 (quick fill) in the menu bar.
 2. An empty search field lists the 5 most recently used secrets. Type a variable or project name, such as `webapp token`, to search all vaults.
-3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID.
+3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID, except for `config` variables.
 
 Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches every vault directory and, when there are several, shows which one each entry is from.
 
@@ -140,7 +140,7 @@ Layer shared and project secrets; for duplicate names the `-p/-e` vault wins:
 nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
-Keep the repository private: SOPS encrypts values only, so **file names and variable names stay readable**.
+Keep the repository private: SOPS encrypts values only, so **file names and variable names stay readable**, and so do the values of `config` variables.
 
 ### 2. Keep personal and work secrets apart: two keys, two repositories
 
@@ -178,7 +178,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Request only the variables you need, and say why:
   `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason 'integration tests' -- pnpm test`
 - Pick the narrowest `--scope` that works: `once` for occasional use, `session` only for repeated use. Use `once` for `asset` variables, which `nanokey keys` marks `[asset]`.
-- Never lower an `asset` variable to `standard` just to avoid prompts. If it is really needed, ask the user first.
+- Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
 - Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
@@ -187,17 +187,22 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 
 ### 4. Marking what must not leak
 
-Mark secrets that cost money or data when they leak, such as payment keys and production databases, as **`asset`**. Logging, monitoring and development secrets are **`standard`**.
+Mark secrets that cost money or data when they leak, such as payment keys and production databases, as **`asset`**. Logging, monitoring and development secrets are **`standard`**. Endpoints, regions, feature switches and other values that are not secret can be **`config`**.
 
-| | `standard` | `asset` |
-| --- | --- | --- |
-| By default | Every other file | Any directory or file name inside the vault directory contains `prod` or `production` |
-| Read grants last at most | 7 days | 2 hours |
-| Screen lock, sleep, switching users | Stay valid | Revoked at once |
-| Can be opened to `host` | Yes | No |
-| Preselected | Your preferences | `once` |
+| | `config` | `standard` | `asset` |
+| --- | --- | --- | --- |
+| By default | Never, only variable by variable | Every other file | Any directory or file name inside the vault directory contains `prod` or `production` |
+| Stored | In **plain text**, in `.nanokey.json` | Encrypted by SOPS | Encrypted by SOPS |
+| Reading | No prompt, only logged | Approved, for 7 days at most | Approved, for 2 hours at most |
+| Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
+| Can be opened to `host` | Needs no grant | Yes | No |
+| Preselected | No prompt | Your preferences | `once` |
 
-Write grants last 2 hours at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
+> [!WARNING]
+> **`config` is not encrypted.** Its values are written to `.nanokey.json` in plain text and synced through Git, so the vault repository must stay **private**. Real credentials (passwords, tokens, private keys, connection strings with a password) must be `standard` or `asset`.
+> If a real secret ends up in `config`, raising its level **does not erase the old plain text from Git history**: rotate the secret at once and clean up the history.
+
+For encrypted variables, write grants last 2 hours at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
 
 ```sh
 nanokey risk -p webapp -e dev                          # every variable's level and where it comes from
@@ -205,10 +210,12 @@ nanokey risk --file shared/billing.yaml asset          # the whole file
 nanokey risk -p webapp -e dev STRIPE_API_KEY asset     # one variable, which beats the file's setting
 nanokey risk -p webapp -e dev STRIPE_API_KEY default   # remove that setting
 nanokey set -p webapp -e dev --risk asset STRIPE_API_KEY
+printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config API_BASE_URL
 ```
 
-- Going from `asset` to `standard` needs a one-time approval with Touch ID. Raising a level does not.
-- Settings live in `.nanokey.json` in the vault directory. Commit it with the vaults: it holds only paths, variable names and levels. If it is damaged, NanoKey stops instead of falling back to `standard`.
+- Going from `asset` to `standard`, or from encrypted to `config`, needs a one-time approval with Touch ID. Going from `standard` to `asset` does not. Going from `config` to an encrypted level writes to the vault and needs a write approval.
+- `config` and encrypted variables can share a vault. `run` injects both and asks only for the encrypted ones. If a name exists in both places, NanoKey stops.
+- Settings live in `.nanokey.json` in the vault directory. Commit it with the vaults: it holds paths, variable names, levels and the plain values of `config` variables. If it is damaged, NanoKey stops instead of falling back to `standard`.
 - Set the level again after renaming or moving a vault file.
 - Files outside every bound vault directory cannot have settings. Their level follows from the last directory name and the file name.
 
@@ -254,11 +261,12 @@ unset SOPS_AGE_KEY
 nanokey status                                  # state, master keys, vault directories, active grants
 nanokey list                                    # or -v <directory>, or --all
 nanokey recipient                               # public key; or --key <key>, or -v <directory>
-nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset]
-nanokey risk -p webapp -e dev                   # show levels; add [variable] and standard, asset or default to change them
+nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]
+nanokey risk -p webapp -e dev                   # show levels; add [variable] and config, standard, asset or default to change them
 nanokey set -p webapp -e dev API_TOKEN          # hidden prompt, or read from a pipe
 nanokey run -p webapp -e dev -- <command>       # inject and run
 nanokey revoke --all                            # or --id <grant>
+nanokey log                                     # calls logged on this Mac; or --limit <n>, --json
 nanokey lock                                    # revoke everything and wipe the key
 nanokey config --vault-dir ~/vaults             # or --clear-vault-dir
 nanokey config --grant-ttl 30m --default-scope once
@@ -289,6 +297,8 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json`, `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **Direct changes to levels.** `.nanokey.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `nanokey` asks. Look at this file before merging someone else's changes.
+- **Reading `config` variables.** They are plain text. Any program of the same user can read and change `.nanokey.json` directly, without a prompt and without a trace in the log.
+- **Changes to the call log.** It helps you look back and is not tamper-proof: programs of the same user can change or delete it, and decrypting with `sops` directly is not logged.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.
 - **`standard` values in memory.** While a grant for reading `standard` variables is valid, up to 7 days, the approved values stay in the memory of `NanoKey.app`, also while the screen is locked. They are never written to a file and are wiped when the grant ends or its session exits. Master keys and `asset` grants are still cleared on every lock. macOS may move memory to its encrypted swap file or a hibernation image.
 - **Memory remnants.** Buffers for master keys and values are wiped, but copies made while decrypting or inside system frameworks cannot be guaranteed.
@@ -297,7 +307,11 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 No telemetry, analytics or crash reporting. The only network request is the update check: about 10 seconds after launch and every 24 hours from then on, the app anonymously reads the latest release of this repository from GitHub, sending nothing but its own version number. It makes no request within 30 days of the last reminder, and says nothing when offline, rate-limited or unsuccessful. The command-line tool never goes online.
 
-Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values. The time of the last update reminder is kept as `NanoKeyLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.nanokey`).
+Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
+
+`audit.log` in the same folder lists every read, write, level change, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `nanokey log` or 「查看调用日志…」 (call log) in the menu.
+
+The time of the last update reminder is kept as `NanoKeyLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.nanokey`).
 
 **Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
 

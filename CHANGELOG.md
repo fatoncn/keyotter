@@ -4,6 +4,27 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 2026-12-27
+
+升级时请同时替换 App 和命令行工具，并重启 App。**在多台设备上同步保险库时，请先全部升级再使用「配置」等级**：v0.5.0 不认识新的设置，会停止读写该密钥库。
+
+### 新增
+
+- **「配置」等级**：接口地址、区域、功能开关这类不是秘密的变量可以标为 `config`，读写都不弹窗，也不需要主密钥。用 `nanokey set --risk config` 写入，与加密变量一起用 `nanokey run` 或快速填密取用。
+  - **配置是明文**，存在密钥库目录的 `.nanokey.json` 里，随 Git 同步。密钥库仓库必须保持私有（Private），真正的凭证请用普通或资产类。
+  - 只能逐个变量设置，不能把整个文件设为配置。
+  - 把已加密的变量降为配置，要在弹窗里用 Touch ID 单次确认；调回普通或资产类时会重新加密，但 **Git 历史里的旧明文不会消失**，误存过真密钥请立即轮换。
+- **调用日志**：每次读取、写入、改等级、快速填密、锁定和收回授权，都在本机记一条，含时间、保险库、变量名、调用进程、结果和是否弹窗。用 `nanokey log [--limit N] [--json]` 或菜单里的「查看调用日志…」查看。
+  - 从不记录密钥值、命令参数和 `--reason` 的内容。
+  - 日志只保存在本机，权限 `0600`；满 1 MB 时轮换，只保留上一份。
+  - 日志写不进去时，读写配置会停止；加密变量照常由弹窗把关。
+
+### 变更
+
+- `nanokey keys` 会在配置变量名后加 ` [config]`，`nanokey list` 会在只含配置的保险库后加 ` [config]`，解析这些输出的脚本需要留意。
+- 同一个变量名同时出现在保险库文件和配置里时，NanoKey 会停止操作并报错，不会猜用哪一个。
+- Touch ID 等待超时，现在会明确提示超时，不再显示为取消。
+
 ## [0.5.0] - 2026-12-27
 
 升级时请同时替换 App 和命令行工具，并重启 App。原有的主密钥、密钥库和偏好设置原样可用。
@@ -152,6 +173,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.6.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.5.0
 [0.4.2]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.2
 [0.4.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.1
