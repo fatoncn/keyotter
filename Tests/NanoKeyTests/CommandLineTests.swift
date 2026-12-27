@@ -10,12 +10,14 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(help.status, 0)
         XCTAssertEqual(help.stderr, "")
         let rules = [
-            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "--only API_TOKEN,DB_URL -- ",
+            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list", "-p <项目> -e <dev|staging|prod>",
+            "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
-            "2 小时授权时不弹窗", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
-            "printf '%s' \"$VAL\" | nanokey set --file", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
+            "有效 2 小时", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
+            "printf '%s' \"$VAL\" | nanokey set -p", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
+        XCTAssertTrue((36...44).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
         let mistake = try cli("run")
@@ -72,7 +74,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         )
         try service.start()
         defer { service.stop() }
-        XCTAssertTrue(try cli("status").stdout.contains("已锁定"))
+        XCTAssertTrue(try cli("status").stdout.contains("受保护中 · 无活动免弹授权"))
         XCTAssertFalse(try cli("status").stdout.contains("默认保险库目录"))
 
         let (vaults, other) = (directory + "/vaults", directory + "/other")
@@ -91,6 +93,71 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try cli("keys", "--file", "./work.yaml", in: other).stdout, "IN_CWD\n")
         XCTAssertEqual(try cli("config", "--clear-vault-dir").status, 0)
         XCTAssertEqual(try cli("keys", "--file", "work.yaml", in: other).stdout, "IN_CWD\n")
+    }
+
+    func testDefaultDirectoryResolution() throws {
+        let vaults = directory + "/vaults"
+        try FileManager.default.createDirectory(atPath: vaults + "/web", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: directory + "/outside", withIntermediateDirectories: true)
+        try "x".write(toFile: directory + "/outside/x.yaml", atomically: true, encoding: .utf8)
+        XCTAssertEqual(symlink(directory + "/outside", vaults + "/link"), 0)
+        let store = KeyStore(directory: directory)
+        XCTAssertThrowsError(try store.vaultPath(project: "web", environment: "dev"))
+        try store.setDefaultVaultDirectory(vaults)
+
+        for inside in ["work.yaml", "web/dev.yaml", "web/../work.yaml", "new/dev.yaml"] {
+            XCTAssertEqual(try store.vaultPath(for: inside), vaults + "/" + inside)
+        }
+        for outside in ["web/../../outside/x.yaml", "link/x.yaml", "link/new.yaml", "..", "new/../../outside/x.yaml"] {
+            XCTAssertThrowsError(try store.vaultPath(for: outside), outside)
+        }
+        XCTAssertThrowsError(try store.vaultPath(project: "link", environment: "x"))
+        XCTAssertEqual(try store.vaultPath(for: directory + "/a.yaml"), directory + "/a.yaml")
+        XCTAssertEqual(try store.vaultPath(for: "./web/dev.yaml"), FileManager.default.currentDirectoryPath + "/web/dev.yaml")
+        XCTAssertEqual(try store.vaultPath(for: "~/a.yaml"), userHomeDirectory() + "/a.yaml")
+
+        XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev"), vaults + "/web/dev.yaml")
+        for name in ["", "..", "a/b", "a.b", "-e", "a b", "wеb"] {
+            XCTAssertThrowsError(try store.vaultPath(project: name, environment: "dev"), name)
+            XCTAssertThrowsError(try store.vaultPath(project: "web", environment: name), name)
+        }
+        for (existing, others) in [("env", ["yaml", "yml", "json"]), ("json", ["yaml", "yml"]), ("yml", ["yaml"])] {
+            try "x".write(toFile: vaults + "/web/dev." + existing, atomically: true, encoding: .utf8)
+            XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev"), vaults + "/web/dev." + existing, "\(others)")
+        }
+    }
+
+    func testListNeedsNoAgent() throws {
+        let vaults = directory + "/vaults"
+        for path in ["b/nested", ".git", "a"] {
+            try FileManager.default.createDirectory(atPath: vaults + "/" + path, withIntermediateDirectories: true)
+        }
+        for path in ["z.yaml", "a/prod.yml", "b/nested/x.json", "b/dev.env", "a/notes.txt", ".git/c.yaml", ".hidden.yaml"] {
+            try "x".write(toFile: vaults + "/" + path, atomically: true, encoding: .utf8)
+        }
+        XCTAssertEqual(symlink(vaults, vaults + "/loop"), 0)
+        XCTAssertEqual(symlink(vaults + "/gone", vaults + "/dangling.yaml"), 0)
+        XCTAssertEqual(symlink("/etc/hosts", vaults + "/outside.yaml"), 0)
+        XCTAssertEqual(try cli("list", in: vaults).stdout, "z.yaml\n", "one level without a default directory")
+        XCTAssertEqual(try cli("config", "--vault-dir", vaults).status, 0)
+        XCTAssertEqual(try cli("list").stdout, "a/prod.yml\nb/dev.env\nb/nested/x.json\nz.yaml\n")
+        let empty = try cli("list", "extra")
+        XCTAssertEqual(empty.status, 2)
+    }
+
+    func testVaultOptionsAreValidated() throws {
+        XCTAssertEqual(try cli("config", "--vault-dir", directory).status, 0)
+        for arguments in [
+            ["keys"], ["keys", "-p", "web"], ["keys", "-e", "dev"], ["keys", "--file", "a.yaml", "-p", "web", "-e", "dev"],
+            ["set", "--file", "a.yaml", "-p", "web", "-e", "dev", "KEY"], ["keys", "-p", "a", "--project", "b", "-e", "dev"],
+            ["run", "-p", "web", "--", "true"], ["run", "--file", "a.yaml", "--scope", "forever", "--", "true"],
+            ["run", "--file", "a.yaml", "--reason", String(repeating: "字", count: 121), "--", "true"]
+        ] {
+            XCTAssertEqual(try start(Self.cliPath, arguments)().status, 2, "\(arguments)")
+        }
+        // Refused before anything is created.
+        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "KEY", input: "v").status, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/web"))
     }
 
     func testConfigRejectsBadInput() throws {

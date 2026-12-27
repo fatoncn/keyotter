@@ -45,6 +45,20 @@ struct StuckSealer: KeySealer {
     }
 }
 
+extension ApprovalDecision {
+    static let once = allow(.once)
+    static let session = allow(.session)
+}
+
+/// A process whose start time follows its PID, so equal PIDs mean the same instance.
+func processNode(
+    _ pid: pid_t, _ ppid: pid_t, _ path: String, _ argv: [String] = [], cwd: String? = nil, start: UInt64? = nil
+) -> ProcessNode {
+    ProcessNode(
+        identity: .init(pid: pid, startSec: start ?? UInt64(pid), startUsec: 0), ppid: ppid, path: path, cwd: cwd, argv: argv
+    )
+}
+
 /// Starts a program with full control over argv, including argv[0].
 func spawn(_ path: String, _ arguments: [String], environment: [String] = []) throws -> pid_t {
     var argv = arguments.map { strdup($0) } + [nil]

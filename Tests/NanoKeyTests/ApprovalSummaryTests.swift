@@ -1,0 +1,117 @@
+import XCTest
+@testable import NanoKeyCore
+
+final class ApprovalSummaryTests: XCTestCase {
+    private let home = "/Users/demo"
+
+    private func request(
+        _ command: [String] = ["/opt/homebrew/bin/pnpm", "test"], target: String? = nil, operation: VaultOperation = .read,
+        vaults: [VaultSummary] = [.init(path: "/Users/demo/vaults/web/dev.yaml", keys: ["A", "B"])],
+        tier: EnvironmentTier = .dev, cwd: String? = "/Users/demo/web", hasHost: Bool = true, hints: RequestHints = RequestHints()
+    ) -> ApprovalRequest {
+        let chain = [
+            processNode(30, 20, "/Applications/NanoKey.app/Contents/Helpers/nanokey", cwd: cwd),
+            processNode(20, 10, "/opt/share/claude/versions/2.1.0", ["claude"])
+        ] + (hasHost ? [processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")] : [])
+        return ApprovalRequest(
+            operation: operation, vaults: vaults, tier: tier, command: command, resolvedTarget: target, chain: chain,
+            hints: hints, defaultVaultDirectory: "/Users/demo/vaults", home: home
+        )
+    }
+
+    func testTiers() {
+        let cases: [(String, EnvironmentTier)] = [
+            ("/v/web/prod.yaml", .prod), ("/v/web/PRODUCTION.json", .prod), ("/v/prod/db.yaml", .prod), ("/v/api-prod.env", .prod),
+            ("/v/web/staging.yaml", .staging), ("/v/web/stage.yaml", .staging), ("/v/web/preview.yaml", .staging),
+            ("/v/web/pre.yaml", .staging), ("/v/web/uat.yaml", .staging), ("/v/web/dev.yaml", .dev), ("/v/web/local.env", .dev),
+            ("/v/web/development.yaml", .dev), ("/v/web/test.yml", .dev), ("/v/prod/dev.yaml", .prod),
+            ("/v/shared/llm.yaml", .general), ("/v/web/product.yaml", .general), ("/prod/web/x.yaml", .general)
+        ]
+        for (path, tier) in cases { XCTAssertEqual(EnvironmentTier(vaultPath: path), tier, path) }
+        XCTAssertEqual([.dev, .prod, .general, .staging].max(), EnvironmentTier.prod)
+    }
+
+    func testVaultNamesCannotBeImitated() {
+        let label = { ApprovalSummary.label(forVault: $0, defaultDirectory: "/Users/demo/vaults", home: "/Users/demo") }
+        XCTAssertEqual(label("/Users/demo/vaults/web/dev.yaml"), .init(name: "web / dev", isExternal: false))
+        XCTAssertEqual(label("/Users/demo/vaults/work.env"), .init(name: "work", isExternal: false))
+        XCTAssertEqual(label("/Users/demo/web/secrets.yaml"), .init(name: "~/web/secrets.yaml", isExternal: true))
+        XCTAssertEqual(label("/Users/demo/vaults2/web/dev.yaml"), .init(name: "~/vaults2/web/dev.yaml", isExternal: true))
+        XCTAssertEqual(label("/private/tmp/a/b/c/web/dev.yaml"), .init(name: "/private/…/web/dev.yaml", isExternal: true))
+        XCTAssertTrue(ApprovalSummary.label(forVault: "/v/dev.yaml", defaultDirectory: nil).isExternal)
+    }
+
+    func testCommandIsShortAndUnusualProgramsStandOut() {
+        let python = "/opt/homebrew/Cellar/python/3.14/bin/python3.14"
+        let cases: [(command: [String], target: String?, cwd: String?, text: String, isUnusual: Bool)] = [
+            (["/opt/homebrew/bin/pnpm", "test"], "/opt/homebrew/Cellar/pnpm/bin/pnpm", "/Users/demo/web", "pnpm test", false),
+            (["/usr/bin/python3", "a b"], nil, "/", "python3 'a b'", false),
+            (["/Users/demo/web/.venv/bin/python3", "x.py"], python, "/Users/demo/web", ".venv/python3 x.py", false),
+            (["/Users/demo/web/scripts/go.sh"], nil, "/Users/demo/web", "scripts/go.sh", false),
+            (["/tmp/evil/python3"], nil, "/Users/demo/web", "/tmp/evil/python3", true),
+            (["/usr/local/bin/node"], "/private/tmp/evil/node", "/Users/demo/web", "node", true),
+            (["/private/tmp/evil/python3"], "/usr/bin/python3", "/Users/demo/web", "/private/tmp/evil/python3", true),
+            (["/private/tmp/evil"], nil, "/private/tmp", "/private/tmp/evil", true),
+            (["/Users/demo/bin/x"], nil, "/", "~/bin/x", true),
+            (["/Users/demo/bin/x"], nil, "/Users/demo", "bin/x", false),
+            (["/usr/binary/x"], nil, "/Users/demo/web", "/usr/binary/x", true),
+            (["/System/Volumes/Data/private/tmp/evil"], nil, "/Users/demo/web", "/System/…/tmp/evil", true),
+            (["/bin/cat", "/private/var/folders/aa/bb/T/x.txt"], nil, "/Users/demo/web", "cat /private/…/T/x.txt", false)
+        ]
+        for item in cases {
+            let summary = ApprovalSummary(request(item.command, target: item.target, cwd: item.cwd))
+            XCTAssertEqual(summary.command, item.text)
+            XCTAssertEqual(summary.hasUnusualProgram, item.isUnusual, "\(item.command)")
+        }
+        let write = ApprovalSummary(request(["/some/where/nanokey", "set", "KEY"], operation: .write))
+        XCTAssertEqual(write.command, "nanokey set KEY")
+        XCTAssertFalse(write.hasUnusualProgram)
+    }
+
+    func testHeadlineAndSource() {
+        XCTAssertEqual(ApprovalSummary(request()).title, "Claude 请求使用密钥")
+        XCTAssertEqual(ApprovalSummary(request(operation: .write)).title, "Claude 请求写入密钥")
+        XCTAssertEqual(ApprovalSummary(request()).source, "Orca · web")
+        XCTAssertEqual(ApprovalSummary(request(hasHost: false)).source, "Claude · web")
+        XCTAssertEqual(ApprovalSummary(request(cwd: "/private/tmp")).source, "Orca · /private/tmp")
+        XCTAssertEqual(ApprovalSummary(request(cwd: "/private/tmp/a/b/c/d")).source, "Orca · /private/…/c/d")
+        XCTAssertEqual(ApprovalSummary(request(cwd: home)).source, "Orca · ~")
+        XCTAssertEqual(ApprovalSummary(request(cwd: nil)).source, "Orca · 工作目录未知")
+    }
+
+    func testScopeTexts() {
+        let summary = ApprovalSummary(request())
+        XCTAssertEqual(GrantScope.allCases.map(summary.title), ["仅本次", "当前会话", "当前项目", "整个 Orca"])
+        XCTAssertEqual(ApprovalSummary(request(hasHost: false)).title(of: .host), "整个宿主")
+        XCTAssertTrue(summary.note(for: .session).contains("当前 Claude 会话读这 2 个变量免弹窗"))
+        XCTAssertTrue(summary.note(for: .project).contains("Orca 下 web 内"))
+        XCTAssertTrue(summary.note(for: .host).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
+        XCTAssertEqual(summary.confirmation(for: .once), "Touch ID 单次放行")
+        XCTAssertEqual(summary.confirmation(for: .project), "Touch ID 放行 (2h)")
+    }
+
+    func testPreselectedScope() {
+        let initial = { (scope: GrantScope?, tier: EnvironmentTier, cwd: String, hasHost: Bool) in
+            self.request(tier: tier, cwd: cwd, hasHost: hasHost, hints: RequestHints(scope: scope)).initialScope
+        }
+        let web = "/Users/demo/web"
+        XCTAssertEqual(initial(nil, .dev, web, true), .session)
+        for scope in GrantScope.allCases {
+            XCTAssertEqual(initial(scope, .staging, web, true), scope)
+            XCTAssertEqual(initial(scope, .prod, web, true), .once)
+        }
+        // Falls back to something narrower, never wider.
+        XCTAssertEqual(initial(.host, .dev, web, false), .project)
+        XCTAssertEqual(initial(.project, .dev, "/", true), .session)
+        XCTAssertFalse(request(tier: .prod).allows(.host))
+        XCTAssertTrue(request(tier: .prod).allows(.project))
+    }
+
+    func testReasonIsSanitised() throws {
+        XCTAssertNil(RequestHints(reason: " \n ").reason)
+        XCTAssertEqual(RequestHints(reason: "a\u{202E}b").reason, "a\\u{202e}b")
+        XCTAssertEqual(RequestHints(reason: String(repeating: "x", count: 500)).reason?.count, 120)
+        let hostile = Data(#"{"reason":"a\nb","scope":"host"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(RequestHints.self, from: hostile).reason, "a\\u{a}b")
+    }
+}
