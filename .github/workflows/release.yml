@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate version and tag
+        run: |
+          set -euo pipefail
+          LINE_COUNT="$(awk 'END { print NR }' VERSION)"
+          if [[ "$LINE_COUNT" -ne 1 ]]; then
+            echo "Invalid VERSION: expected single line, got ${LINE_COUNT} lines" >&2
+            exit 1
+          fi
+          VERSION=""
+          IFS= read -r VERSION < VERSION || [[ -n "$VERSION" ]]
+          VERSION="${VERSION%$'\r'}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "Invalid VERSION content: $VERSION" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            EXPECTED="v${VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "$EXPECTED" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match VERSION (${EXPECTED})" >&2
+              exit 1
+            fi
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "TAG=v${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install sops and age
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install sops age
+
+      - name: Run tests
+        run: swift test
+
+      - name: Build universal release archive
+        run: ./scripts/build-app.sh --universal
+
+      - name: Verify binaries, signatures and archive
+        run: |
+          set -euo pipefail
+          APP="dist/NanoKey.app"
+          ZIP="NanoKey-${TAG}-macos-universal.zip"
+          test -f "dist/${ZIP}"
+          test -f "dist/${ZIP}.sha256"
+          test -f "${APP}/Contents/Resources/AppIcon.icns"
+          for BINARY in "${APP}/Contents/MacOS/NanoKey" "${APP}/Contents/Helpers/nanokey"; do
+            ARCHS="$(lipo -archs "$BINARY")"
+            echo "${BINARY}: ${ARCHS}"
+            if [[ "$ARCHS" != *arm64* || "$ARCHS" != *x86_64* ]]; then
+              echo "Expected arm64 and x86_64" >&2
+              exit 1
+            fi
+            vtool -show-build "$BINARY" | awk '
+              /\(architecture x86_64\):/ { arch="x86_64" }
+              /\(architecture arm64\):/  { arch="arm64" }
+              $1 == "minos" { minos[arch] = $2; count++ }
+              END {
+                printf "minos: x86_64=%s arm64=%s\n", minos["x86_64"], minos["arm64"]
+                if (count != 2 || minos["x86_64"] != "14.0" || minos["arm64"] != "14.0") {
+                  print "Expected minos 14.0 on both slices" > "/dev/stderr"
+                  exit 1
+                }
+              }
+            '
+            for ARCH in arm64 x86_64; do
+              DETAILS="$(codesign -dv --entitlements - -a "$ARCH" "$BINARY" 2>&1)"
+              # Only the flags count: the output also contains the path, which may include "runtime".
+              if ! grep -Eq '^CodeDirectory .*flags=.*\([^)]*runtime' <<<"$DETAILS" || [[ "$DETAILS" == *get-task-allow* ]]; then
+                echo "Unexpected signature (${ARCH}):" >&2
+                echo "$DETAILS" >&2
+                exit 1
+              fi
+            done
+          done
+          codesign --verify --deep --strict "$APP"
+          (cd dist && shasum -a 256 -c "${ZIP}.sha256")
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          awk -v ver="$VERSION" '
+            found && /^## \[/ { exit }
+            found && /^\[.*\]: https?:\/\// { exit }
+            index($0, "## [" ver "]") == 1 && (length($0) == length("## [" ver "]") || substr($0, length("## [" ver "]") + 1, 1) == " ") { found=1; next }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > /tmp/release-notes.md
+
+          if [[ -s /tmp/release-notes.md ]]; then
+            echo "Extracted release notes for ${TAG}:"
+            cat /tmp/release-notes.md
+          else
+            echo "No matching CHANGELOG section for ${VERSION}; will fall back to generated notes."
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ZIP="dist/NanoKey-${TAG}-macos-universal.zip"
+          SHA="${ZIP}.sha256"
+          API_OUT="$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)" && API_RC=0 || API_RC=$?
+          HTTP_STATUS="$(printf '%s\n' "$API_OUT" | awk 'NR==1 { sub(/\r$/, ""); if ($1 ~ /^HTTP\//) print $2 }')"
+
+          case "$HTTP_STATUS" in
+            200)
+              gh release upload "$TAG" "$ZIP" "$SHA" --clobber || exit $?
+              EDIT_ARGS=("$TAG" --title "NanoKey $TAG")
+              if [[ "$VERSION" == *-* ]]; then
+                EDIT_ARGS+=(--prerelease)
+              else
+                EDIT_ARGS+=(--prerelease=false)
+              fi
+              if [[ -s /tmp/release-notes.md ]]; then
+                EDIT_ARGS+=(--notes-file /tmp/release-notes.md)
+              fi
+              gh release edit "${EDIT_ARGS[@]}" || exit $?
+              ;;
+            404)
+              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" --title "NanoKey $TAG")
+              if [[ "$VERSION" == *-* ]]; then
+                CREATE_ARGS+=(--prerelease --latest=false)
+              fi
+              if [[ -s /tmp/release-notes.md ]]; then
+                CREATE_ARGS+=(--notes-file /tmp/release-notes.md)
+              else
+                CREATE_ARGS+=(--generate-notes)
+              fi
+              gh release create "${CREATE_ARGS[@]}" || exit $?
+              ;;
+            *)
+              echo "Failed to query release ${TAG} (HTTP status: ${HTTP_STATUS:-unknown}, exit: ${API_RC})" >&2
+              printf '%s\n' "$API_OUT" >&2
+              exit 1
+              ;;
+          esac

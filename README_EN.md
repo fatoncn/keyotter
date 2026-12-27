@@ -1,0 +1,221 @@
+<div align="center">
+  <img src="docs/images/nanokey-logo.png" width="96" alt="NanoKey">
+
+  # NanoKey
+
+  **A small native macOS key keeper: when an AI agent or script needs a secret, you see what it wants and approve with Touch ID**
+
+  Files are encrypted by standard <a href="https://github.com/getsops/sops">sops</a> / <a href="https://github.com/FiloSottile/age">age</a>. NanoKey only guards the master key and verifies who is asking.
+
+  <p>
+    <a href="https://github.com/fatoncn/nanokey/releases/latest"><img src="https://img.shields.io/github/v/release/fatoncn/nanokey?label=Release&color=4F5BD5" alt="GitHub Release"></a>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20(Universal)-111827" alt="macOS 14+ Universal">
+    <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138" alt="Swift 5.10+">
+    <img src="https://img.shields.io/badge/SOPS%20%2B%20age-standard%20format-10B981" alt="Standard SOPS + age format">
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6" alt="MIT License"></a>
+  </p>
+
+  <p>
+    <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./CHANGELOG.md">Changelog (Chinese)</a>
+  </p>
+
+  <p>
+    <img src="docs/images/approval-dev.png" width="370" alt="Approval window for a development vault: secrets, command, source" valign="top">
+    &nbsp;&nbsp;
+    <img src="docs/images/approval-prod.png" width="370" alt="Approval window for a production vault: red badge, one-time approval preselected" valign="top">
+  </p>
+</div>
+
+---
+
+The app and the command line are currently in Chinese only.
+
+## Why NanoKey
+
+1. **No plaintext secrets within an agent's reach.** Anything can read a project's `.env`, and one `cat` puts it into a model's context. NanoKey injects variables only into the command you approved and never prints a secret value itself.
+2. **The login keychain does not stop your own processes.** Items stored with `/usr/bin/security` trust that tool by default, so any program running as you can call it and read them silently. NanoKey seals its master key with the Secure Enclave, and every unseal needs Touch ID or your login password.
+3. **No backend and no lock-in.** Vaults are ordinary SOPS files that sync through a private Git repository. With the recovery code, plain `sops` decrypts them on any platform.
+
+## Installation & Quick Start
+
+Requires **macOS 14 (Sonoma) or later** on a **Mac with a Secure Enclave**: any Apple silicon Mac, or an Intel Mac with a T2 chip. Without Touch ID, you approve with your login password.
+
+### Option 1: Download a release (recommended)
+
+1. Download `NanoKey-v*-macos-universal.zip` and its `.sha256` from [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest), then verify them in the download folder:
+
+   ```sh
+   shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
+   ```
+
+2. Unzip and drag `NanoKey.app` into `/Applications`.
+3. Install the dependencies and link the command-line tool into your `PATH`:
+
+   ```sh
+   brew install sops age
+   mkdir -p ~/.local/bin
+   ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
+   ```
+
+   **Link it, never copy it.** The app and the command line verify each other's signatures, and a copied `nanokey` does not work.
+
+4. **First launch**: releases are not notarized by Apple, so macOS blocks them at first. Once the source and checksum are confirmed, click **Open Anyway** at the bottom of **System Settings → Privacy & Security**, or clear the download attributes. Do the latter as well if `nanokey` is still blocked in the terminal:
+
+   ```sh
+   xattr -cr /Applications/NanoKey.app
+   open /Applications/NanoKey.app
+   ```
+
+### Option 2: Build from source
+
+Requires Swift 5.10+:
+
+```sh
+brew install sops age
+git clone https://github.com/fatoncn/nanokey.git
+cd nanokey
+swift test
+./scripts/build-app.sh
+ditto dist/NanoKey.app /Applications/NanoKey.app
+open /Applications/NanoKey.app
+```
+
+Then create the link from step 3 above. To upgrade, quit the app, delete the old `/Applications/NanoKey.app`, put the new one in place and reopen it.
+
+### First use
+
+1. Click the key icon in the menu bar and choose 「初始化新密钥…」 (create a new key). **Write down the recovery code offline: it is shown once**, and it is the only way to decrypt after changing or resetting your Mac. If you already have one, choose 「导入恢复码…」 (import a recovery code).
+2. Set the default vault directory, store a secret and use it:
+
+   ```sh
+   mkdir -p ~/vaults
+   nanokey config --vault-dir ~/vaults
+   nanokey set -p webapp -e dev API_TOKEN
+   nanokey run -p webapp -e dev --reason 'integration tests' -- pnpm test:integration
+   ```
+
+## Best Practices
+
+### 1. One private Git repository, layered by project and environment
+
+```text
+vaults/
+├── .gitignore            # .env*  *.agekey  keys.txt  *.dec.*  *.tmp
+├── shared/llm.yaml       # used by several projects
+└── webapp/
+    ├── dev.yaml          # nanokey run -p webapp -e dev
+    ├── staging.yaml
+    └── prod.yaml
+```
+
+Layer shared and project secrets; for duplicate names the `-p/-e` vault wins:
+
+```sh
+nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
+```
+
+Keep the repository private: SOPS encrypts values only, so **file names and variable names stay readable**.
+
+### 2. Rules for AI agents
+
+Paste this into your project's `AGENTS.md` or `CLAUDE.md` and replace `webapp`:
+
+```markdown
+## Secrets
+
+NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|prod>`. Full rules: `nanokey --help`.
+
+- Look first: `nanokey status`, `nanokey list` and `nanokey keys -p webapp -e dev` neither decrypt nor prompt.
+- Request only the variables you need, and say why:
+  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason 'integration tests' -- pnpm test`
+- Pick the narrowest `--scope` that works: `once` for occasional use, `session` only for repeated use. Use `once` for production.
+- Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
+- The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
+- Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
+- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
+```
+
+### 3. Choosing a scope
+
+| Scope | Good for | Lasts | Who can use the approved variables |
+| --- | --- | --- | --- |
+| `once` | Deployments, migrations, anything in production | This command | Only this command |
+| `session` | One agent session running tests repeatedly | 2 hours | Any command in that session |
+| `project` | Several agents or tabs on one project | 2 hours | Any process of the same application working inside the project |
+| `host` | Rarely needed; you trust every session in the application | 2 hours | Every session in that terminal, editor or orchestrator |
+
+- Grants cover only the approved variables. Other variables and writes need their own approval.
+- **Production** vaults (named `prod` or `production`) always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
+- Locking the screen, sleeping, pressing `⌘L` in the menu or running `nanokey lock` revokes every grant and wipes the master key from memory.
+- Without Touch ID, or when it fails, macOS asks for your login password instead.
+
+### 4. More devices and other platforms
+
+**A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`.
+
+**Linux servers and GitHub Actions**: NanoKey is not needed. Set `SOPS_AGE_KEY` and use plain `sops` on the same files:
+
+```sh
+sops exec-env webapp/staging.yaml './scripts/deploy.sh'
+```
+
+The recovery code opens every vault, so avoid putting it into CI. Generate a separate key with `age-keygen` and add it only to the files CI needs:
+
+```sh
+# Run once on your own Mac (zsh) and paste the recovery code when asked
+read -rs 'SOPS_AGE_KEY?Recovery code: ' && export SOPS_AGE_KEY
+sops rotate -i --add-age 'age1…CI public key' webapp/staging.yaml
+unset SOPS_AGE_KEY
+```
+
+## Command Reference
+
+```sh
+nanokey status                                  # state, default directory, active grants
+nanokey list                                    # all vaults
+nanokey keys -p webapp -e dev                   # variable names, without decrypting
+nanokey set -p webapp -e dev API_TOKEN          # hidden prompt, or read from a pipe
+nanokey run -p webapp -e dev -- <command>       # inject and run
+nanokey revoke --all                            # or --id <grant>
+nanokey lock                                    # revoke everything and wipe the key
+nanokey config --vault-dir ~/vaults             # or --clear-vault-dir
+```
+
+- **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
+- **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
+- **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
+- **Python virtual environments**: `-- .venv/bin/python app.py` works as is.
+
+## Releasing
+
+1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
+2. Run the Release workflow by hand on `main`. It tests, packages and verifies without publishing.
+3. When it passes, push the matching tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The workflow runs again and publishes the GitHub Release.
+
+`./scripts/build-app.sh --universal` builds the same package locally and needs the full Xcode.
+
+## Security Boundaries
+
+NanoKey keeps plaintext secrets off the disk and out of command-line arguments and model contexts, and stops processes from using secrets without your knowledge. It does not protect against:
+
+- **The approved command itself.** It can read and print what it receives, and other processes of the same user may see its environment. Any scope wider than `once` lets processes in that scope read the approved variables with any command.
+- **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
+- **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
+- **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json` so that new vaults are encrypted to someone else.
+- **Memory remnants.** Master key buffers are wiped, but copies inside system frameworks cannot be guaranteed.
+
+## Privacy & Uninstalling
+
+No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`.
+
+**Confirm that your recovery code is backed up offline before uninstalling.** Without it, deleting `keystore.json` makes every vault unreadable for good. Quit NanoKey from the menu bar, then run:
+
+```sh
+rm -rf /Applications/NanoKey.app
+rm -f ~/.local/bin/nanokey
+rm -rf ~/Library/Application\ Support/NanoKey
+```
+
+## License
+
+[MIT](./LICENSE)

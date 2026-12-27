@@ -1,69 +1,266 @@
-# NanoKey
+<div align="center">
+  <img src="docs/images/nanokey-logo.png" width="96" alt="NanoKey">
 
-轻量的原生 macOS 密钥管家：文件加密交给标准的 [sops](https://github.com/getsops/sops) / [age](https://github.com/FiloSottile/age)，NanoKey 只负责保管主密钥、弹窗核实是谁在用、用 Touch ID 放行。
+  # NanoKey
 
-适合让后台 AI agent 或脚本使用密钥：命令拿得到环境变量，NanoKey 自己不会把密钥值打印到终端。
+  **轻量的原生 macOS 密钥管家：AI agent 和脚本要用密钥时，先弹窗让你看清，再用 Touch ID 放行**
 
-## 工作方式
+  文件加密交给标准的 <a href="https://github.com/getsops/sops">sops</a> / <a href="https://github.com/FiloSottile/age">age</a>，NanoKey 只负责保管主密钥、核实是谁在用。
 
-1. 主密钥（`AGE-SECRET-KEY-1…`）由本机安全隔区封存，解封要通过 Touch ID 或登录密码。不使用登录钥匙串。
-2. 进程执行 `nanokey run` 时，菜单栏里的 `NanoKey.app` 弹窗，用三行说清要用哪些密钥、执行什么命令、从哪里来。完整路径、参数和调用进程链在「查看完整路径与进程链」里；要执行的程序不在常规位置时，会给出警示并自动展开。
-3. 你选择放行范围，验证一次 Touch ID：
+  <p>
+    <a href="https://github.com/fatoncn/nanokey/releases/latest"><img src="https://img.shields.io/github/v/release/fatoncn/nanokey?label=Release&color=4F5BD5" alt="GitHub Release"></a>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20(Universal)-111827" alt="macOS 14+ Universal">
+    <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138" alt="Swift 5.10+">
+    <img src="https://img.shields.io/badge/SOPS%20%2B%20age-%E6%A0%87%E5%87%86%E6%A0%BC%E5%BC%8F-10B981" alt="SOPS + age 标准格式">
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6" alt="MIT License"></a>
+  </p>
 
-   | 范围 | 之后谁可以免弹窗 |
-   | --- | --- |
-   | 仅本次 | 没有，用完即清除主密钥 |
-   | 当前会话 | 同一个 AI agent、worker 或标签页里的 shell |
-   | 当前项目 | 同一个应用里，工作目录在该项目内的所有会话 |
-   | 整个应用 | 该终端、编辑器或编排器里的所有会话 |
+  <p>
+    <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./CHANGELOG.md">更新日志 (CHANGELOG)</a>
+  </p>
 
-   后三种有效 2 小时，只覆盖这次批准的那几个变量；同一保险库的其他变量、写入操作都要另行批准。锁屏、休眠或手动收回后立即失效。
-4. `sops` 解密后，`nanokey` 把结果放进环境变量，直接执行弹窗里展示的那个程序。
+  <p>
+    <img src="docs/images/approval-dev.png" width="370" alt="开发环境的审批弹窗：密钥、执行、来源三行" valign="top">
+    &nbsp;&nbsp;
+    <img src="docs/images/approval-prod.png" width="370" alt="生产环境的审批弹窗：红色标记，预选仅本次，不能放行给整个应用" valign="top">
+  </p>
+</div>
 
-名字里带 `prod` 或 `production` 的保险库按生产环境处理：弹窗标红，总是预选「仅本次」，且不能放行给整个应用。`staging`、`dev` 等也有各自的标记。
+---
 
-## 构建
+## 为什么做 NanoKey
 
-需要 macOS 14+、带安全隔区的 Mac、Swift 5.10+。
+1. **不再把明文密钥放在 agent 手边。** 项目里的 `.env` 谁都能读，AI agent 随手 `cat` 一下，密钥就进了模型上下文。NanoKey 只把变量注入你批准的那条命令，自己不会把密钥值打印到终端。
+2. **登录钥匙串挡不住同一用户的进程。** 用 `/usr/bin/security` 存进去的条目默认信任这个工具本身，任何以你的身份运行的程序都能调用它静默读取。NanoKey 的主密钥由安全隔区封存，每次解封都要通过 Touch ID 或登录密码。
+3. **没有后端，也不锁定你。** 保险库就是标准的 SOPS 文件，放进私有 Git 仓库即可同步。有恢复码就能脱离 NanoKey，在任何平台用原生 `sops` 解密。
+
+**工作方式**：进程执行 `nanokey run` → 弹窗用三行说清用哪些密钥、执行什么命令、从哪里来 → 你选择放行范围并验证 Touch ID → `sops` 解密，变量注入弹窗里展示的那个程序。点「查看完整路径与进程链」可以核对[全部细节](docs/images/approval-details.png)；要执行的程序不在常规位置时，会给出警示并自动展开。
+
+## 安装与快速开始
+
+需要 **macOS 14（Sonoma）或更高版本**，以及**带安全隔区的 Mac**：所有 Apple 芯片机型，或带 T2 芯片的 Intel 机型。没有 Touch ID 时，用登录密码放行。
+
+### 方式一：下载安装包（推荐）
+
+1. 从 [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest) 下载 `NanoKey-v*-macos-universal.zip` 和同名的 `.sha256`，在下载目录里校验：
+
+   ```sh
+   shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
+   ```
+
+2. 解压，把 `NanoKey.app` 拖进 `/Applications`。
+3. 安装依赖，并把命令行工具软链接到 `PATH` 里的目录：
+
+   ```sh
+   brew install sops age
+   mkdir -p ~/.local/bin
+   ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
+   ```
+
+   **必须软链接，不能复制。** App 与命令行会互相核对签名，单独复制出来的 `nanokey` 无法工作。找不到命令时，确认 `~/.local/bin` 在 `PATH` 里。
+
+4. **首次打开**：安装包没有经过 Apple 公证，系统会拦下它。确认来源和校验和无误后，到「系统设置 → 隐私与安全性」底部点「仍要打开」。也可以清除下载标记再启动；如果之后终端里的 `nanokey` 仍被拦下，同样用它解决：
+
+   ```sh
+   xattr -cr /Applications/NanoKey.app
+   open /Applications/NanoKey.app
+   ```
+
+### 方式二：从源码构建
+
+需要 Swift 5.10+（Xcode 或 Command Line Tools）：
 
 ```sh
 brew install sops age
+git clone https://github.com/fatoncn/nanokey.git
+cd nanokey
 swift test
-./scripts/build-app.sh          # 产出 dist/NanoKey.app
+./scripts/build-app.sh
+ditto dist/NanoKey.app /Applications/NanoKey.app
+open /Applications/NanoKey.app
 ```
 
-命令行工具在 `NanoKey.app/Contents/Helpers/nanokey`，可以软链接到 `PATH`，不要单独复制：App 与命令行会互相核对签名。重新构建后请同时更新两者并重启 App。
+再按上面第 3 步建立软链接。升级时先退出 App，删掉旧的 `/Applications/NanoKey.app` 再放入新版本，然后重新打开。
 
-## 首次使用
+### 首次使用
 
-1. 启动 `NanoKey.app`，菜单栏会出现钥匙图标。
-2. 点图标，选「初始化新密钥…」，把只显示一次的恢复码离线抄存。已有恢复码就选「导入恢复码…」。
-3. 需要的话，设置默认保险库目录：`nanokey config --vault-dir ~/vaults`。
+1. 点菜单栏的钥匙图标，选「初始化新密钥…」，把**只显示一次的恢复码离线抄存**。它是换机或重置后唯一的解密手段。已有恢复码就选「导入恢复码…」。
+2. 设置默认保险库目录：
 
-推荐从菜单栏初始化。`nanokey init` 和 `nanokey import` 也能用；其中 `init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。
+   ```sh
+   mkdir -p ~/vaults
+   nanokey config --vault-dir ~/vaults
+   ```
 
-## 使用
+3. 存一个密钥，用起来：
+
+   ```sh
+   nanokey set -p webapp -e dev API_TOKEN
+   nanokey run -p webapp -e dev --reason '跑集成测试' -- pnpm test:integration
+   ```
+
+`nanokey init` 和 `nanokey import` 也能初始化。`init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。
+
+## 最佳实践
+
+### 1. 私有 Git 仓库，按项目和环境分层
+
+把 `~/vaults` 做成一个**私有** Git 仓库，公共密钥放 `shared/`，其余每个项目一个目录、每个环境一个文件：
+
+```text
+vaults/
+├── .gitignore
+├── shared/
+│   └── llm.yaml          # 多个项目共用
+├── webapp/
+│   ├── dev.yaml          # nanokey run -p webapp -e dev
+│   ├── staging.yaml
+│   └── prod.yaml
+└── worker/
+    └── dev.yaml
+```
+
+`.gitignore` 挡住容易误提交的明文：
+
+```gitignore
+.env*
+*.agekey
+keys.txt
+*.dec.*
+*.tmp
+.DS_Store
+```
+
+公共变量和项目变量可以叠加，同名键以 `-p/-e` 指定的项目保险库为准：
 
 ```sh
-nanokey set -p myapp -e dev API_TOKEN              # 隐藏输入，或从管道读入；文件不存在则新建
-nanokey list                                       # 列出所有保险库
-nanokey keys -p myapp -e dev                       # 只列键名，不解密、不弹窗
-nanokey run -p myapp -e dev -- npm run deploy
-nanokey run --file shared/llm.yaml -p myapp -e dev --only K1,K2 --scope session --reason '跑集成测试' -- ./job
-nanokey status
-nanokey revoke --all
-nanokey lock
-nanokey config --clear-vault-dir
+nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
-- **`-p` 和 `-e`**：`-p myapp -e dev` 就是默认保险库目录里的 `myapp/dev.yaml`，没有时依次找 `.yml`、`.json`、`.env`。和 `--file` 同时用于 `run` 时，它排在最后，同名变量以它为准。
-- **`--file` 怎么找文件**：在默认保险库目录里找，如 `work.yaml`、`shared/llm.yaml`，且不能跳出该目录。以 `/`、`./`、`../`、`~/` 开头，或没有设置默认目录时，按普通路径处理。
-- **`--scope` 和 `--reason`**：调用方用来预选范围、说明用途，最终由你在弹窗里决定。不写 `--scope` 时预选「当前会话」。
-- **环境变量**：默认继承当前环境，但去掉 `BASH_ENV`、`PYTHONPATH`、`NODE_OPTIONS`、`GIT_SSH`、`DYLD_*` 等常见的代码注入变量。需要它们时，把它们存进保险库。`--pristine` 则完全不继承，连 `PATH` 也没有。
+仓库必须私有：SOPS 只加密值，**文件名和变量名都是明文**。环境名请如实写，`prod` 护栏靠它识别。
+
+### 2. 给 AI agent 的接入规则
+
+把下面这段贴进项目的 `AGENTS.md` 或 `CLAUDE.md`，按实际情况改掉 `webapp`：
+
+```markdown
+## 密钥
+
+本项目的密钥由 NanoKey 管理，保险库是 `-p webapp -e <dev|staging|prod>`。完整规范见 `nanokey --help`。
+
+- 先自查：`nanokey status`、`nanokey list`、`nanokey keys -p webapp -e dev` 不解密、不弹窗。
+- 只取需要的变量，并说明用途：
+  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason '跑集成测试' -- pnpm test`
+- `--scope` 选够用的最小范围：偶尔一次用 `once`，本会话反复用才用 `session`。生产环境用 `once`。
+- 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
+- 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
+- 退出码 1 且 stderr 以 `nanokey: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
+- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
+```
+
+### 3. 四档授权范围怎么选
+
+| 范围 | 适合 | 有效期 | 风险边界 |
+| --- | --- | --- | --- |
+| 仅本次 `once` | 部署、迁移、偶尔用一次；所有生产操作 | 这一条命令 | 最小，用完即清除主密钥 |
+| 当前会话 `session` | 一个 agent 会话里反复跑测试、调接口 | 2 小时 | 该会话里的任意命令都能读已批准的变量 |
+| 当前项目 `project` | 同一项目开了多个 agent 或标签页 | 2 小时 | 同一应用里，工作目录在该项目内的任何进程 |
+| 整个应用 `host` | 完全信任该应用里的所有会话，极少需要 | 2 小时 | 该终端、编辑器或编排器里的所有会话 |
+
+- 后三档只覆盖这次批准的变量；同一保险库的其他变量、写入操作都要另行批准。
+- **生产环境**总是预选「仅本次」，且不能放行给整个应用。「当前会话」和「当前项目」仍可手动选择，建议保持「仅本次」。
+- 锁屏、休眠、在菜单里按 `⌘L` 或执行 `nanokey lock`，会立即收回全部授权并清除内存中的主密钥。
+- 没有 Touch ID 或指纹识别失败时，系统会改用登录密码。
+
+### 4. 多台设备与其他平台
+
+**第二台 Mac**：安装 NanoKey，选「导入恢复码…」，克隆私有仓库，再执行 `nanokey config --vault-dir`。两台机器用同一把主密钥，各自由本机的安全隔区封存。
+
+**Linux 服务器和 GitHub Actions**：不需要 NanoKey，配置 `SOPS_AGE_KEY` 后用原生 `sops` 解密同一批文件：
+
+```yaml
+# 前置步骤：检出保险库仓库，并安装 sops
+- name: Deploy
+  env:
+    SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+  run: sops exec-env webapp/staging.yaml './scripts/deploy.sh'
+```
+
+恢复码能解开全部保险库，不建议直接放进 CI。更稳妥的做法是用 `age-keygen` 给 CI 单独生成一把密钥，只加到它需要的文件上：
+
+```sh
+# 在自己的 Mac 上执行一次（zsh），按提示粘贴恢复码
+read -rs 'SOPS_AGE_KEY?恢复码：' && export SOPS_AGE_KEY
+sops rotate -i --add-age 'age1…CI 的公钥' webapp/staging.yaml
+unset SOPS_AGE_KEY
+```
+
+之后用 `nanokey set` 更新这个文件，CI 的密钥依然有效。
+
+## 常用命令速查
+
+| 命令 | 作用 | 弹窗 |
+| --- | --- | :---: |
+| `nanokey status` | 运行状态、默认目录、现有授权 | 否 |
+| `nanokey list` | 列出所有保险库 | 否 |
+| `nanokey keys -p webapp -e dev` | 列出变量名，不解密 | 否 |
+| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建 | 更新已有文件时 |
+| `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时 |
+| `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
+| `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
+| `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除默认保险库目录 | 否 |
+
+`run` 的常用选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `-p <项目> -e <环境>` | 默认目录里的 `<项目>/<环境>.yaml`，没有时依次找 `.yml`、`.json`、`.env`。与 `--file` 同用时排在最后，同名变量以它为准 |
+| `--file <保险库>` | 可重复。在默认目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有设置默认目录时，按普通路径处理 |
+| `--only K1,K2` | 只取这几个变量 |
+| `--scope <范围>` | 预选 `once`、`session`、`project` 或 `host`，不写时预选 `session`，最终由你决定 |
+| `--reason <用途>` | 显示在弹窗里，最长 120 字符 |
+| `--pristine` | 不继承任何环境变量，连 `PATH` 也没有 |
+
+- **退出码**：`0` 成功；`1` 被拒绝或运行错误；`2` 参数错误；`126` 无法执行，或等待确认期间命令的符号链接被改动；`127` 找不到命令。`run` 开始执行后，透传目标命令自己的退出码。
+- **环境变量**：默认继承当前环境，但去掉 `BASH_ENV`、`PYTHONPATH`、`NODE_OPTIONS`、`GIT_SSH`、`DYLD_*` 等常见的代码注入变量。需要它们时，把它们存进保险库。
 - **Python 虚拟环境**：`-- .venv/bin/python app.py` 可以直接用。命令是符号链接时，弹窗的详情里会写明它指向的文件；等待确认期间链接若被改指别处，`nanokey` 会拒绝执行。
 - **较长的值**：终端隐藏输入单行最长 1022 字节，更长的请用管道传入。
+- **文件格式**：支持 `.yaml`、`.yml`、`.json`、`.env` 的顶层键值。
 
-保险库是普通的 SOPS 文件，支持 `.yaml` / `.yml` / `.json` / `.env` 的顶层键值。有恢复码就能脱离 NanoKey，直接用 `sops` 解密。
+## 架构、版本发版与目录结构
+
+纯 SwiftPM 项目，使用 `AppKit/SwiftUI`、`CryptoKit`、`Security` 和 `Darwin`，没有第三方 Swift 依赖。`NanoKey.app` 是常驻菜单栏的守护端，`nanokey` 是它的命令行客户端，两者通过只有当前用户能访问的本地套接字通信。
+
+```text
+nanokey/
+├── VERSION                        # 唯一的版本号来源
+├── CHANGELOG.md                   # 更新日志，发版时自动取用
+├── Package.swift
+├── Sources/
+│   ├── CBSM/                      # 审计令牌相关的系统接口
+│   ├── NanoKeyCore/               # 主密钥封存、授权、进程核验、sops 对接
+│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、初始化窗口
+│   └── nanokey/                   # 命令行客户端
+├── Tests/NanoKeyTests/            # 单元测试与真实 sops/age 端到端测试
+├── scripts/
+│   ├── build-app.sh               # 构建并签名，--universal 产出发行包
+│   └── generate-icon.swift        # 绘制应用图标
+├── docs/images/
+└── .github/workflows/release.yml  # 推送版本标签后自动发布
+```
+
+**发版步骤**：
+
+1. 更新 `VERSION` 和 `CHANGELOG.md`，合入 `main`。
+2. 在 Actions 页面对 `main` 手动运行一次 Release 工作流。它完成测试、打包和校验，但不发布。
+3. 通过后推送同名标签，工作流会再跑一遍并发布 GitHub Release：
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+标签必须与 `VERSION` 一致。带后缀的版本（如 `0.3.0-beta.1`）会标为预发布。本地用 `./scripts/build-app.sh --universal` 可以打出同样的双架构包，需要完整的 Xcode。
 
 ## 安全边界
 
@@ -74,3 +271,27 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 - **命令再去调用的程序。** 弹窗核实的是直接执行的那个程序。脚本内部调用的其他命令仍按继承来的 `PATH` 查找，去掉注入变量的名单也无法穷尽所有工具。对来源不可信的调用方，请要求 `--pristine`。
 - **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `NanoKey.app` 会拿到密钥；被替换的 `keystore.json` 会让新建的保险库加密给别人。
 - **内存残留。** 主密钥缓冲会主动清零，但系统框架内部的副本无法保证。
+
+## 隐私承诺、本地数据与彻底卸载
+
+NanoKey 没有遥测、统计或崩溃上报，自身不发起任何网络请求。
+
+本地数据都在 `~/Library/Application Support/NanoKey/`：
+
+- `keystore.json`：由本机安全隔区封存的主密钥，拷到别的机器上无法解开。
+- `config.json`：默认保险库目录。
+- `agent.sock`：App 与命令行通信的套接字。
+
+**卸载前，先确认恢复码已经离线备份。** 删除 `keystore.json` 后，没有恢复码就再也解不开任何保险库。先从菜单栏退出 NanoKey，再执行：
+
+```sh
+rm -rf /Applications/NanoKey.app
+rm -f ~/.local/bin/nanokey
+rm -rf ~/Library/Application\ Support/NanoKey
+```
+
+保险库文件不受影响，仍可用恢复码和 `sops` 解密。
+
+## 开源协议
+
+[MIT](./LICENSE)
