@@ -261,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.begin { [weak self] response in
             self?.directoryPanel = nil
             guard response == .OK, let path = panel.url?.path else { return }
-            self?.updateConfig { $0.defaultVaultDir = try KeyStore.existingDirectory(path) }
+            self?.updateConfig { $0.defaultVaultDir = try KeyStore.existingVaultDirectory(path) }
         }
     }
 

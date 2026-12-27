@@ -201,6 +201,27 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         }
     }
 
+    /// The default directory is bound to a key like any other. `config` and the folder dialog share this check.
+    func testSharedPlacesCannotBeTheDefaultDirectory() throws {
+        let home = userHomeDirectory()
+        let temporary = try XCTUnwrap(canonicalPath(NSTemporaryDirectory()))
+        for path in ["/", home, "~", "/tmp", "/private/tmp", "/private/var/tmp", temporary, home + "/Downloads", home + "/Desktop"]
+        where canonicalPath(KeyStore.expandingHome(path)) != nil {
+            assertThrows("不能用作密钥库目录") { _ = try KeyStore.existingVaultDirectory(path) }
+            let output = try cli("config", "--vault-dir", path)
+            XCTAssertEqual(output.status, 1, path)
+            XCTAssertTrue(output.stderr.contains("不能用作密钥库目录"), output.stderr)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
+        try makeDirectory(personal)
+        XCTAssertEqual(try KeyStore.existingVaultDirectory(personal), personal)
+
+        // One that an earlier version accepted stays, and other preferences can still be changed.
+        try store.updateConfig { $0.defaultVaultDir = home + "/Downloads" }
+        XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 0)
+        XCTAssertEqual(try store.loadConfig().defaultVaultDir, home + "/Downloads")
+    }
+
     func testQuotedTildeMeansTheHomeDirectory() throws {
         let home = userHomeDirectory()
         XCTAssertEqual(KeyStore.expandingHome("~"), home)

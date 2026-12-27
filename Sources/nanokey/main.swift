@@ -342,7 +342,7 @@ func configure(_ options: inout Options) throws {
         if let bound, let directory {
             try $0.bind(KeyStore.standard.binding(name: bound, directory: directory, key: key ?? bound))
         } else if let directory {
-            $0.defaultVaultDir = try KeyStore.existingDirectory(directory)
+            $0.defaultVaultDir = try KeyStore.existingVaultDirectory(directory)
         }
         if let unbound { try $0.unbind(unbound) }
         if clearsDirectory { $0.defaultVaultDir = nil }

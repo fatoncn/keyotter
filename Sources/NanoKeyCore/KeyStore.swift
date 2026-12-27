@@ -222,7 +222,7 @@ public struct KeyStore: Sendable {
     }
 
     /// The canonical form of a directory, which has to exist.
-    public static func existingDirectory(_ requested: String) throws -> String {
+    static func existingDirectory(_ requested: String) throws -> String {
         var info = stat()
         guard let resolved = realpath(expandingHome(requested), nil) else { throw NanoKeyError("目录不存在：\(requested)") }
         defer { free(resolved) }
@@ -247,10 +247,17 @@ public struct KeyStore: Sendable {
         }
     }
 
+    /// The canonical form of an existing directory that may hold vaults. Not part of loading the preferences:
+    /// a directory chosen in an earlier version keeps working.
+    public static func existingVaultDirectory(_ requested: String) throws -> String {
+        let path = try existingDirectory(requested)
+        try validate(vaultDirectory: path)
+        return path
+    }
+
     /// Checks everything about a new binding except how it fits in with the others.
     public func binding(name: String, directory: String, key: String) throws -> VaultBinding {
-        let path = try Self.existingDirectory(directory)
-        try Self.validate(vaultDirectory: path)
+        let path = try Self.existingVaultDirectory(directory)
         _ = try self.key(named: key)
         return VaultBinding(name: name, path: path, key: key)
     }
@@ -426,8 +433,7 @@ public struct KeyStore: Sendable {
     private static func newVaultDirectory(_ requested: String) throws -> (path: String, isMissing: Bool) {
         let expanded = expandingHome(requested)
         if canonicalPath(expanded) != nil {
-            let path = try existingDirectory(expanded)
-            try validate(vaultDirectory: path)
+            let path = try existingVaultDirectory(expanded)
             var info = stat()
             guard stat(path, &info) == 0 else { throw NanoKeyError.posix("读取密钥库目录") }
             // An empty one was probably made for this, e.g. in the folder dialog; `create` closes it to others.
