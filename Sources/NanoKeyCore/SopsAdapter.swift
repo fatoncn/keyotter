@@ -7,6 +7,8 @@ public struct VaultFile: Sendable {
     public let path: String
     public let format: VaultFormat
     public let keys: [String]
+    /// Also considers the requested name: a link called `prod.yaml` is production wherever it leads.
+    public let tier: EnvironmentTier
     let data: Data
     let mode: mode_t
 
@@ -14,6 +16,7 @@ public struct VaultFile: Sendable {
         guard let resolved = realpath(requested, nil) else { throw NanoKeyError("找不到保险库：\(requested)") }
         defer { free(resolved) }
         path = String(cString: resolved)
+        tier = max(EnvironmentTier(vaultPath: path), EnvironmentTier(vaultPath: requested))
         format = try VaultFormat(path: path)
         guard let file = try RegularFile(path: path, maximumSize: Self.maximumSize) else {
             throw NanoKeyError("找不到保险库：\(requested)")

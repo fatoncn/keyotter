@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The agent behind `NanoKey.app`: answers CLI requests, asks for approval, and holds the unlocked
-/// master key only while at least one session grant is active.
+/// master key only while at least one grant is active.
 public final class AgentService: @unchecked Sendable {
     public let approvals = ApprovalQueue()
     /// Called off the main thread whenever `status` may have changed.
@@ -78,14 +78,17 @@ public final class AgentService: @unchecked Sendable {
             let now = monotonicNow()
             let grants = policy.active.map {
                 AgentStatus.Grant(
-                    id: $0.id, anchorName: $0.anchorName, anchorPID: $0.anchor.pid, vaultPath: $0.vaultPath,
-                    operation: $0.operation, secondsLeft: max(0, Int($0.expiresAt - now))
+                    id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: $0.target.owner.pid, vaultPath: $0.vaultPath,
+                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now))
                 )
             }
             let state: AgentStatus.State = sealed == nil ? .uninitialized : (unlockedKey == nil ? .locked : .unlocked)
             return AgentStatus(state: state, recipient: sealed?.recipient, grants: grants)
         }
     }
+
+    /// An unreadable configuration only costs the short names in the interface.
+    public var defaultVaultDirectory: String? { try? store.loadConfig().defaultVaultDir }
 
     public func initialize(with secret: SecretBuffer) throws {
         try store.create(secret: secret, sealer: sealer, sops: sops)
@@ -182,17 +185,20 @@ public final class AgentService: @unchecked Sendable {
         case .revoke(let id):
             guard revoke(id: id) else { throw NanoKeyError("没有这条授权：\(id ?? "")") }
             return .done
-        case .run(let files, let only, let executable, let pristine):
-            return .environment(try run(files, only: only, executable: executable, pristine: pristine, peer: peer, fd: fd))
-        case .set(let file, let key, let value):
-            try set(file, key: key, value: value, peer: peer, fd: fd)
+        case .run(let files, let only, let executable, let pristine, let hints):
+            return .environment(try run(
+                files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd
+            ))
+        case .set(let file, let key, let value, let hints):
+            try set(file, key: key, value: value, hints: hints, peer: peer, fd: fd)
             return .done
         case .sopsKey: throw NanoKeyError("内部请求")
         }
     }
 
     private func run(
-        _ files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, peer: Peer, fd: Int32
+        _ files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints,
+        peer: Peer, fd: Int32
     ) throws -> [String: String] {
         guard !files.isEmpty else { throw NanoKeyError("缺少 --file") }
         // Later files win, so a repeated one keeps its last position.
@@ -217,10 +223,10 @@ public final class AgentService: @unchecked Sendable {
               executable.isCurrent
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
         let request = ApprovalRequest(
-            operation: .read, vaults: summaries, command: [path] + command.dropFirst(),
+            operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + command.dropFirst(),
             typedName: typed == path ? nil : typed,
-            resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine, cwd: chain[0].cwd,
-            chain: chain, anchor: SessionAnchor.select(from: chain)
+            resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
+            chain: chain, hints: hints, defaultVaultDirectory: defaultVaultDirectory
         )
         return try withApprovedKey(request, fd: fd) { secret in
             var result: [String: String] = [:]
@@ -233,13 +239,14 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    private func set(_ file: String, key: String, value: String, peer: Peer, fd: Int32) throws {
+    private func set(_ file: String, key: String, value: String, hints: RequestHints, peer: Peer, fd: Int32) throws {
         try SopsAdapter.validate(key: key, value: value)
-        let path = try VaultFile(path: file).path
+        let vault = try VaultFile(path: file)
+        let path = vault.path
         let chain = try callerChain(peer)
         let request = ApprovalRequest(
-            operation: .write, vaults: [VaultSummary(path: path, keys: [key])], command: chain[0].argv,
-            typedName: nil, resolvedTarget: nil, pristine: false, cwd: chain[0].cwd, chain: chain, anchor: SessionAnchor.select(from: chain)
+            operation: .write, vaults: [VaultSummary(path: path, keys: [key])], tier: vault.tier, command: chain[0].argv,
+            chain: chain, hints: hints, defaultVaultDirectory: defaultVaultDirectory
         )
         try withApprovedKey(request, fd: fd) { secret in
             // Read again under the lock: another write may have finished while this one was waiting.
@@ -261,13 +268,13 @@ public final class AgentService: @unchecked Sendable {
     private func withApprovedKey<T>(_ request: ApprovalRequest, fd: Int32, _ body: (SecretBuffer) throws -> T) throws -> T {
         guard let sealed = try sealedKey() else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
         let generation = lock.withLock { lockGeneration }
-        let secret = try approvedBySession(request) ?? approvals.perform(
+        let secret = try approvedByGrant(request) ?? approvals.perform(
             request, timeout: approvalTimeout, isAbandoned: { Self.isDisconnected(fd) },
-            shortcut: { approvedBySession(request) },
-            authorize: { decision, remaining in
-                let reason = "允许 \(request.anchor?.name ?? request.chain[0].name) 使用保险库密钥"
+            shortcut: { approvedByGrant(request) },
+            authorize: { scope, remaining in
+                let reason = "允许 \(ApprovalSummary(request).principal) 使用保险库密钥"
                 let secret = try unseal(sealed, reason: reason, timeout: remaining, generation: generation)
-                try admit(secret, for: request, decision: decision, generation: generation)
+                try admit(secret, for: request, scope: scope, generation: generation)
                 return secret
             }
         )
@@ -295,12 +302,15 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    private func approvedBySession(_ request: ApprovalRequest) -> SecretBuffer? {
+    private func approvedByGrant(_ request: ApprovalRequest) -> SecretBuffer? {
         // The chain may have been read minutes ago if the request was queued.
         let chain = readChain(request.chain[0].identity.pid)
         guard chain.first?.identity == request.chain[0].identity else { return nil }
+        let caller = CallerContext(chain: chain, home: request.home)
         return lock.withLock {
-            guard request.vaults.allSatisfy({ policy.allows(chain, vaultPath: $0.path, operation: request.operation) }),
+            guard request.vaults.allSatisfy({
+                      policy.allows(caller, vaultPath: $0.path, operation: request.operation, keys: Set($0.keys))
+                  }),
                   let secret = try? unlockedKey?.copy()
             else { return nil }
             inFlight[ObjectIdentifier(secret)] = secret
@@ -309,20 +319,26 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func admit(
-        _ secret: SecretBuffer, for request: ApprovalRequest, decision: ApprovalDecision, generation: Int
+        _ secret: SecretBuffer, for request: ApprovalRequest, scope: GrantScope, generation: Int
     ) throws {
         try lock.withLock {
             guard generation == lockGeneration else {
                 secret.wipe()
                 throw NanoKeyError("请求已取消：NanoKey 被锁定")
             }
-            if decision == .session {
-                guard let anchor = request.anchor, ProcessInspector.node(anchor.identity.pid)?.identity == anchor.identity
+            if scope != .once {
+                guard request.allows(scope), let target = request.caller.target(for: scope),
+                      ProcessInspector.identity(of: target.owner.pid)?.0 == target.owner
                 else {
                     secret.wipe()
-                    throw NanoKeyError("会话进程已退出，无法授予会话授权")
+                    throw NanoKeyError("无法授予所选范围的授权：对应的进程已退出，或该范围不可用")
                 }
-                for vault in request.vaults { policy.add(anchor: anchor, vaultPath: vault.path, operation: request.operation) }
+                for vault in request.vaults {
+                    policy.add(
+                        target, label: request.caller.label(for: target), vaultPath: vault.path,
+                        operation: request.operation, keys: Set(vault.keys)
+                    )
+                }
                 if unlockedKey == nil { unlockedKey = try secret.copy() }
             }
             inFlight[ObjectIdentifier(secret)] = secret

@@ -5,11 +5,12 @@ public struct VaultSummary: Equatable, Sendable {
     public let keys: [String]
 }
 
-/// What the user is asked to verify. Everything except `vaults` comes from the kernel.
+/// What the user is asked to verify. Everything except `vaults` and `hints` comes from the kernel.
 public struct ApprovalRequest: Identifiable, Sendable {
     public let id = UUID()
     public let operation: VaultOperation
     public let vaults: [VaultSummary]
+    public let tier: EnvironmentTier
     /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
     public let command: [String]
     /// The typed name, when it differs from that path.
@@ -17,13 +18,48 @@ public struct ApprovalRequest: Identifiable, Sendable {
     /// The file behind that path, when it is a symlink.
     public let resolvedTarget: String?
     public let pristine: Bool
-    public let cwd: String?
     public let chain: [ProcessNode]
-    public let anchor: ProcessNode?
+    public let caller: CallerContext
+    public let hints: RequestHints
+    public let defaultVaultDirectory: String?
+    public let home: String
+
+    init(
+        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, command: [String],
+        typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
+        hints: RequestHints = RequestHints(), defaultVaultDirectory: String? = nil, home: String = userHomeDirectory()
+    ) {
+        self.operation = operation
+        self.vaults = vaults
+        self.tier = tier
+        self.command = command
+        self.typedName = typedName
+        self.resolvedTarget = resolvedTarget
+        self.pristine = pristine
+        self.chain = chain
+        caller = CallerContext(chain: chain, home: home)
+        self.hints = hints
+        self.defaultVaultDirectory = defaultVaultDirectory
+        self.home = home
+    }
+
+    public func allows(_ scope: GrantScope) -> Bool {
+        // Production secrets are never opened up to everything a host runs.
+        scope == .once || (caller.target(for: scope) != nil && !(scope == .host && tier == .prod))
+    }
+
+    /// The preselected scope: what the caller asked for, or the nearest narrower one that is available.
+    /// Production always starts at a one-time approval.
+    public var initialScope: GrantScope {
+        guard tier != .prod else { return .once }
+        let wanted = GrantScope.allCases.prefix { $0 != (hints.scope ?? .session) } + [hints.scope ?? .session]
+        return wanted.last(where: allows) ?? .once
+    }
 }
 
-public enum ApprovalDecision: Sendable {
-    case deny, once, session
+public enum ApprovalDecision: Equatable, Sendable {
+    case deny
+    case allow(GrantScope)
 }
 
 /// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
@@ -50,7 +86,7 @@ public final class ApprovalQueue: @unchecked Sendable {
     ///   - authorize: runs after the user allowed the request; receives the time left.
     func perform<T>(
         _ request: ApprovalRequest, timeout: TimeInterval, isAbandoned: () -> Bool,
-        shortcut: () -> T?, authorize: (ApprovalDecision, TimeInterval) throws -> T
+        shortcut: () -> T?, authorize: (GrantScope, TimeInterval) throws -> T
     ) throws -> T {
         let deadline = monotonicNow() + timeout
         let entry = Entry(id: request.id)
@@ -85,7 +121,7 @@ public final class ApprovalQueue: @unchecked Sendable {
             if isHead {
                 switch decision {
                 case .deny: throw NanoKeyError("用户拒绝了请求")
-                case .once, .session: return try authorize(decision!, remaining)
+                case .allow(let scope): return try authorize(scope, remaining)
                 case nil: break
                 }
                 if !presented {

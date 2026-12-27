@@ -24,15 +24,20 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             trust: { cli.matches($0) }, approvalTimeout: approvalTimeout, now: now,
             readChain: Self.chainBelowTests
         )
+        decide(decision)
+        let secret = try SopsAdapter().generateMasterKey()
+        masterKey = try secret.text
+        try service.initialize(with: secret)
+        try service.start()
+    }
+
+    /// Answers every later request with `decision`, or not at all.
+    private func decide(_ decision: ApprovalDecision?) {
         service.approvals.onPresent = { [presented, approvals = service.approvals] request in
             guard let request else { return }
             presented.append(request)
             if let decision { approvals.decide(request.id, decision) }
         }
-        let secret = try SopsAdapter().generateMasterKey()
-        masterKey = try secret.text
-        try service.initialize(with: secret)
-        try service.start()
     }
 
     /// Presents the test process as a terminal, so anchors do not depend on what launched the tests.
@@ -140,7 +145,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(first.stdout, "v\nv\nv\n", first.stderr)
         XCTAssertEqual(presented.values.count, 1)
         XCTAssertEqual(sealer.unsealCount, 1)
-        XCTAssertEqual(presented.values[0].anchor?.argv, ["/bin/sh", script])
+        XCTAssertEqual(presented.values[0].caller.anchor?.argv, ["/bin/sh", script])
         XCTAssertEqual(service.status.state, .unlocked)
 
         // A sibling worker gets its own prompt.
@@ -148,7 +153,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(presented.values.count, 2)
 
         let listed = try cli("status")
-        XCTAssertTrue(listed.stdout.contains("活动会话授权：2"), listed.stdout)
+        XCTAssertTrue(listed.stdout.contains("活动免弹授权：2 条"), listed.stdout)
         XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
         XCTAssertEqual(service.status.grants.count, 1)
         XCTAssertEqual(service.status.state, .unlocked)
@@ -160,6 +165,133 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(service.status.grants.count, 1)
         offset = SessionPolicyStore.lifetime
         XCTAssertEqual(service.status.grants, [])
+    }
+
+    /// A script that runs each of its arguments' commands, so that everything below it is one session.
+    private func worker(_ commands: [[String]], in workingDirectory: String? = nil) throws -> Output {
+        let script = directory + "/worker-\(UUID().uuidString).sh"
+        let lines = commands.map { ([Self.cliPath] + $0).map { "'\($0)'" }.joined(separator: " ") }
+        try (lines + [":"]).joined(separator: "\n").write(toFile: script, atomically: true, encoding: .utf8)
+        return try start("/bin/sh", [script], directory: workingDirectory)()
+    }
+
+    private func makeDirectories(_ names: String...) throws {
+        for name in names {
+            try FileManager.default.createDirectory(atPath: directory + "/" + name, withIntermediateDirectories: true)
+        }
+    }
+
+    func testApprovedKeysDoNotOpenTheRestOfTheVault() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["K1": "one", "K2": "two"])
+        decide(.session)
+        let before = presented.values.count
+        let read = { (keys: String) in ["run", "--file", path, "--only", keys, "--", "/usr/bin/true"] }
+        let all = ["run", "--file", path, "--", "/usr/bin/true"]
+        let output = try worker([read("K1"), read("K1"), read("K2"), read("K1,K2"), all])
+        XCTAssertEqual(output.stderr, "")
+        XCTAssertEqual(presented.values.dropFirst(before).map { $0.vaults[0].keys }, [["K1"], ["K2"]])
+        XCTAssertEqual(service.status.grants.map(\.keys), [["K1", "K2"]], "one merged grant")
+
+        service.lockNow()
+        _ = try worker([read("K1"), all])
+        XCTAssertEqual(presented.values.last?.vaults[0].keys, ["K1", "K2"], "the whole vault asks again")
+    }
+
+    func testProjectAndHostScopesReachOtherSessions() throws {
+        try startService(deciding: .allow(.project))
+        let path = try vault("a.env", ["ONE": "v"])
+        try makeDirectories("web/src", "webother")
+        let read = [["run", "--file", path, "--", "/usr/bin/true"]]
+        XCTAssertEqual(try worker(read, in: directory + "/web").stderr, "")
+        XCTAssertEqual(presented.values.count, 1)
+        XCTAssertEqual(try worker(read, in: directory + "/web/src").stderr, "")
+        XCTAssertEqual(presented.values.count, 1, "another session in a subdirectory is covered")
+        XCTAssertEqual(service.status.grants.map(\.label), ["项目 web（Host）"])
+        _ = try worker(read, in: directory + "/webother")
+        XCTAssertEqual(presented.values.count, 2, "a sibling with the same prefix is not")
+
+        service.lockNow()
+        decide(.allow(.host))
+        _ = try worker(read, in: directory + "/web")
+        _ = try worker(read, in: directory + "/webother")
+        XCTAssertEqual(presented.values.count, 3)
+        XCTAssertEqual(service.status.grants.map(\.label), ["整个 Host"])
+        XCTAssertTrue(try cli("status").stdout.contains("整个 Host · "))
+    }
+
+    /// Even a window that offered it by mistake could not open production to the whole host.
+    func testProductionNeverGetsAHostGrant() throws {
+        try startService(deciding: .allow(.host))
+        let path = try vault("prod.env", ["ONE": "v"])
+        let output = try cli("run", "--file", path, "--scope", "host", "--reason", " 部署\n上线 ", "--", "/usr/bin/true")
+        XCTAssertEqual(output.status, 1)
+        XCTAssertTrue(output.stderr.contains("范围"), output.stderr)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(service.status.state, .locked)
+        let request = try XCTUnwrap(presented.values.last)
+        XCTAssertEqual(request.tier, .prod)
+        XCTAssertEqual(request.initialScope, .once)
+        XCTAssertFalse(request.allows(.host))
+        XCTAssertEqual(request.hints, RequestHints(scope: .host, reason: "部署\n上线"))
+        XCTAssertEqual(request.hints.reason, "部署\\u{a}上线")
+    }
+
+    private func assertTreatedAsProduction(_ arguments: [String], file: StaticString = #filePath, line: UInt = #line) throws {
+        let before = presented.values.count
+        let output = try worker([["run"] + arguments + ["--scope", "host", "--", "/usr/bin/true"]])
+        XCTAssertTrue(output.stderr.contains("无法授予所选范围"), output.stderr, file: file, line: line)
+        XCTAssertEqual(presented.values.count, before + 1, file: file, line: line)
+        XCTAssertEqual(presented.values.last?.tier, .prod, file: file, line: line)
+        XCTAssertEqual(presented.values.last?.initialScope, .once, file: file, line: line)
+        XCTAssertEqual(service.status.grants, [], file: file, line: line)
+    }
+
+    func testLinkToProductionIsProduction() throws {
+        try startService(deciding: .allow(.host))
+        let prod = try vault("prod.yaml", ["ONE": "v"])
+        let link = directory + "/dev.yaml"
+        XCTAssertEqual(symlink(prod, link), 0)
+        try assertTreatedAsProduction(["--file", link])
+        XCTAssertEqual(presented.values.last?.vaults.map(\.path), [prod])
+    }
+
+    func testOneProductionVaultMakesTheRequestProduction() throws {
+        try startService(deciding: .allow(.host))
+        let (dev, prod) = (try vault("dev.yaml", ["ONE": "v"]), try vault("prod.yaml", ["TWO": "v"]))
+        try assertTreatedAsProduction(["--file", dev, "--file", prod])
+        try assertTreatedAsProduction(["--file", prod, "--file", dev])
+        // The development vault alone may be opened to the host.
+        XCTAssertEqual(try worker([["run", "--file", dev, "--", "/usr/bin/true"]]).stderr, "")
+        XCTAssertEqual(service.status.grants.map(\.scope), [.host])
+    }
+
+    func testProjectAndEnvironmentOptions() throws {
+        try startService(deciding: .once)
+        try makeDirectories("vaults")
+        let vaults = directory + "/vaults"
+        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "ONE", input: "v").status, 1, "needs a default directory")
+        XCTAssertEqual(try cli("config", "--vault-dir", vaults).status, 0)
+
+        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "SHARED", input: "from-dev").stderr, "")
+        let mode = try FileManager.default.attributesOfItem(atPath: vaults + "/web")[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o700)
+        try makeDirectories("vaults/shared")
+        XCTAssertEqual(try cli("set", "--file", "shared/llm.yaml", "SHARED", input: "from-shared").stderr, "")
+        XCTAssertEqual(try cli("keys", "--project", "web", "--env", "dev").stdout, "SHARED\n")
+
+        // The project vault wins although it is written first.
+        let output = try cli("run", "-p", "web", "-e", "dev", "--file", "shared/llm.yaml", "--", "/usr/bin/printenv", "SHARED")
+        XCTAssertEqual(output.stdout, "from-dev\n", output.stderr)
+        XCTAssertEqual(presented.values.last?.tier, .dev)
+        XCTAssertEqual(presented.values.last?.vaults.map(\.path), [vaults + "/shared/llm.yaml", vaults + "/web/dev.yaml"])
+
+        // An existing vault in another format is found, and updated rather than shadowed.
+        XCTAssertEqual(try cli("set", "--file", "web/staging.json", "ONE", input: "v").status, 0)
+        XCTAssertEqual(try cli("set", "-p", "web", "-e", "staging", "TWO", input: "v").stderr, "")
+        XCTAssertEqual(try cli("keys", "-p", "web", "-e", "staging").stdout, "ONE\nTWO\n")
+        XCTAssertEqual(try cli("list").stdout, "shared/llm.yaml\nweb/dev.yaml\nweb/staging.json\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaults + "/web/staging.yaml"))
     }
 
     func testLockCancelsWaitingRequest() throws {
@@ -392,7 +524,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         // This test process speaks the protocol correctly but is not the nanokey binary.
         let client = AgentClient(socketPath: directory + "/agent.sock") { _ in true }
         let executable = ResolvedExecutable(launchPath: "/usr/bin/true", realTarget: "/usr/bin/true")
-        for request in [AgentRequest.status, .lock, .run(files: [path], only: nil, executable: executable, pristine: false)] {
+        for request in [AgentRequest.status, .lock, .run(files: [path], only: nil, executable: executable, pristine: false, hints: RequestHints())] {
             guard case .failure(let message) = try client.send(request) else { return XCTFail("must be refused") }
             XCTAssertTrue(message.contains("不是配套版本"), message)
         }

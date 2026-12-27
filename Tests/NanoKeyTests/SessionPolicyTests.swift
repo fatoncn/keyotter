@@ -2,20 +2,25 @@ import XCTest
 @testable import NanoKeyCore
 
 final class SessionPolicyTests: XCTestCase {
-    private func node(_ pid: pid_t, _ ppid: pid_t, _ path: String, _ argv: [String] = [], start: UInt64? = nil) -> ProcessNode {
-        ProcessNode(
-            identity: .init(pid: pid, startSec: start ?? UInt64(pid), startUsec: 0), ppid: ppid, path: path, argv: argv
-        )
+    private func add(_ anchor: ProcessNode, to store: inout SessionPolicyStore, _ path: String, keys: Set<String> = ["K"]) {
+        store.add(.session(anchor.identity), label: "", vaultPath: path, operation: .read, keys: keys)
+    }
+
+    private func allows(
+        _ store: SessionPolicyStore, _ chain: [ProcessNode], _ path: String, _ operation: VaultOperation = .read,
+        keys: Set<String> = ["K"]
+    ) -> Bool {
+        store.allows(CallerContext(chain: chain, home: "/Users/demo"), vaultPath: path, operation: operation, keys: keys)
     }
 
     /// launchd → Orca → worker → zsh -c → nanokey, nearest first.
     private func workerChain(_ worker: pid_t, start: UInt64? = nil) -> [ProcessNode] {
         [
-            node(worker + 2, worker + 1, "/Applications/NanoKey.app/Contents/Helpers/nanokey", ["nanokey", "run"]),
-            node(worker + 1, worker, "/bin/zsh", ["/bin/zsh", "-lc", "nanokey run"]),
-            node(worker, 50, "/usr/local/bin/agent", ["agent"], start: start),
-            node(50, 1, "/Applications/Orca.app/Contents/MacOS/Orca"),
-            node(1, 0, "/sbin/launchd")
+            processNode(worker + 2, worker + 1, "/Applications/NanoKey.app/Contents/Helpers/nanokey", ["nanokey", "run"]),
+            processNode(worker + 1, worker, "/bin/zsh", ["/bin/zsh", "-lc", "nanokey run"]),
+            processNode(worker, 50, "/usr/local/bin/agent", ["agent"], start: start),
+            processNode(50, 1, "/Applications/Orca.app/Contents/MacOS/Orca"),
+            processNode(1, 0, "/sbin/launchd")
         ]
     }
 
@@ -25,17 +30,17 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertEqual(anchor.identity.pid, 100)
 
         var store = SessionPolicyStore()
-        store.add(anchor: anchor, vaultPath: "/v.yaml", operation: .read)
-        XCTAssertTrue(store.allows(a, vaultPath: "/v.yaml", operation: .read))
-        XCTAssertFalse(store.allows(b, vaultPath: "/v.yaml", operation: .read))
-        XCTAssertFalse(store.allows(a, vaultPath: "/other.yaml", operation: .read))
-        XCTAssertFalse(store.allows(a, vaultPath: "/v.yaml", operation: .write))
+        add(anchor, to: &store, "/v.yaml")
+        XCTAssertTrue(allows(store, a, "/v.yaml", .read))
+        XCTAssertFalse(allows(store, b, "/v.yaml", .read))
+        XCTAssertFalse(allows(store, a, "/other.yaml", .read))
+        XCTAssertFalse(allows(store, a, "/v.yaml", .write))
     }
 
     func testReusedPIDDoesNotMatch() throws {
         var store = SessionPolicyStore()
-        store.add(anchor: try XCTUnwrap(SessionAnchor.select(from: workerChain(100))), vaultPath: "/v", operation: .read)
-        XCTAssertFalse(store.allows(workerChain(100, start: 101), vaultPath: "/v", operation: .read))
+        add(try XCTUnwrap(SessionAnchor.select(from: workerChain(100))), to: &store, "/v")
+        XCTAssertFalse(allows(store, workerChain(100, start: 101), "/v", .read))
     }
 
     func testExpiryRevocationAndClearing() throws {
@@ -43,71 +48,172 @@ final class SessionPolicyTests: XCTestCase {
         var store = SessionPolicyStore(now: { now })
         let chain = workerChain(100)
         let anchor = try XCTUnwrap(SessionAnchor.select(from: chain))
-        let allowed = { store.allows(chain, vaultPath: "/v", operation: .read) }
+        let allowed = { self.allows(store, chain, "/v", .read) }
 
-        store.add(anchor: anchor, vaultPath: "/v", operation: .read)
+        add(anchor, to: &store, "/v")
         now += SessionPolicyStore.lifetime - 1
         XCTAssertTrue(allowed())
         now += 1
         XCTAssertFalse(allowed())
         XCTAssertTrue(store.active.isEmpty)
 
-        store.add(anchor: anchor, vaultPath: "/v", operation: .read)
+        add(anchor, to: &store, "/v")
         XCTAssertFalse(store.revoke(id: "nope"))
         XCTAssertTrue(store.revoke(id: store.active[0].id))
         XCTAssertFalse(allowed())
 
-        store.add(anchor: anchor, vaultPath: "/v", operation: .read)
+        add(anchor, to: &store, "/v")
         store.removeAll()
         XCTAssertFalse(allowed())
     }
 
+    func testKeysAreGrantedOneByOneAndMerged() {
+        nonisolated(unsafe) var now: TimeInterval = 0
+        var store = SessionPolicyStore(now: { now })
+        let chain = workerChain(100)
+        add(chain[2], to: &store, "/v", keys: ["K1"])
+        XCTAssertTrue(allows(store, chain, "/v", keys: ["K1"]))
+        XCTAssertFalse(allows(store, chain, "/v", keys: ["K2"]))
+        XCTAssertFalse(allows(store, chain, "/v", keys: ["K1", "K2"]))
+        now = 100
+        add(chain[2], to: &store, "/v", keys: ["K2"])
+        XCTAssertEqual(store.active.count, 1)
+        XCTAssertEqual(store.active[0].allowedKeys, ["K1", "K2"])
+        XCTAssertEqual(store.active[0].expiresAt, 100 + SessionPolicyStore.lifetime)
+
+        // Grants of different scopes add up.
+        store.add(.host(chain[3].identity), label: "", vaultPath: "/v", operation: .read, keys: ["K3"])
+        XCTAssertTrue(allows(store, chain, "/v", keys: ["K1", "K2", "K3"]))
+        XCTAssertFalse(allows(store, workerChain(200), "/v", keys: ["K1", "K3"]))
+
+        // Keys of an expired grant are not revived by a new approval.
+        now = 100 + SessionPolicyStore.lifetime
+        add(chain[2], to: &store, "/v", keys: ["K4"])
+        XCTAssertEqual(store.active.map(\.allowedKeys), [["K4"]])
+    }
+
+    private func chain(host: ProcessNode, cwd: String?, session: pid_t = 100) -> [ProcessNode] {
+        [
+            processNode(session + 1, session, "/Applications/NanoKey.app/Contents/Helpers/nanokey", cwd: cwd),
+            processNode(session, host.identity.pid, "/opt/bin/claude", ["claude"]), host
+        ]
+    }
+
+    func testProjectScopeIsBoundToHostAndDirectory() throws {
+        let orca = processNode(50, 1, "/Applications/Orca.app/Contents/MacOS/Orca")
+        let other = processNode(60, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2")
+        let project = "/Users/demo/web"
+        let target = try XCTUnwrap(CallerContext(chain: chain(host: orca, cwd: project), home: "/Users/demo").target(for: .project))
+        XCTAssertEqual(target, .project(owner: orca.identity, directory: project))
+        var store = SessionPolicyStore()
+        store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["K"])
+        XCTAssertTrue(allows(store, chain(host: orca, cwd: project, session: 200), "/v"))
+        XCTAssertTrue(allows(store, chain(host: orca, cwd: project + "/src", session: 200), "/v"))
+        for cwd in ["/Users/demo/web2", "/Users/demo", "/", nil] {
+            XCTAssertFalse(allows(store, chain(host: orca, cwd: cwd), "/v"), cwd ?? "nil")
+        }
+        XCTAssertFalse(allows(store, chain(host: other, cwd: project), "/v"))
+
+        // Without a host the session itself is the boundary.
+        let detached = [
+            processNode(101, 100, "/x/nanokey", cwd: project), processNode(100, 99, "/opt/bin/claude"),
+            processNode(99, 98, "/bin/zsh", ["-zsh"])
+        ]
+        XCTAssertEqual(
+            CallerContext(chain: detached, home: "/Users/demo").target(for: .project),
+            .project(owner: detached[1].identity, directory: project)
+        )
+        XCTAssertNil(CallerContext(chain: detached, home: "/Users/demo").target(for: .host))
+    }
+
+    func testSharedDirectoriesAreNotProjects() {
+        let project = { CallerContext.projectDirectory($0, home: "/Users/demo") }
+        for shared in [
+            nil, "", "/", "/Users", "/Users/demo", "/tmp", "/private/tmp", "/var", "/private/var", "/private/var/tmp",
+            "/private/var/folders", "/opt/homebrew", "relative/a/b/c",
+            "/private/var/folders/ab", "/private/var/folders/ab/cdef", "/private/var/folders/ab/cdef/T",
+            "/private/var/folders/ab/cdef/C", "/var/folders/ab/cdef/T", "/Users/demo/Desktop", "/Users/demo/Library",
+            "/Users/demo/Documents", "/Users/demo/Downloads", "/Users/demo/Downloads/unpacked/x", "/Users/demo/Public/x",
+            "/Users/demo/Library/Caches", "/Users/demo/Library/Caches/x/y"
+        ] { XCTAssertNil(project(shared), shared ?? "nil") }
+        for specific in [
+            "/Users/demo/web", "/private/tmp/web", "/private/tmp/nk-abc/web", "/Volumes/Work/web", "/Users/demo/Documents/web",
+            "/Users/demo/Desktop/web", "/Users/demo/Downloads2", "/private/var/folders/ab/cdef/T/web"
+        ] { XCTAssertEqual(project(specific), specific) }
+        XCTAssertNil(CallerContext.projectDirectory("/Network/Users/all", home: "/Network/Users/all/demo"))
+    }
+
+    func testHostIsTheWholeApplication() {
+        let client = processNode(12, 11, "/Applications/NanoKey.app/Contents/Helpers/nanokey")
+        let agent = processNode(11, 10, "/opt/bin/claude")
+        let launchd = processNode(1, 0, "/sbin/launchd")
+        let host = { (nodes: [ProcessNode]) in
+            SessionAnchor.host(of: [client] + nodes).map { "\($0.identity.pid) \(SessionAnchor.hostName(of: $0))" }
+        }
+        // Each session has its own helper; the application around them is what they share.
+        let helper = processNode(10, 9, "/Applications/Orca.app/Contents/MacOS/orca-provider-exec")
+        let agents = processNode(9, 1, "/Users/demo/Library/orca/Orca Agents.app/Contents/MacOS/Orca Agents")
+        XCTAssertEqual(host([agent, helper, agents, launchd]), "9 Orca")
+        let code = "/Applications/Visual Studio Code.app/Contents/"
+        XCTAssertEqual(host([
+            agent, processNode(10, 9, code + "Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
+            processNode(9, 1, code + "MacOS/Electron"), launchd
+        ]), "9 Visual Studio Code")
+        // A different application further out is not part of it.
+        XCTAssertEqual(host([agent, processNode(10, 9, "/Applications/Cursor.app/Contents/MacOS/Cursor"), agents, launchd]), "10 Cursor")
+        XCTAssertEqual(host([agent, processNode(10, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2"), launchd]), "10 iTerm2")
+        XCTAssertEqual(host([agent, processNode(10, 1, "/x/iTermServer-3.5.1"), launchd]), "10 iTerm2")
+        XCTAssertEqual(host([agent, processNode(10, 1, "/opt/bin/tmux"), launchd]), "10 tmux")
+        XCTAssertNil(host([launchd]))
+        XCTAssertNil(host([agent]))
+    }
+
     func testAnchorSelectionNeverCrossesAHost() {
-        let client = node(12, 11, "/Applications/NanoKey.app/Contents/Helpers/nanokey")
+        let client = processNode(12, 11, "/Applications/NanoKey.app/Contents/Helpers/nanokey")
         let select = { (chain: [ProcessNode]) in SessionAnchor.select(from: chain)?.identity.pid }
 
         // Interactive shell in a terminal.
-        XCTAssertEqual(select([client, node(11, 10, "/bin/zsh", ["-zsh"]), node(10, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2")]), 11)
+        XCTAssertEqual(select([client, processNode(11, 10, "/bin/zsh", ["-zsh"]), processNode(10, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2")]), 11)
         // Only wrappers: bind directly beneath the host.
-        XCTAssertEqual(select([client, node(11, 10, "/usr/bin/env"), node(10, 9, "/bin/sh", ["sh", "-c", "x"]), node(9, 5, "/opt/bin/tmux")]), 10)
+        XCTAssertEqual(select([client, processNode(11, 10, "/usr/bin/env"), processNode(10, 9, "/bin/sh", ["sh", "-c", "x"]), processNode(9, 5, "/opt/bin/tmux")]), 10)
         // Direct child of a host, or no readable parent: one-time only.
-        XCTAssertNil(select([client, node(11, 1, "/opt/bin/tmux")]))
+        XCTAssertNil(select([client, processNode(11, 1, "/opt/bin/tmux")]))
         XCTAssertNil(select([client]))
         // Unknown daemon started by launchd counts as a host.
-        XCTAssertEqual(select([client, node(11, 10, "/bin/zsh", ["zsh", "-c", "x"]), node(10, 1, "/opt/bin/some-daemon")]), 11)
+        XCTAssertEqual(select([client, processNode(11, 10, "/bin/zsh", ["zsh", "-c", "x"]), processNode(10, 1, "/opt/bin/some-daemon")]), 11)
         // Binaries embedded in an app bundle count as hosts; framework interpreters do not.
-        let embedded = node(10, 9, "/Applications/A.app/Contents/Resources/server")
-        XCTAssertEqual(select([client, node(11, 10, "/bin/zsh", ["zsh", "-c", "x"]), embedded, node(9, 1, "/x")]), 11)
-        let python = node(11, 10, "/opt/Python3.framework/Versions/3/Resources/Python.app/Contents/MacOS/Python")
-        XCTAssertEqual(select([client, python, node(10, 1, "/opt/bin/tmux")]), 11)
+        let embedded = processNode(10, 9, "/Applications/A.app/Contents/Resources/server")
+        XCTAssertEqual(select([client, processNode(11, 10, "/bin/zsh", ["zsh", "-c", "x"]), embedded, processNode(9, 1, "/x")]), 11)
+        let python = processNode(11, 10, "/opt/Python3.framework/Versions/3/Resources/Python.app/Contents/MacOS/Python")
+        XCTAssertEqual(select([client, python, processNode(10, 1, "/opt/bin/tmux")]), 11)
     }
 
     func testGrantBelowATerminalDoesNotReachAHostLaunchedFromIt() {
         // The user approves in a terminal shell, then starts an orchestrator from that same shell.
-        let shell = node(20, 10, "/bin/zsh", ["-zsh"])
+        let shell = processNode(20, 10, "/bin/zsh", ["-zsh"])
         var store = SessionPolicyStore()
-        store.add(anchor: shell, vaultPath: "/v", operation: .read)
+        add(shell, to: &store, "/v")
         let throughHost = [
-            node(40, 39, "/Applications/NanoKey.app/Contents/Helpers/nanokey"), node(39, 30, "/usr/local/bin/agent"),
-            node(30, 20, "/Applications/Orca.app/Contents/MacOS/Orca"), shell
+            processNode(40, 39, "/Applications/NanoKey.app/Contents/Helpers/nanokey"), processNode(39, 30, "/usr/local/bin/agent"),
+            processNode(30, 20, "/Applications/Orca.app/Contents/MacOS/Orca"), shell
         ]
-        XCTAssertFalse(store.allows(throughHost, vaultPath: "/v", operation: .read))
-        XCTAssertTrue(store.allows([node(41, 20, "/Applications/NanoKey.app/Contents/Helpers/nanokey"), shell], vaultPath: "/v", operation: .read))
+        XCTAssertFalse(allows(store, throughHost, "/v", .read))
+        XCTAssertTrue(allows(store, [processNode(41, 20, "/Applications/NanoKey.app/Contents/Helpers/nanokey"), shell], "/v", .read))
     }
 
     func testAnchorIsTheSessionLayerNotAShortLivedTool() {
-        let client = node(12, 11, "/Applications/NanoKey.app/Contents/Helpers/nanokey")
+        let client = processNode(12, 11, "/Applications/NanoKey.app/Contents/Helpers/nanokey")
         let inline = ["zsh", "-c", "x"]
-        let orca = node(5, 1, "/Applications/Orca.app/Contents/MacOS/Orca")
-        let terminal = node(5, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2")
+        let orca = processNode(5, 1, "/Applications/Orca.app/Contents/MacOS/Orca")
+        let terminal = processNode(5, 1, "/Applications/iTerm.app/Contents/MacOS/iTerm2")
         let select = { (chain: [ProcessNode]) in SessionAnchor.select(from: chain)?.identity.pid }
 
         for tool in ["/opt/bin/npm", "/usr/bin/make", "/opt/bin/python3"] {
             // worker → zsh -c → tool → nanokey
-            XCTAssertEqual(select([client, node(11, 10, tool), node(10, 9, "/bin/zsh", inline), node(9, 5, "/opt/bin/worker"), orca]), 9)
+            XCTAssertEqual(select([client, processNode(11, 10, tool), processNode(10, 9, "/bin/zsh", inline), processNode(9, 5, "/opt/bin/worker"), orca]), 9)
             // iTerm2 → login → -zsh → tool → nanokey
-            let login = node(8, 5, "/usr/bin/login", ["login", "-fp", "user"])
-            XCTAssertEqual(select([client, node(11, 9, tool), node(9, 8, "/bin/zsh", ["-zsh"]), login, terminal]), 9)
+            let login = processNode(8, 5, "/usr/bin/login", ["login", "-fp", "user"])
+            XCTAssertEqual(select([client, processNode(11, 9, tool), processNode(9, 8, "/bin/zsh", ["-zsh"]), login, terminal]), 9)
         }
 
         // An agent started in a terminal keeps the grant to itself, however it was installed.
@@ -116,8 +222,8 @@ final class SessionPolicyTests: XCTestCase {
             ("/opt/bin/node", ["node", "/opt/bin/gemini"]), ("/opt/bin/node", ["node", "/opt/lib/codex/bin/codex.js"])
         ]
         for (path, argv) in agents {
-            let agent = node(9, 8, path, argv)
-            let chain = [client, node(11, 10, "/usr/bin/make"), node(10, 9, "/bin/zsh", inline), agent, node(8, 5, "/bin/zsh", ["-zsh"]), terminal]
+            let agent = processNode(9, 8, path, argv)
+            let chain = [client, processNode(11, 10, "/usr/bin/make"), processNode(10, 9, "/bin/zsh", inline), agent, processNode(8, 5, "/bin/zsh", ["-zsh"]), terminal]
             XCTAssertEqual(select(chain), 9, path)
         }
         let interpreted: [(String, [String], Bool)] = [
@@ -129,25 +235,25 @@ final class SessionPolicyTests: XCTestCase {
             ("node", ["/x/server.js", "codex"], false), ("python3", ["-c", "aider"], false), ("python3", ["-m"], false)
         ]
         for (name, arguments, expected) in interpreted {
-            XCTAssertEqual(SessionAnchor.isAgent(node(9, 8, "/opt/bin/" + name, [name] + arguments)), expected, "\(name) \(arguments)")
+            XCTAssertEqual(SessionAnchor.isAgent(processNode(9, 8, "/opt/bin/" + name, [name] + arguments)), expected, "\(name) \(arguments)")
         }
         // The client is never the anchor, whatever it calls itself.
-        let disguised = node(12, 8, "/Applications/NanoKey.app/Contents/Helpers/nanokey", ["claude"])
-        XCTAssertEqual(select([disguised, node(8, 5, "/bin/zsh", ["-zsh"]), terminal]), 8)
+        let disguised = processNode(12, 8, "/Applications/NanoKey.app/Contents/Helpers/nanokey", ["claude"])
+        XCTAssertEqual(select([disguised, processNode(8, 5, "/bin/zsh", ["-zsh"]), terminal]), 8)
         XCTAssertNil(select([disguised, terminal]))
         // Mentioning an agent in some other argument proves nothing.
-        XCTAssertFalse(SessionAnchor.isAgent(node(9, 8, "/bin/cat", ["cat", "claude"])))
+        XCTAssertFalse(SessionAnchor.isAgent(processNode(9, 8, "/bin/cat", ["cat", "claude"])))
     }
 
     func testInlineShellDetection() {
-        let isWrapper = { (argv: [String]) in SessionAnchor.isWrapper(self.node(5, 4, "/bin/bash", argv)) }
+        let isWrapper = { (argv: [String]) in SessionAnchor.isWrapper(processNode(5, 4, "/bin/bash", argv)) }
         XCTAssertFalse(isWrapper(["bash", "--", "-c"]))
         XCTAssertFalse(isWrapper(["bash", "-", "-c"]))
         XCTAssertTrue(isWrapper(["bash", "--rcfile", "/tmp/rc", "-c", "x"]))
         XCTAssertTrue(isWrapper(["bash", "-rcfile", "/tmp/rc", "-c", "x"]))
         XCTAssertFalse(isWrapper(["bash", "-rcfile", "/tmp/rc"]))
         XCTAssertFalse(isWrapper(["bash", "--init-file", "/tmp/c"]))
-        let fish = { (argv: [String]) in SessionAnchor.isWrapper(self.node(5, 4, "/opt/bin/fish", argv)) }
+        let fish = { (argv: [String]) in SessionAnchor.isWrapper(processNode(5, 4, "/opt/bin/fish", argv)) }
         XCTAssertTrue(fish(["fish", "-c", "x"]))
         XCTAssertTrue(fish(["fish", "--command=x"]))
         XCTAssertTrue(fish(["fish", "--command", "x"]))

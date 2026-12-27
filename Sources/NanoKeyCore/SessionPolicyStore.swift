@@ -55,12 +55,19 @@ public enum SessionAnchor {
     /// A coding agent. The executable name is not enough: installers may name the file after its version,
     /// and script-based agents run as `node <script>`. The arguments are chosen by the process itself,
     /// but claiming to be an agent can only move the anchor inwards, to a narrower grant.
-    static func isAgent(_ node: ProcessNode) -> Bool {
-        ([node.name] + node.argv.prefix(1) + [interpretedProgram(node)].compactMap { $0 }).contains {
+    static func isAgent(_ node: ProcessNode) -> Bool { agentName(of: node) != nil }
+
+    private static func agentName(of node: ProcessNode) -> String? {
+        ([node.name] + node.argv.prefix(1) + [interpretedProgram(node)].compactMap { $0 }).lazy.map {
             var name = ($0 as NSString).lastPathComponent.lowercased()
             for suffix in [".js", ".mjs", ".cjs"] where name.hasSuffix(suffix) { name.removeLast(suffix.count) }
-            return agents.contains(name)
-        }
+            return name
+        }.first(where: agents.contains)
+    }
+
+    /// For headlines: "Claude" for a coding agent, otherwise the executable's name.
+    static func displayName(of node: ProcessNode) -> String {
+        agentName(of: node)?.capitalized ?? DisplayText.plain(node.name)
     }
 
     /// The script or module an interpreter was started with, skipping the interpreter's own options.
@@ -100,18 +107,146 @@ public enum SessionAnchor {
         // Only wrappers below the host: bind to the one directly beneath it.
         return session.count < chain.count ? candidates.last : nil
     }
+
+    /// The application, multiplexer or orchestrator around the session, or nil when there is only launchd.
+    /// Applications put helpers between themselves and a session, often one per session, so this climbs
+    /// to the outermost process of the same application.
+    static func host(of chain: [ProcessNode]) -> ProcessNode? {
+        guard var index = chain.dropFirst().firstIndex(where: isHost) else { return nil }
+        while index + 1 < chain.endIndex, isHost(chain[index + 1]), family(of: chain[index + 1]) == family(of: chain[index]) {
+            index += 1
+        }
+        let host = chain[index]
+        return host.identity.pid == 1 || host.name.isEmpty ? nil : host
+    }
+
+    /// The outermost bundle's name, or the executable's name for a host that is not an application.
+    static func hostName(of node: ProcessNode) -> String {
+        let name = applicationName(of: node)
+        switch family(of: node) {
+        case "orca": return "Orca"
+        case "iterm", "iterm2": return "iTerm2"
+        default: return DisplayText.plain(name.hasPrefix("iTermServer") ? "iTerm2" : name)
+        }
+    }
+
+    private static func applicationName(of node: ProcessNode) -> String {
+        guard let bundle = node.path.range(of: ".app/Contents/") else { return node.name }
+        return (String(node.path[..<bundle.lowerBound]) as NSString).lastPathComponent
+    }
+
+    /// "Orca" and "Orca Agents" are one application.
+    private static func family(of node: ProcessNode) -> String {
+        applicationName(of: node).lowercased().split { $0 == " " || $0 == "-" }.first.map(String.init) ?? ""
+    }
+}
+
+/// How far one approval reaches, narrowest first.
+public enum GrantScope: String, Codable, CaseIterable, Sendable {
+    case once, session, project, host
+}
+
+/// What a grant is bound to. `once` leaves no grant, so it has no target.
+public enum GrantTarget: Hashable, Sendable {
+    case session(ProcessIdentity)
+    /// Callers below `owner` (the host, or the session when there is no host) working inside `directory`.
+    case project(owner: ProcessIdentity, directory: String)
+    case host(ProcessIdentity)
+
+    var owner: ProcessIdentity {
+        switch self {
+        case .session(let owner), .project(let owner, _), .host(let owner): owner
+        }
+    }
+
+    public var scope: GrantScope {
+        switch self {
+        case .session: .session
+        case .project: .project
+        case .host: .host
+        }
+    }
+}
+
+/// Where a request comes from, derived only from a freshly read kernel process chain.
+public struct CallerContext: Sendable {
+    public let anchor: ProcessNode?
+    public let host: ProcessNode?
+    public let cwd: String?
+    /// The working directory, when it is specific enough to stand for a project.
+    public let projectDirectory: String?
+    private let session: Set<ProcessIdentity>
+
+    public init(chain: [ProcessNode], home: String = userHomeDirectory()) {
+        anchor = SessionAnchor.select(from: chain)
+        host = SessionAnchor.host(of: chain)
+        cwd = chain.first?.cwd
+        projectDirectory = Self.projectDirectory(cwd, home: home)
+        session = Set(SessionAnchor.session(of: chain).map(\.identity))
+    }
+
+    /// Nil for directories that unrelated work shares: system and temporary ones, the home directory and its
+    /// parents, and the folders in it where files from everywhere end up.
+    static func projectDirectory(_ cwd: String?, home: String) -> String? {
+        guard let cwd, cwd.hasPrefix("/") else { return nil }
+        let depth = cwd.split(separator: "/").count
+        guard depth >= 3, cwd != "/private/var/tmp", !DisplayText.isPath(home, inside: cwd) else { return nil }
+        // Every user's `$TMPDIR` is /private/var/folders/xx/yyyy/T.
+        let isTemporary = ["/private/var/folders", "/var/folders"].contains { DisplayText.isPath(cwd, inside: $0) }
+        guard !isTemporary || depth > 6 else { return nil }
+        if home.hasPrefix("/") {
+            guard !["/Desktop", "/Library", "/Documents"].contains(where: { cwd == home + $0 }),
+                  !["/Downloads", "/Library/Caches", "/Public"].contains(where: { DisplayText.isPath(cwd, inside: home + $0) })
+            else { return nil }
+        }
+        return cwd
+    }
+
+    public func target(for scope: GrantScope) -> GrantTarget? {
+        switch scope {
+        case .once: return nil
+        case .session: return anchor.map { .session($0.identity) }
+        case .project:
+            guard let owner = host ?? anchor, let projectDirectory else { return nil }
+            return .project(owner: owner.identity, directory: projectDirectory)
+        case .host: return host.map { .host($0.identity) }
+        }
+    }
+
+    func isCovered(by target: GrantTarget) -> Bool {
+        switch target {
+        case .session(let owner): return session.contains(owner)
+        case .project(let owner, let directory):
+            guard let cwd, host?.identity == owner || session.contains(owner) else { return false }
+            return DisplayText.isPath(cwd, inside: directory)
+        case .host(let owner): return host?.identity == owner
+        }
+    }
+
+    /// Who a grant covers, for the menu and `nanokey status`.
+    func label(for target: GrantTarget) -> String {
+        let hostName = host.map(SessionAnchor.hostName)
+        switch target {
+        case .session: return (anchor.map(SessionAnchor.displayName) ?? "") + " 会话"
+        case .project(_, let directory):
+            let name = DisplayText.plain((directory as NSString).lastPathComponent)
+            return "项目 \(name)（\(hostName ?? anchor.map(SessionAnchor.displayName) ?? "")）"
+        case .host: return "整个 \(hostName ?? "")"
+        }
+    }
 }
 
 public struct SessionGrant: Identifiable, Equatable, Sendable {
     public let id: String
-    public let anchor: ProcessIdentity
-    public let anchorName: String
+    public let target: GrantTarget
+    public let label: String
     public let vaultPath: String
     public let operation: VaultOperation
-    public let expiresAt: TimeInterval
+    public fileprivate(set) var allowedKeys: Set<String>
+    public fileprivate(set) var expiresAt: TimeInterval
 }
 
-/// In-memory session approvals. Not thread-safe; `AgentService` serialises access.
+/// In-memory approvals. Not thread-safe; `AgentService` serialises access.
 public struct SessionPolicyStore {
     public static let lifetime: TimeInterval = 2 * 60 * 60
     private var grants: [SessionGrant] = []
@@ -119,20 +254,32 @@ public struct SessionPolicyStore {
 
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
-    public mutating func add(anchor: ProcessNode, vaultPath: String, operation: VaultOperation) {
-        grants.removeAll { $0.anchor == anchor.identity && $0.vaultPath == vaultPath && $0.operation == operation }
+    /// Approving more keys for the same target, vault and operation extends the existing grant.
+    public mutating func add(
+        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
+    ) {
+        removeExpired()
+        let expiresAt = now() + Self.lifetime
+        if let index = grants.firstIndex(where: {
+            $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
+        }) {
+            grants[index].allowedKeys.formUnion(keys)
+            grants[index].expiresAt = expiresAt
+            return
+        }
         grants.append(SessionGrant(
-            id: UUID().uuidString.prefix(8).lowercased(), anchor: anchor.identity, anchorName: anchor.name,
-            vaultPath: vaultPath, operation: operation, expiresAt: now() + Self.lifetime
+            id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, vaultPath: vaultPath,
+            operation: operation, allowedKeys: keys, expiresAt: expiresAt
         ))
     }
 
-    /// `chain` must be freshly read from the kernel for this very request.
-    public func allows(_ chain: [ProcessNode], vaultPath: String, operation: VaultOperation) -> Bool {
-        let live = Set(SessionAnchor.session(of: chain).map(\.identity))
-        return active.contains {
-            live.contains($0.anchor) && $0.vaultPath == vaultPath && $0.operation == operation
+    /// True when the grants covering this caller together include every requested key.
+    /// `caller` must come from a chain freshly read from the kernel for this very request.
+    public func allows(_ caller: CallerContext, vaultPath: String, operation: VaultOperation, keys: Set<String>) -> Bool {
+        let covering = active.filter {
+            $0.vaultPath == vaultPath && $0.operation == operation && caller.isCovered(by: $0.target)
         }
+        return !covering.isEmpty && keys.isSubset(of: covering.reduce(into: Set()) { $0.formUnion($1.allowedKeys) })
     }
 
     public var active: [SessionGrant] { grants.filter { $0.expiresAt > now() } }

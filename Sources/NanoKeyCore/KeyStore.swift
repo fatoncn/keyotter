@@ -20,8 +20,7 @@ public struct KeyStore: Sendable {
         #if DEBUG
         if let override = getenv("NANOKEY_DATA_DIR") { return KeyStore(directory: String(cString: override)) }
         #endif
-        let home = getpwuid(geteuid()).map { String(cString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
-        return KeyStore(directory: home + "/Library/Application Support/NanoKey")
+        return KeyStore(directory: userHomeDirectory() + "/Library/Application Support/NanoKey")
     }
 
     public func prepareDirectory() throws {
@@ -74,11 +73,86 @@ public struct KeyStore: Sendable {
         return config.defaultVaultDir
     }
 
-    /// A bare file name belongs to the default vault directory if there is one; anything with a slash
-    /// is relative to the current directory as usual.
+    /// Resolves `--file`. With a default vault directory, everything except `/…`, `./…`, `../…` and `~/…`
+    /// belongs to it and must stay inside; otherwise the path is relative to the current directory as usual.
     public func vaultPath(for argument: String) throws -> String {
-        if !argument.contains("/"), let directory = try loadConfig().defaultVaultDir { return directory + "/" + argument }
+        if argument.hasPrefix("~/") { return userHomeDirectory() + argument.dropFirst() }
+        if !["/", "./", "../"].contains(where: argument.hasPrefix), let directory = try loadConfig().defaultVaultDir {
+            return try Self.path(argument, inside: directory)
+        }
         return URL(fileURLWithPath: argument).path
+    }
+
+    static let vaultExtensions = ["yaml", "yml", "json", "env"]
+
+    /// Resolves `-p <project> -e <environment>` to the vault that exists, or to the `.yaml` one to create.
+    public func vaultPath(project: String, environment: String) throws -> String {
+        for name in [project, environment] where !Self.isValidName(name) {
+            throw NanoKeyError("项目名和环境名只能包含字母、数字、_ 和 -，且不能以 - 开头：\(DisplayText.plain(name))")
+        }
+        guard let directory = try loadConfig().defaultVaultDir else {
+            throw NanoKeyError("使用 -p/-e 前，请先设置默认保险库目录：nanokey config --vault-dir <目录>")
+        }
+        let candidates = try Self.vaultExtensions.map { try Self.path("\(project)/\(environment).\($0)", inside: directory) }
+        return candidates.first { access($0, F_OK) == 0 } ?? candidates[0]
+    }
+
+    /// ASCII only, so that a look-alike letter cannot pass for another project.
+    private static func isValidName(_ name: String) -> Bool {
+        !name.isEmpty && !name.hasPrefix("-")
+            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    }
+
+    /// Joins the two, following links and `..` as far as the path exists, and refuses to leave `directory`.
+    private static func path(_ relative: String, inside directory: String) throws -> String {
+        guard let root = canonicalPath(directory) else { throw NanoKeyError("默认保险库目录不存在：\(directory)") }
+        let path = root + "/" + relative
+        var existing = path
+        var missing: [String] = []
+        while canonicalPath(existing) == nil {
+            missing.insert((existing as NSString).lastPathComponent, at: 0)
+            existing = (existing as NSString).deletingLastPathComponent
+        }
+        // `..` below a directory that does not exist has no meaning worth guessing.
+        guard let resolved = canonicalPath(existing), DisplayText.isPath(resolved, inside: root), !missing.contains("..") else {
+            throw NanoKeyError("保险库不在默认目录内：\(DisplayText.plain(relative))。要使用其他位置，请写成 ./、../、~/ 或 / 开头的路径")
+        }
+        return path
+    }
+
+    /// Bounds for `listVaults`, in case the vault directory is set to something huge.
+    static let maximumListDepth = 8
+    public static let maximumListCount = 500
+
+    /// Relative paths of the vault files in the default directory and below it, or directly in the
+    /// current directory when no default is set. Skips hidden items and does not follow directory links.
+    public func listVaults() throws -> [String] {
+        let configured = try loadConfig().defaultVaultDir
+        guard let root = canonicalPath(configured ?? ".") else {
+            throw NanoKeyError("默认保险库目录不存在：\(configured ?? "")")
+        }
+        var result: [String] = []
+        func visit(_ prefix: String, depth: Int) throws {
+            let names = try FileManager.default.contentsOfDirectory(atPath: root + "/" + prefix).sorted()
+            for name in names where !name.hasPrefix(".") {
+                guard result.count < Self.maximumListCount else { return }
+                let relative = prefix + name
+                var info = stat()
+                guard lstat(root + "/" + relative, &info) == 0 else { continue }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    // One unreadable directory must not hide the others.
+                    if configured != nil, depth < Self.maximumListDepth { try? visit(relative + "/", depth: depth + 1) }
+                    continue
+                }
+                // A link that leads outside would be refused by `vaultPath(for:)`.
+                guard (try? VaultFormat(path: name)) != nil, let target = canonicalPath(root + "/" + relative),
+                      DisplayText.isPath(target, inside: root), stat(target, &info) == 0, info.st_mode & S_IFMT == S_IFREG
+                else { continue }
+                result.append(relative)
+            }
+        }
+        try visit("", depth: 0)
+        return result.sorted()
     }
 
     /// Seals a master key. Never overwrites: losing the old keystore would strand every existing vault.
