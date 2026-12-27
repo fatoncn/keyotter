@@ -26,7 +26,7 @@ public struct Vault: Sendable {
         try levels.requireNoConflict(with: file?.keys ?? [])
     }
 
-    private static func canonicalPath(ofMissing path: String) throws -> String {
+    static func canonicalPath(ofMissing path: String) throws -> String {
         let absolute = URL(fileURLWithPath: path).path
         var (existing, missing) = (absolute, [String]())
         while NanoKeyCore.canonicalPath(existing) == nil, existing != "/" {

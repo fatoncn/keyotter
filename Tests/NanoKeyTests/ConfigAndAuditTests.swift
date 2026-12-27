@@ -261,6 +261,39 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(try events().filter { $0.action == .lock }.count, 0, "nobody asked for that lock")
     }
 
+    func testProjectVaultsWithoutAFileKeepTheirFormat() throws {
+        let recipient = try addKey("default", vaultDirectory: personal)
+        let project = ["-p", "myapp", "-e", "dev"]
+        let nanokey = { [self] (arguments: [String], input: String) in try start(Self.cliPath, arguments, input: input, directory: self.project)() }
+        for isRunning in [false, true] {
+            if isRunning { try startService(deciding: .once) }
+            for format in ["json", "yml", "env"] {
+                let file = "myapp/dev." + format
+                if isRunning {
+                    // Its only variable becomes `config`, which takes the file away.
+                    try createVault(personal + "/" + file, ["URL": "u"], for: recipient)
+                    XCTAssertEqual(try nanokey(["risk"] + project + ["URL", "config"], "").stderr, "")
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/" + file))
+                } else {
+                    XCTAssertEqual(try set(file, "URL", "u", "--risk", "config").stderr, "")
+                }
+                XCTAssertEqual(try nanokey(["keys"] + project, "").stdout, "URL [config]\n")
+                XCTAssertEqual(try nanokey(["run"] + project + ["--pristine", "--", "/usr/bin/env"], "").stdout, "URL=u\n")
+                XCTAssertEqual(try nanokey(["set"] + project + ["--risk", "config", "OTHER"], "o").stderr, "")
+                XCTAssertEqual(try policy().configs, [file: ["URL": "u", "OTHER": "o"]], "not split in two")
+                // With the directory there, the volume itself knows that the two are one.
+                if !isRunning { assertRefused(try nanokey(["set", "-p", "MyApp", "-e", "dev", "--risk", "config", "THIRD"], "t"), "大小写") }
+                XCTAssertEqual(try nanokey(["set"] + project + ["SECRET"], "s").stderr, "")
+                XCTAssertEqual(try VaultFile(path: personal + "/" + file).keys, ["SECRET"])
+                XCTAssertEqual(try nanokey(["keys"] + project, "").stdout, "SECRET\nOTHER [config]\nURL [config]\n")
+                try FileManager.default.removeItem(atPath: personal + "/myapp")
+                try FileManager.default.removeItem(atPath: policyPath)
+            }
+        }
+        try "{".write(toFile: policyPath, atomically: true, encoding: .utf8)
+        assertRefused(try nanokey(["keys"] + project, ""), "危险等级设置损坏")
+    }
+
     func testMistakes() throws {
         try bindOnly()
         XCTAssertEqual(try set("a.yaml", "URL", "u", "--risk", "config").stderr, "")

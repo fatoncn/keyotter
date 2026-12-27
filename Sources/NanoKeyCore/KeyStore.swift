@@ -284,7 +284,7 @@ public struct KeyStore: Sendable {
 
     static let vaultExtensions = ["yaml", "yml", "json", "env"]
 
-    /// Resolves `-p <project> -e <environment>` to the vault that exists, or to the `.yaml` one to create.
+    /// Resolves `-p <project> -e <environment>` to the vault that exists, with or without a file, or to the `.yaml` one to create.
     public func vaultPath(project: String, environment: String, in vault: VaultBinding?) throws -> String {
         for name in [project, environment] where !Self.isValidName(name) {
             throw NanoKeyError("项目名和环境名只能包含字母、数字、_ 和 -，且不能以 - 开头：\(DisplayText.plain(name))")
@@ -293,7 +293,15 @@ public struct KeyStore: Sendable {
             throw NanoKeyError("使用 -p/-e 前，请先设置默认保险库目录：nanokey config --vault-dir <目录>")
         }
         let candidates = try Self.vaultExtensions.map { try Self.path("\(project)/\(environment).\($0)", inside: vault) }
-        return candidates.first { access($0, F_OK) == 0 } ?? candidates[0]
+        if let existing = candidates.first(where: { access($0, F_OK) == 0 }) { return existing }
+        // One that holds nothing but `config` variables has no file.
+        let root = try Self.root(of: vault)
+        let known = try RiskPolicy.load(from: root).policy.configs.filter { !$0.value.isEmpty }.keys.map { $0.lowercased() }
+        return candidates.first { candidate in
+            guard let path = try? Vault.canonicalPath(ofMissing: candidate) else { return false }
+            // In another case it is refused later on, instead of becoming a second vault.
+            return VaultBinding.relativePath(of: path, below: root).map { known.contains($0.lowercased()) } ?? false
+        } ?? candidates[0]
     }
 
     /// ASCII only, so that a look-alike letter cannot pass for another project.
