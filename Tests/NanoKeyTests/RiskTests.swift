@@ -625,6 +625,52 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(prompts, 2)
     }
 
+    func testStandardWriteGrantDoesNotCoverRaisingALevel() throws {
+        try startService(deciding: .allow(.host, .twoHours))
+        try createVault(personal + "/a.yaml", for: store.key(named: "default").recipient)
+        for value in ["a", "b"] { XCTAssertEqual(try set("a.yaml", "ONE", value).stderr, "") }
+        XCTAssertEqual(prompts, 1)
+        // The window would not offer `.host` for this, so the grant must not stand in for it.
+        XCTAssertEqual(try set("a.yaml", "ONE", "c", "--risk", "asset").status, 1)
+        XCTAssertEqual(prompts, 2)
+        XCTAssertEqual(presented.values.last?.risk, .asset)
+        XCTAssertEqual(presented.values.last?.allows(.host), false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: policy), "nothing was changed")
+        XCTAssertEqual(try set("a.yaml", "ONE", "d", "--risk", "standard").stderr, "")
+        XCTAssertEqual(prompts, 2, "the level it has anyway")
+        decide(.allow(.project, .twoHours))
+        for value in ["e", "f"] { XCTAssertEqual(try set("a.yaml", "ONE", value, "--risk", "asset").stderr, "") }
+        XCTAssertEqual(prompts, 3)
+        XCTAssertEqual(service.status.grants.map(\.risk), [.asset])
+    }
+
+    func testWritingWipesTheValuesReadBefore() throws {
+        try startService(deciding: .allow(.host, .sevenDays))
+        for file in ["a.yaml", "b.yaml"] {
+            try createVault(personal + "/" + file, for: store.key(named: "default").recipient)
+            XCTAssertEqual(try read(file).stdout, "v\n")
+        }
+        XCTAssertEqual(service.status.grants.count, 2)
+        decide(.once)
+        let changes = Recorder<Int>()
+        service.onChange = { [service = service!] in changes.append(service.status.grants.count) }
+        XCTAssertEqual(try set("a.yaml", "ONE", "new").stderr, "")
+        XCTAssertEqual(service.status.grants.map(\.vaultPath), [personal + "/b.yaml"], "without another read")
+        XCTAssertEqual(changes.values.last, 1)
+        XCTAssertEqual(try read("b.yaml").stdout, "v\n")
+        XCTAssertEqual(prompts, 3)
+
+        // The same when a grant covers the write.
+        decide(.allow(.host, .twoHours))
+        XCTAssertEqual(try set("b.yaml", "TWO", "w").stderr, "")
+        XCTAssertEqual(try read("b.yaml").stdout, "v\n")
+        XCTAssertEqual(service.status.grants.map(\.operation), [.write, .read])
+        XCTAssertEqual(try set("b.yaml", "TWO", "x").stderr, "")
+        XCTAssertEqual(service.status.grants.map(\.operation), [.write])
+        XCTAssertEqual(unlocked, ["default"])
+        XCTAssertEqual(prompts, 5)
+    }
+
     func testNewProductionVaultWithALowerLevel() throws {
         try startService(deciding: .deny)
         let refused = try set("prod.yaml", "ONE", "v", "--risk", "standard")

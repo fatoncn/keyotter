@@ -316,9 +316,22 @@ public final class AgentService: @unchecked Sendable {
                 guard current.recipients.contains(masterKey.recipient) else { throw NanoKeyError("保险库在等待确认期间换了收件人，请重试") }
                 try sops.update(current, key: key, value: value, secret: secret, broker: broker)
             }
+            dropOutdatedGrants(for: path, config: config)
             if let change, let lowered { try levels.apply(change, approved: lowered) }
             return [:]
         }
+    }
+
+    /// Wipes the values that a write has just replaced instead of waiting for the next read. When the vault cannot be
+    /// read back, all of its grants go.
+    private func dropOutdatedGrants(for path: String, config: NanoKeyConfig) {
+        let vault = try? VaultFile(path: path)
+        let levels = vault.flatMap { try? FileRisk($0, config: config) }
+        let isChanged = lock.withLock {
+            let isOutdated = policy.removeOutdated(vaultPath: path, vaultDigest: vault?.digest ?? Data()) { levels?.level(of: $0) ?? .asset }
+            return wipeIfIdle() || isOutdated
+        }
+        if isChanged { onChange?() }
     }
 
     private func setRisk(of file: String, _ change: RiskChange, hints: RequestHints, peer: Peer, fd: Int32) throws {
@@ -454,7 +467,9 @@ public final class AgentService: @unchecked Sendable {
             let current = try VaultFile(path: vault.path)
             // The requested name may be a link that counts as production, which says nothing about the vault's other grants.
             let (requested, own) = (try FileRisk(vault, config: config), try FileRisk(current, config: config))
-            let levels = Dictionary(uniqueKeysWithValues: summary.keys.map { ($0, requested.level(of: $0)) })
+            // `set --risk asset` asks for more than the current level, and a grant for less must not cover that.
+            let least = request.operation == .write ? request.risk : .standard
+            let levels = Dictionary(uniqueKeysWithValues: summary.keys.map { ($0, max(requested.level(of: $0), least)) })
             return (path: vault.path, digest: current.digest, isCurrent: current.digest == vault.digest, own: own, levels: levels)
         }
         let isRead = request.operation == .read

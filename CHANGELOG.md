@@ -152,6 +152,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.5.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.5.0
 [0.4.2]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.2
 [0.4.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.0

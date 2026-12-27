@@ -26,6 +26,7 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
 多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk 改等级时相同。
 危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。
+risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
 
 AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
