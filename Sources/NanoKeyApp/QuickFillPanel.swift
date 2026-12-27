@@ -42,17 +42,19 @@ final class QuickFillController: NSObject, NSWindowDelegate {
 
     private let service: AgentService
     private let clipboard: SecureClipboard
-    private let environment: FillEnvironment
+    var environment: FillEnvironment
+    private let willShow: () -> Void
     private var panel: QuickFillPanel?
     private var target: FillTarget?
     private var isFilling = false
     /// Open, or waiting for Touch ID.
     var isActive: Bool { panel != nil || isFilling }
 
-    init(service: AgentService, clipboard: SecureClipboard, environment: FillEnvironment? = nil) {
+    init(service: AgentService, clipboard: SecureClipboard, environment: FillEnvironment? = nil, willShow: @escaping () -> Void = {}) {
         self.service = service
         self.clipboard = clipboard
         self.environment = environment ?? FillEnvironment()
+        self.willShow = willShow
     }
 
     func toggle() {
@@ -62,6 +64,7 @@ final class QuickFillController: NSObject, NSWindowDelegate {
     func show() {
         // While Touch ID is waiting, another panel would only cover it.
         guard panel == nil, !isFilling else { return }
+        willShow()
         target = environment.target()
         let model = QuickFillModel(pastes: target != nil && environment.canPaste())
         let panel = QuickFillPanel(model: model) { [weak self] in self?.perform($0) }

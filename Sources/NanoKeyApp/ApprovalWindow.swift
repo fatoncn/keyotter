@@ -8,9 +8,18 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
     private let queue: ApprovalQueue
     private var panel: NSPanel?
     private var requestID: UUID?
+    private let willShow: () -> Void
+    /// Replaceable so that tests show nothing.
+    var present: @MainActor (NSPanel) -> Void = {
+        NSApp.activate(ignoringOtherApps: true)
+        $0.makeKeyAndOrderFront(nil)
+        $0.orderFrontRegardless()
+        NSSound.beep()
+    }
 
-    init(queue: ApprovalQueue) {
+    init(queue: ApprovalQueue, willShow: @escaping () -> Void) {
         self.queue = queue
+        self.willShow = willShow
         super.init()
         queue.onPresent = { [weak self] request in
             // The main queue keeps present and dismiss in order; separate Tasks would not guarantee that.
@@ -23,6 +32,7 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
     }
 
     private func show(_ request: ApprovalRequest) {
+        willShow()
         requestID = request.id
         let view = ApprovalView(request: request) { [queue] in queue.decide(request.id, $0) }
         let panel = NSPanel(contentViewController: NSHostingController(rootView: view))
@@ -36,10 +46,7 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.center()
         self.panel = panel
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
-        NSSound.beep()
+        present(panel)
     }
 
     private func dismiss() {

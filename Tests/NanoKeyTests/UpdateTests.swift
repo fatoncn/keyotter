@@ -247,16 +247,8 @@ final class UpdateReminderTests: XCTestCase {
 
     // MARK: Next to the rest of the app
 
-    private func approve(_ service: AgentService, whilePending: @escaping @MainActor (UUID) -> Void) async -> Result<String, Error> {
-        let request = ApprovalRequest(
-            operation: .read, vaults: [.init(path: "/v", keys: ["A"])], tier: .general, command: ["/x"], chain: [processNode(9, 8, "/x")]
-        )
-        // Through the main queue, as `ApprovalWindow` does it.
-        service.approvals.onPresent = { shown in
-            guard let shown else { return }
-            DispatchQueue.main.async { MainActor.assumeIsolated { whilePending(shown.id) } }
-        }
-        return await withCheckedContinuation { continuation in
+    private func perform(_ request: ApprovalRequest, in service: AgentService) async -> Result<String, Error> {
+        await withCheckedContinuation { continuation in
             Thread.detachNewThread {
                 continuation.resume(returning: Result {
                     try service.approvals.perform(
@@ -267,90 +259,140 @@ final class UpdateReminderTests: XCTestCase {
         }
     }
 
+    private func approvalRequest() -> ApprovalRequest {
+        ApprovalRequest(
+            operation: .read, vaults: [.init(path: "/v", keys: ["A"])], tier: .general, command: ["/x"], chain: [processNode(9, 8, "/x")]
+        )
+    }
+
+    /// The app with a reminder on the screen and every other window kept off it.
+    private func makeApp(_ service: AgentService) -> AppDelegate {
+        let pasteboard = NSPasteboard.withUniqueName()
+        addTeardownBlock { pasteboard.releaseGlobally() }
+        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+        delegate.updateReminder = UpdateReminder(current: SemVer("0.4.2"), environment: environment(answer(200))) { [unowned delegate] in
+            delegate.isBusy
+        }
+        delegate.approvalWindow.present = { _ in }
+        delegate.setupWindow.present = { _ in }
+        delegate.quickFill.environment = FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in })
+        return delegate
+    }
+
     private func makeService() -> AgentService {
         AgentService(store: KeyStore(directory: "/nonexistent"), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false })
     }
 
-    func testApprovalsAndLockingWorkWhileItWaits() async throws {
+    func testApprovalRequestsDismissItAndWork() async throws {
         let service = makeService()
-        let reminder = reminder()
-        await reminder.check()
-        XCTAssertNotNil(reminder.panel)
+        let app = makeApp(service)
+        await app.updateReminder.check()
+        XCTAssertNotNil(app.updateReminder.panel)
 
-        let approved = await approve(service) { service.approvals.decide($0, .once) }
+        let request = approvalRequest()
+        app.approvalWindow.present = { _ in
+            XCTAssertNil(app.updateReminder.panel, "gone before NanoKey is activated")
+            service.approvals.decide(request.id, .once)
+        }
+        let approved = await perform(request, in: service)
         XCTAssertEqual(try approved.get(), "ok")
-
-        let locks = Recorder<Bool>()
-        service.onLock = { locks.append(true) }
-        let generation = service.currentLockGeneration
-        let locked = await approve(service) { _ in service.lockNow() }
-        XCTAssertThrowsError(try locked.get()) { XCTAssertTrue($0.localizedDescription.contains("锁定")) }
-        XCTAssertEqual(service.currentLockGeneration, generation + 1)
-        XCTAssertEqual(locks.values, [true])
-        XCTAssertNotNil(reminder.panel, "still waiting for its own answer")
-    }
-
-    func testAppIsBusyWhileAnythingIsOpen() async throws {
-        let service = makeService()
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
-        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
-        let clipboard = SecureClipboard(pasteboard: pasteboard)
-        delegate.quickFill = QuickFillController(
-            service: service, clipboard: clipboard, environment: FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in })
-        )
-        let reminder = UpdateReminder(current: SemVer("0.4.2"), environment: environment(answer(200))) { delegate.isBusy }
-        let assertGivesWay = { (what: String) in
-            XCTAssertTrue(delegate.isBusy, what)
-            await reminder.check()
-            XCTAssertTrue(self.presented.isEmpty, what)
-            XCTAssertTrue(self.defaults.stored.isEmpty, what)
-        }
-        XCTAssertFalse(delegate.isBusy)
-
-        let checked = expectation(description: "checked during an approval")
-        _ = await approve(service) { id in
-            Task {
-                await assertGivesWay("approval")
-                service.approvals.decide(id, .deny)
-                checked.fulfill()
-            }
-        }
-        await fulfillment(of: [checked], timeout: 5)
-        XCTAssertFalse(delegate.isBusy)
-
-        delegate.quickFill.show()
-        await assertGivesWay("quick fill")
-        delegate.quickFill.close()
-        XCTAssertFalse(delegate.isBusy)
-
-        var setup: NSWindow?
-        delegate.setupWindow.present = { setup = $0 }
-        delegate.setupWindow.show(.importCode)
-        await assertGivesWay("setup")
-        try XCTUnwrap(setup).close()
-        XCTAssertFalse(delegate.isBusy)
-
-        await reminder.check()
+        XCTAssertNil(app.updateReminder.panel)
         XCTAssertEqual(presented.count, 1)
     }
 
-    func testQuickFillOpensWhileItWaits() async {
+    func testLockingWorksWhileItWaitsAndDuringTheNextRequest() async throws {
         let service = makeService()
-        let reminder = reminder()
-        await reminder.check()
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        let app = makeApp(service)
+        await app.updateReminder.check()
+        let locks = Recorder<Bool>()
+        service.onLock = { locks.append(true) }
+        let generation = service.currentLockGeneration
+        service.lockNow()
+        XCTAssertEqual(service.currentLockGeneration, generation + 1)
+        XCTAssertNotNil(app.updateReminder.panel, "locking alone leaves it open")
+
+        app.approvalWindow.present = { _ in
+            XCTAssertNil(app.updateReminder.panel)
+            service.lockNow()
+        }
+        let locked = await perform(approvalRequest(), in: service)
+        XCTAssertThrowsError(try locked.get()) { XCTAssertTrue($0.localizedDescription.contains("锁定")) }
+        XCTAssertEqual(locks.values, [true, true])
+    }
+
+    func testQuickFillDismissesIt() async {
+        let app = makeApp(makeService())
         var shown = 0
-        let quickFill = QuickFillController(
-            service: service, clipboard: SecureClipboard(pasteboard: pasteboard),
-            environment: FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in shown += 1 })
-        )
-        quickFill.toggle()
-        XCTAssertEqual(shown, 1)
-        XCTAssertTrue(quickFill.isActive)
-        XCTAssertNotNil(reminder.panel)
-        quickFill.toggle()
-        XCTAssertFalse(quickFill.isActive)
+        app.quickFill.environment.present = { _ in
+            XCTAssertNil(app.updateReminder.panel, "gone before quick fill appears")
+            shown += 1
+        }
+        // The hot key and the menu item.
+        for open in [{ app.quickFill.toggle() }, { _ = app.perform(NSSelectorFromString("showQuickFill")) }] {
+            await app.updateReminder.check()
+            XCTAssertNotNil(app.updateReminder.panel)
+            open()
+            XCTAssertNil(app.updateReminder.panel)
+            XCTAssertTrue(app.quickFill.isActive)
+            app.quickFill.toggle()
+            XCTAssertFalse(app.quickFill.isActive)
+            now += UpdateChecker.promptInterval
+        }
+        XCTAssertEqual(shown, 2)
+    }
+
+    func testSetupDismissesIt() async throws {
+        let app = makeApp(makeService())
+        await app.updateReminder.check()
+        XCTAssertNotNil(app.updateReminder.panel)
+        var setup: NSWindow?
+        app.setupWindow.present = {
+            XCTAssertNil(app.updateReminder.panel, "gone before NanoKey is activated")
+            setup = $0
+        }
+        app.setupWindow.show(.generate)
+        XCTAssertNil(app.updateReminder.panel)
+        XCTAssertTrue(app.setupWindow.isOpen)
+        try XCTUnwrap(setup).close()
+    }
+
+    func testGivesWayWhileAnythingIsOpen() async throws {
+        let service = makeService()
+        let app = makeApp(service)
+        let assertGivesWay = { (what: String) in
+            XCTAssertTrue(app.isBusy, what)
+            await app.updateReminder.check()
+            XCTAssertTrue(self.presented.isEmpty, what)
+            XCTAssertTrue(self.defaults.stored.isEmpty, what)
+        }
+        XCTAssertFalse(app.isBusy)
+
+        let request = approvalRequest()
+        let checked = expectation(description: "checked during an approval")
+        app.approvalWindow.present = { _ in
+            Task {
+                await assertGivesWay("approval")
+                service.approvals.decide(request.id, .deny)
+                checked.fulfill()
+            }
+        }
+        _ = await perform(request, in: service)
+        await fulfillment(of: [checked], timeout: 5)
+        XCTAssertFalse(app.isBusy)
+
+        app.quickFill.show()
+        await assertGivesWay("quick fill")
+        app.quickFill.close()
+        XCTAssertFalse(app.isBusy)
+
+        var setup: NSWindow?
+        app.setupWindow.present = { setup = $0 }
+        app.setupWindow.show(.importCode)
+        await assertGivesWay("setup")
+        try XCTUnwrap(setup).close()
+        XCTAssertFalse(app.isBusy)
+
+        await app.updateReminder.check()
+        XCTAssertEqual(presented.count, 1)
     }
 }

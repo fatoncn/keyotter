@@ -44,8 +44,12 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
     func stop() {
         checks?.cancel()
         checks = nil
-        panel?.close()
+        dismiss()
     }
+
+    /// Before anything else of NanoKey appears. A window left behind could keep NanoKey the active app afterwards,
+    /// which would take the keyboard from the app the user came from, and it could cover quick fill on a small screen.
+    func dismiss() { panel?.close() }
 
     func check() async {
         guard let current, isDue, let update = await UpdateChecker.fetchUpdate(from: current, transport: environment.transport),
@@ -67,7 +71,7 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
 }
 
 /// Not modal: approval requests, quick fill and locking have to keep working while it waits for an answer.
-/// It sits in the corner, below approval requests, and never becomes key, so it cannot swallow keystrokes.
+/// It never becomes key, so it cannot swallow keystrokes.
 final class UpdatePanel: NSPanel {
     private let download: () -> Void
     private(set) lazy var downloadButton = CornerButton(title: "前往下载", target: self, action: #selector(openDownload))

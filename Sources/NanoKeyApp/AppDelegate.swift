@@ -5,15 +5,15 @@ import ServiceManagement
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var service: AgentService!
-    private var approvalWindow: ApprovalWindow!
     /// The only one: `AgentService.onLock` has room for a single listener.
     private let clipboard: SecureClipboard
     private let pasteboard: NSPasteboard
     private let hotKey: HotKeyManager
     private var directoryPanel: NSOpenPanel?
-    lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
-    lazy var quickFill = QuickFillController(service: service, clipboard: clipboard)
-    private lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
+    lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var quickFill = QuickFillController(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
         self?.isBusy ?? true
     }
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store: store, sealer: SecureEnclaveKeySealer(requireUserPresence: true),
             sops: SopsAdapter(helperPath: cliPath, helperEnvironment: helperEnvironment), trust: { cli.matches($0) }
         )
-        approvalWindow = ApprovalWindow(queue: service.approvals)
+        _ = approvalWindow  // created now, because it has to be listening before the first request
         service.onChange = { [weak self] in
             Task { @MainActor in self?.refreshIcon() }
         }
@@ -258,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func chooseVaultDirectory() {
+        updateReminder.dismiss()
         NSApp.activate(ignoringOtherApps: true)
         if let directoryPanel { return directoryPanel.makeKeyAndOrderFront(nil) }
         let panel = NSOpenPanel()
@@ -312,6 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showError(_ title: String, _ text: String) {
+        updateReminder.dismiss()
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning

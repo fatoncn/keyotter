@@ -7,6 +7,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     enum Mode { case generate, importCode }
     private let service: AgentService
     private let clipboard: SecureClipboard
+    private let willShow: () -> Void
     private var window: NSWindow?
     var isOpen: Bool { window != nil }
     /// Replaceable so that tests show nothing.
@@ -15,15 +16,17 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         $0.makeKeyAndOrderFront(nil)
     }
 
-    init(service: AgentService, clipboard: SecureClipboard) {
+    init(service: AgentService, clipboard: SecureClipboard, willShow: @escaping () -> Void) {
         self.service = service
         self.clipboard = clipboard
+        self.willShow = willShow
     }
 
     func windowWillClose(_ notification: Notification) { window = nil }
 
     /// - Parameter isNamed: for a master key besides the default one, which needs a name.
     func show(_ mode: Mode, isNamed: Bool = false) {
+        willShow()
         window?.close()
         let view = SetupView(mode: mode, isNamed: isNamed, service: service, clipboard: clipboard) { [weak self] in self?.window?.close() }
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
