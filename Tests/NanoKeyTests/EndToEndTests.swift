@@ -237,6 +237,35 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(request.hints.reason, "部署\\u{a}上线")
     }
 
+    private func assertTreatedAsProduction(_ arguments: [String], file: StaticString = #filePath, line: UInt = #line) throws {
+        let before = presented.values.count
+        let output = try worker([["run"] + arguments + ["--scope", "host", "--", "/usr/bin/true"]])
+        XCTAssertTrue(output.stderr.contains("无法授予所选范围"), output.stderr, file: file, line: line)
+        XCTAssertEqual(presented.values.count, before + 1, file: file, line: line)
+        XCTAssertEqual(presented.values.last?.tier, .prod, file: file, line: line)
+        XCTAssertEqual(presented.values.last?.initialScope, .once, file: file, line: line)
+        XCTAssertEqual(service.status.grants, [], file: file, line: line)
+    }
+
+    func testLinkToProductionIsProduction() throws {
+        try startService(deciding: .allow(.host))
+        let prod = try vault("prod.yaml", ["ONE": "v"])
+        let link = directory + "/dev.yaml"
+        XCTAssertEqual(symlink(prod, link), 0)
+        try assertTreatedAsProduction(["--file", link])
+        XCTAssertEqual(presented.values.last?.vaults.map(\.path), [prod])
+    }
+
+    func testOneProductionVaultMakesTheRequestProduction() throws {
+        try startService(deciding: .allow(.host))
+        let (dev, prod) = (try vault("dev.yaml", ["ONE": "v"]), try vault("prod.yaml", ["TWO": "v"]))
+        try assertTreatedAsProduction(["--file", dev, "--file", prod])
+        try assertTreatedAsProduction(["--file", prod, "--file", dev])
+        // The development vault alone may be opened to the host.
+        XCTAssertEqual(try worker([["run", "--file", dev, "--", "/usr/bin/true"]]).stderr, "")
+        XCTAssertEqual(service.status.grants.map(\.scope), [.host])
+    }
+
     func testProjectAndEnvironmentOptions() throws {
         try startService(deciding: .once)
         try makeDirectories("vaults")

@@ -104,13 +104,6 @@ final class ProcessInspectorTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(DisplayText.plain("a\nb"), "a\\u{a}b", "names and paths stay strictly escaped")
     }
 
-    func testLongCommandsKeepBothEnds() {
-        XCTAssertEqual(DisplayText.shortened(String(repeating: "a", count: 800)).count, 800)
-        let long = String(repeating: "a", count: 500) + String(repeating: "b", count: 1000) + String(repeating: "c", count: 200)
-        let expected = String(repeating: "a", count: 500) + " …[已省略 1000 字符]… " + String(repeating: "c", count: 200)
-        XCTAssertEqual(DisplayText.shortened(long), expected)
-    }
-
     func testExecutableResolution() throws {
         let (first, second) = (directory + "/one", directory + "/two")
         for path in [first, second] {

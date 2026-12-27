@@ -85,8 +85,6 @@ func canonicalPath(_ path: String) -> String? {
 }
 
 public enum DisplayText {
-    static let commandLimit = 800
-
     /// Makes an untrusted string safe to show: control, bidi and other invisible characters are
     /// spelled out, and arguments containing spaces or quotes are quoted so boundaries are clear.
     /// Line breaks and tabs are ordinary in inline scripts, so they get a compact visible form.
@@ -134,12 +132,6 @@ public enum DisplayText {
         }
         if parts.count > 4 { parts.replaceSubrange(1..<(parts.count - 2), with: ["…"]) }
         return plain(root + parts.joined(separator: "/"))
-    }
-
-    /// Keeps both ends of an overlong command and says how much is missing in between.
-    public static func shortened(_ command: String) -> String {
-        guard command.count > commandLimit else { return command }
-        return "\(command.prefix(500)) …[已省略 \(command.count - 700) 字符]… \(command.suffix(200))"
     }
 }
 
