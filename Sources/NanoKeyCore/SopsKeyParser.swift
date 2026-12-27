@@ -263,26 +263,31 @@ public enum SopsKeyParser {
             var encrypted = false
             var recipient: String?
         }
+        /// A list item is not a key named "-", and a key may contain any character: never compare these as text.
+        enum Step: Equatable { case key(String), item }
+        let lists: [[Step]] = [[.key("age"), .item], [.key("key_groups"), .item, .key("age"), .item]]
         var items: [Item] = []
-        /// The keys and list items around the current line; the key of an item is "-".
-        var path: [(column: Int, key: String)] = []
+        /// The keys and list items around the current line.
+        var path: [(column: Int, step: Step)] = []
         for node in metadata {
             if let item = node.item {
-                while let last = path.last, last.column > item || (last.column == item && last.key == "-") { path.removeLast() }
-                path.append((item, "-"))
-                if ["age/-", "key_groups/-/age/-"].contains(path.map(\.key).joined(separator: "/")) { items.append(Item()) }
+                while let last = path.last, last.column > item || (last.column == item && last.step == .item) { path.removeLast() }
+                path.append((item, .item))
+                if lists.contains(path.map(\.step)) { items.append(Item()) }
             } else {
                 while let last = path.last, last.column >= node.column { path.removeLast() }
             }
-            path.append((node.column, node.key))
+            let isInRecipient = lists.contains(path.map(\.step))
+            path.append((node.column, .key(node.key)))
+            guard isInRecipient, let last = items.indices.last else { continue }
             let value = scalar(node.value)
-            switch path.map(\.key).joined(separator: "/") {
-            case "age/-/enc", "key_groups/-/age/-/enc":
-                guard !items[items.count - 1].encrypted else { throw duplicateMetadata }
-                items[items.count - 1].encrypted = !value.isEmpty
-            case "age/-/recipient", "key_groups/-/age/-/recipient":
-                guard items[items.count - 1].recipient == nil else { throw duplicateMetadata }
-                items[items.count - 1].recipient = value
+            switch node.key {
+            case "enc":
+                guard !items[last].encrypted else { throw duplicateMetadata }
+                items[last].encrypted = !value.isEmpty
+            case "recipient":
+                guard items[last].recipient == nil else { throw duplicateMetadata }
+                items[last].recipient = value
             default: break
             }
         }

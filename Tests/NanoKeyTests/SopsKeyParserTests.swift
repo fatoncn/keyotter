@@ -129,6 +129,24 @@ final class SopsKeyParserTests: XCTestCase {
         XCTAssertEqual(try read("sops:\n    age:\n        - enc: x\n          recipient: age1a\n---\nB: ENC[y]\nsops:\n    age:\n        - enc: x\n          recipient: age1b\n"), ["age1a"], "sops uses the first document")
     }
 
+    /// Keys that spell out the path of a list item once made the parser read past the end of an array.
+    func testYAMLKeysAreNotMistakenForListItems() throws {
+        let read = { (metadata: String) in try self.recipients("A: ENC[x]\nsops:\n" + metadata, .yaml) }
+        let crafted = [
+            "    age:\n        \"-\":\n            enc: x\n            recipient: age1fake\n",
+            "    \"age/-/enc\": x\n    \"age/-/recipient\": age1fake\n",
+            "    \"age/-\":\n        recipient: age1fake\n        enc: x\n",
+            "    key_groups:\n        - age:\n            \"-\":\n                enc: x\n                recipient: age1fake\n"
+        ]
+        let real = "    age:\n        - recipient: age1real\n          enc: x\n"
+        let open = "    age:\n        - enc: x\n"
+        for text in crafted {
+            XCTAssertEqual(try read(text), [], text)
+            XCTAssertEqual(try read(real + text), ["age1real"], text)
+            XCTAssertEqual(try read(open + text), [], "must not complete the item before it: \(text)")
+        }
+    }
+
     func testJSONMetadataMustBeUnambiguous() throws {
         let age = { (name: String) in #""age":[{"enc":"e","recipient":"\#(name)"}]"# }
         XCTAssertEqual(try recipients(#"{"A_unencrypted":"\"sops\": {","sops":{\#(age("age1real"))}}"#, .json), ["age1real"])
