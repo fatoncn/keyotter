@@ -352,6 +352,12 @@ public struct SessionPolicyStore {
         return drop { grant in grant.keyExpiries.filter { $0.value <= now }.map(\.key) }
     }
 
+    /// Drops the grants of sessions and hosts that are gone. Nothing can use those any more.
+    @discardableResult
+    mutating func removeExited(isAlive: (ProcessIdentity) -> Bool) -> Bool {
+        drop { isAlive($0.target.owner) ? [] : Array($0.keyExpiries.keys) }
+    }
+
     /// Drops what no longer matches a vault: reads of other contents, and keys whose level was raised since.
     @discardableResult
     mutating func removeOutdated(vaultPath: String, vaultDigest: Data, level: (String) -> RiskLevel) -> Bool {

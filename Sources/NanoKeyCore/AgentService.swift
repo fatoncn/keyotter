@@ -151,12 +151,13 @@ public final class AgentService: @unchecked Sendable {
         return found
     }
 
-    /// Runs periodically: drops expired grants, and notices a master key created by the CLI.
-    func refresh() {
+    /// Runs periodically: drops grants that expired or whose process is gone, and notices a master key created by the CLI.
+    func refresh(isAlive: (ProcessIdentity) -> Bool = { ProcessInspector.identity(of: $0.pid)?.0 == $0 }) {
         _ = masterKeys()
         let isChanged = lock.withLock {
             let hasExpired = policy.removeExpired()
-            return wipeIfIdle() || hasExpired
+            let hasExited = policy.removeExited(isAlive: isAlive)
+            return wipeIfIdle() || hasExpired || hasExited
         }
         if isChanged { onChange?() }
     }

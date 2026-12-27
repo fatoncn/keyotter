@@ -477,6 +477,32 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(changes.values.count, 1)
     }
 
+    func testGrantOfAnExitedSessionIsDropped() throws {
+        try startService(deciding: .allow(.host, .sevenDays))
+        for file in ["a.yaml", "b.yaml"] { try createVault(personal + "/" + file, for: store.key(named: "default").recipient) }
+        XCTAssertEqual(try read("a.yaml").stdout, "v\n")
+        // A shell that reads its commands from standard input is a session of its own.
+        decide(.allow(.session, .sevenDays))
+        let command = "'\(Self.cliPath)' run --file b.yaml -- /usr/bin/printenv ONE\n"
+        XCTAssertEqual(try start("/bin/sh", [], input: command + command, directory: project)().stdout, "v\nv\n")
+        XCTAssertEqual(prompts, 2)
+        XCTAssertEqual(service.status.grants.map(\.scope), [.host, .session])
+        XCTAssertNil(ProcessInspector.identity(of: service.status.grants[1].ownerPID))
+
+        service.lockForScreenSleep()
+        XCTAssertEqual(service.status.grants.count, 2)
+        let changes = Recorder<Bool>()
+        service.refresh { _ in true }
+        service.onChange = { changes.append(true) }
+        service.refresh()
+        XCTAssertEqual(service.status.grants.map(\.scope), [.host], "this process is still there")
+        XCTAssertEqual(changes.values.count, 1)
+        service.refresh()
+        XCTAssertEqual(changes.values.count, 1)
+        XCTAssertEqual(try read("a.yaml").stdout, "v\n")
+        XCTAssertEqual(prompts, 2)
+    }
+
     // MARK: Changing levels
 
     func testShowingAndRaisingNeedsNoApproval() throws {

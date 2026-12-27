@@ -43,6 +43,25 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertFalse(allows(store, workerChain(100, start: 101), "/v", .read))
     }
 
+    func testGrantsOfExitedProcessesAreWiped() {
+        var store = SessionPolicyStore()
+        let (gone, alive) = (processNode(100, 50, "/a").identity, processNode(200, 50, "/b").identity)
+        var values: [SecretBuffer] = []
+        for target in [GrantTarget.session(gone), .project(owner: gone, directory: "/p/web/app"), .host(gone), .session(alive)] {
+            let value = SecretBuffer(text: "v")
+            values.append(value)
+            store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"], values: ["K": value])
+        }
+        XCTAssertFalse(store.removeExited { _ in true })
+        XCTAssertEqual(store.active.count, 4)
+        XCTAssertTrue(store.removeExited { $0 == alive })
+        XCTAssertEqual(store.active.map(\.target), [.session(alive)])
+        XCTAssertEqual(values.map { try? $0.text }, [nil, nil, nil, "v"])
+        // The same PID, but another process.
+        XCTAssertTrue(store.removeExited { $0 == processNode(200, 50, "/c", start: 201).identity })
+        XCTAssertTrue(store.active.isEmpty)
+    }
+
     func testExpiryRevocationAndClearing() throws {
         nonisolated(unsafe) var now: TimeInterval = 1000
         var store = SessionPolicyStore(now: { now })
