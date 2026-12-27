@@ -7,17 +7,20 @@ public struct VaultKeyEntry: Equatable, Hashable, Sendable {
     public let fullPath: String
     public let keyName: String
     public let tier: EnvironmentTier
+    public let risk: RiskLevel
     /// The bound directory that `vaultRelativePath` starts from.
     public let vaultName: String
 
     public init(
-        vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, vaultName: String = KeyStore.defaultName
+        vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, risk: RiskLevel = .standard,
+        vaultName: String = KeyStore.defaultName
     ) {
         self.vaultName = vaultName
         self.vaultRelativePath = vaultRelativePath
         self.fullPath = fullPath
         self.keyName = keyName
         self.tier = tier
+        self.risk = risk
     }
 }
 
@@ -55,7 +58,7 @@ public struct VaultIndex: Sendable {
     }
 
     /// Files that are not readable SOPS vaults are left out, and so are directories that are gone, e.g. on a
-    /// disk that is not connected. Throws when no directory is left.
+    /// disk that is not connected. Throws when no directory is left, or when risk settings are damaged.
     public static func build(from store: KeyStore) throws -> VaultIndex {
         let config = try store.loadConfig()
         let bindings = config.allVaults
@@ -63,11 +66,16 @@ public struct VaultIndex: Sendable {
         if let first = lists.first, !lists.contains(where: { (try? $0.get()) != nil }) { _ = try first.get() }
         var entries: [VaultKeyEntry] = []
         for (binding, list) in zip(bindings, lists) {
-            for relative in (try? list.get()) ?? [] {
+            guard let paths = try? list.get() else { continue }
+            let directory = canonicalPath(binding.path) ?? binding.path
+            let policy = try RiskPolicy.load(from: directory).policy
+            for relative in paths {
                 guard let vault = try? VaultFile(path: binding.path + "/" + relative) else { continue }
+                let risk = FileRisk(path: vault.path, tier: vault.tier(in: directory), directory: directory, policy: policy)
                 entries += vault.keys.map {
                     VaultKeyEntry(
-                        vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, vaultName: binding.name
+                        vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),
+                        vaultName: binding.name
                     )
                 }
             }

@@ -345,7 +345,7 @@ struct QuickFillView: View {
             .lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 8)
             // The tinted badges would vanish on the selection color.
-            TierBadge(tier: entry.tier).background(isSelected ? Color.white : .clear, in: .capsule)
+            TierBadge(tier: entry.tier, risk: entry.risk).background(isSelected ? Color.white : .clear, in: .capsule)
         }
         .padding(.horizontal, 10).frame(height: 42)
         .background(isSelected ? Color.accentColor : .clear, in: .rect(cornerRadius: 7))

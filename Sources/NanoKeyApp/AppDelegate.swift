@@ -85,16 +85,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try service.start()
     }
 
-    private func observeLockEvents() {
+    func observeLockEvents() {
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [
             NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
             NSWorkspace.sessionDidResignActiveNotification
         ] {
-            workspace.addObserver(self, selector: #selector(lockNow), name: name, object: nil)
+            workspace.addObserver(self, selector: #selector(lockForScreenSleep), name: name, object: nil)
         }
         DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(lockNow), name: Notification.Name("com.apple.screenIsLocked"), object: nil,
+            self, selector: #selector(lockForScreenSleep), name: Notification.Name("com.apple.screenIsLocked"), object: nil,
             suspensionBehavior: .deliverImmediately
         )
     }
@@ -142,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let item = add(grant.summary(in: config.allVaults), #selector(revokeGrant), to: menu)
                 item.representedObject = grant.id
                 let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
+                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
             }
             add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: menu)
             menu.addItem(.separator())
@@ -194,14 +194,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let durations = addSubmenu("免弹授权时长", to: menu)
+        let durations = addSubmenu("默认预选时长", to: menu)
         for duration in GrantDuration.allCases {
             let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
             item.tag = duration.rawValue
             item.state = duration == config.grantDuration ? .on : .off
         }
         durations.addItem(.separator())
-        addNote("生产环境最长 \(GrantDuration.productionLimit.title)", to: durations)
+        addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
 
         let scopes = addSubmenu("默认预选范围", to: menu)
         for scope in NanoKeyConfig.selectableScopes {
@@ -211,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = scope == config.preselectedScope ? .on : .off
         }
         scopes.addItem(.separator())
-        addNote("生产环境始终预选仅本次", to: scopes)
+        addNote("资产类密钥始终预选仅本次", to: scopes)
 
         add("启用全局快捷键（⌥⌘K）", #selector(toggleHotKey), to: menu).state = config.usesQuickFillHotKey ? .on : .off
         add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
@@ -249,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showImportNamed() { setupWindow.show(.importCode, isNamed: true) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func lockNow() { service.lockNow() }
+    @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
 
     /// The public half of a master key: anyone may see it, and it can only encrypt.
     @objc private func copyRecipient(_ sender: NSMenuItem) {

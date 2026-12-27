@@ -5,7 +5,9 @@ public enum AgentRequest: Codable, Sendable {
     case status
     /// `executable` is what the client will execute once it gets the values.
     case run(files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints)
-    case set(file: String, key: String, value: String, hints: RequestHints)
+    case set(file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints)
+    /// Only needed to lower a level; anything else the client saves itself.
+    case risk(file: String, change: RiskChange, hints: RequestHints)
     case revoke(id: String?)
     case lock
     /// Answered with a raw frame holding the key, or by closing the connection.
@@ -61,6 +63,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public let secondsLeft: Int
         /// Some keys expire earlier than that.
         public var hasMixedExpiries = false
+        public var risk = RiskLevel.standard
     }
     public struct Key: Codable, Equatable, Sendable {
         public let name: String

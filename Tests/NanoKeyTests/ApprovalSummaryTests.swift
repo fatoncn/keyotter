@@ -111,31 +111,35 @@ final class ApprovalSummaryTests: XCTestCase {
         let summary = ApprovalSummary(request())
         XCTAssertEqual(GrantScope.allCases.map(summary.title), ["仅本次", "当前会话", "当前项目", "整个 Orca"])
         XCTAssertEqual(ApprovalSummary(request(hasHost: false)).title(of: .host), "整个宿主")
-        XCTAssertTrue(summary.note(for: .session).contains("当前 Claude 会话读这 2 个变量免弹窗"))
-        XCTAssertTrue(summary.note(for: .project).contains("Orca 下 web 内"))
-        XCTAssertTrue(summary.note(for: .host).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
-        XCTAssertEqual(summary.confirmation(for: .once), "Touch ID 单次放行")
-        XCTAssertEqual(summary.confirmation(for: .project), "Touch ID 放行 (2h)")
+        XCTAssertTrue(summary.note(for: .session, lasting: .twoHours).hasSuffix("当前 Claude 会话读这 2 个变量免弹窗，锁屏与休眠继续有效。"))
+        XCTAssertTrue(summary.note(for: .project, lasting: .twoHours).contains("Orca 下 web 内"))
+        XCTAssertTrue(summary.note(for: .host, lasting: .twoHours).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
+        XCTAssertEqual(summary.confirmation(for: .once, lasting: .twoHours), "Touch ID 单次放行")
+        XCTAssertEqual(summary.confirmation(for: .project, lasting: .twoHours), "Touch ID 放行 (2h)")
     }
 
-    func testTextsFollowTheGrantDuration() {
-        for (duration, long, short) in [(GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h")] {
-            let summary = ApprovalSummary(request(duration: duration))
+    func testTextsFollowTheChosenDuration() {
+        let summary = ApprovalSummary(request())
+        let texts = [
+            (GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h"), (.oneDay, "24 小时", "24h"),
+            (.sevenDays, "7 天", "7d")
+        ]
+        XCTAssertEqual(texts.map(\.0), GrantDuration.allCases)
+        for (duration, long, short) in texts {
             for scope in [GrantScope.session, .project, .host] {
-                XCTAssertTrue(summary.note(for: scope).contains(long + "内"), summary.note(for: scope))
-                XCTAssertEqual(summary.confirmation(for: scope), "Touch ID 放行 (\(short))")
+                XCTAssertTrue(summary.note(for: scope, lasting: duration).contains(long + "内"), long)
+                XCTAssertEqual(summary.confirmation(for: scope, lasting: duration), "Touch ID 放行 (\(short))")
             }
-            XCTAssertEqual(summary.note(for: .once), "仅放行这一次命令，执行后立即清内存。")
-            XCTAssertEqual(summary.confirmation(for: .once), "Touch ID 单次放行")
+            XCTAssertEqual(summary.note(for: .once, lasting: duration), "仅放行这一次命令，执行后立即清内存。")
+            XCTAssertEqual(summary.confirmation(for: .once, lasting: duration), "Touch ID 单次放行")
         }
     }
 
     func testProductionGrantsLastTwoHoursAtMost() {
-        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.twoHours, .twoHours), (.eightHours, .twoHours)] {
+        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.twoHours, .twoHours), (.eightHours, .twoHours), (.sevenDays, .twoHours)] {
             let prod = request(tier: .prod, duration: preferred)
             XCTAssertEqual(prod.grantDuration, granted)
-            XCTAssertTrue(ApprovalSummary(prod).note(for: .session).hasPrefix(granted.title + "内"))
-            XCTAssertEqual(ApprovalSummary(prod).confirmation(for: .session), "Touch ID 放行 (\(granted.shortName))")
+            XCTAssertTrue(ApprovalSummary(prod).note(for: .session, lasting: granted).hasSuffix("免弹窗，锁屏即失效。"))
             for tier in [EnvironmentTier.general, .dev, .staging] {
                 XCTAssertEqual(request(tier: tier, duration: preferred).grantDuration, preferred)
             }
@@ -151,7 +155,8 @@ final class ApprovalSummaryTests: XCTestCase {
         }
         for (seconds, expected) in [
             (59, "剩 0 分钟"), (3599, "剩 59 分钟"), (3600, "剩 1 小时"), (3660, "剩 1 小时 1 分钟"),
-            (28799, "剩 7 小时 59 分钟"), (28800, "剩 8 小时")
+            (28799, "剩 7 小时 59 分钟"), (28800, "剩 8 小时"), (86399, "剩 23 小时 59 分钟"), (86400, "剩 1 天"),
+            (90000, "剩 1 天 1 小时"), (604799, "剩 6 天 23 小时"), (604800, "剩 7 天")
         ] { XCTAssertEqual(text(seconds, false), "Claude 会话 · web / dev [A] · " + expected) }
         XCTAssertEqual(text(28800, true), "Claude 会话 · web / dev [A] · 最长剩 8 小时")
     }

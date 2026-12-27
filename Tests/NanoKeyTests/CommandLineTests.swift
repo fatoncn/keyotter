@@ -16,8 +16,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认库也要写 -v default", "nanokey recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
-            "默认有效 2 小时", "--grant-ttl <30m|2h|8h>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
-            "printf '%s' \"$VAL\" | nanokey set -p", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
+            "预选有效 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
+            "printf '%s' \"$VAL\" | nanokey set -p", "nanokey risk [-v <密钥库>]", "[--risk <standard|asset>]", "资产类标 [asset]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
         XCTAssertTrue((40...52).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
@@ -295,7 +295,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             let output = try start(Self.cliPath, ["config"] + arguments)()
             XCTAssertEqual(output.status, 2, "\(arguments)")
         }
-        XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("nanokey: --grant-ttl 只能是 30m、2h 或 8h\n"))
+        XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("nanokey: --grant-ttl 只能是 30m、2h、8h、24h、7d\n"))
         // One bad setting stops all of them.
         XCTAssertEqual(try cli("config", "--grant-ttl", "8h", "--vault-dir", directory + "/missing").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
@@ -350,21 +350,21 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try service.start()
         defer { service.stop() }
         let initial = try cli("status").stdout
-        XCTAssertTrue(initial.contains("免弹授权时长：2 小时（默认）\n默认预选范围：当前会话（默认）\n"), initial)
+        XCTAssertTrue(initial.contains("默认预选时长：2 小时（默认）\n默认预选范围：当前会话（默认）\n"), initial)
 
         let vaults = directory + "/vaults"
         try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)
         let combined = try cli("config", "--default-scope", "once", "--vault-dir", vaults, "--grant-ttl", "30m")
         XCTAssertEqual(combined.stdout, """
         默认保险库目录：\(vaults)
-        免弹授权时长：30 分钟，对之后的批准生效，已有授权不变
-        默认预选范围：仅本次，生产环境仍预选仅本次
+        默认预选时长：30 分钟，对之后的批准生效，已有授权不变
+        默认预选范围：仅本次，资产类密钥仍预选仅本次
 
         """, combined.stderr)
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
         let changed = try cli("status").stdout
-        XCTAssertTrue(changed.contains("密钥库 default：\(vaults) · 主密钥 default\n免弹授权时长：30 分钟\n默认预选范围：仅本次\n"), changed)
+        XCTAssertTrue(changed.contains("密钥库 default：\(vaults) · 主密钥 default\n默认预选时长：30 分钟\n默认预选范围：仅本次\n"), changed)
 
         XCTAssertEqual(try cli("config", "--clear-vault-dir", "--default-scope", "session").status, 0)
         XCTAssertNil(service.config.defaultVaultDir)

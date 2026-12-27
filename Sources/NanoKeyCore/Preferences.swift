@@ -3,11 +3,11 @@ import Foundation
 
 /// How long an approval other than a one-time one stays valid.
 public enum GrantDuration: Int, CaseIterable, Sendable {
-    case halfHour = 1800, twoHours = 7200, eightHours = 28800
+    case halfHour = 1800, twoHours = 7200, eightHours = 28800, oneDay = 86400, sevenDays = 604800
 
     public static let standard = GrantDuration.twoHours
-    /// The longest a grant for production secrets may last, whatever the user prefers.
-    public static let productionLimit = GrantDuration.twoHours
+    /// The longest a grant for `asset` variables or for writing may last.
+    public static let strictLimit = GrantDuration.twoHours
 
     public var seconds: TimeInterval { TimeInterval(rawValue) }
 
@@ -16,6 +16,8 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         case .halfHour: "30 分钟"
         case .twoHours: "2 小时"
         case .eightHours: "8 小时"
+        case .oneDay: "24 小时"
+        case .sevenDays: "7 天"
         }
     }
 
@@ -25,11 +27,14 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         case .halfHour: "30m"
         case .twoHours: "2h"
         case .eightHours: "8h"
+        case .oneDay: "24h"
+        case .sevenDays: "7d"
         }
     }
 
-    public func limited(for tier: EnvironmentTier) -> GrantDuration {
-        tier == .prod && rawValue > Self.productionLimit.rawValue ? Self.productionLimit : self
+    /// Only approved `standard` reads may last longer than `strictLimit`.
+    public func isAllowed(for risk: RiskLevel, _ operation: VaultOperation) -> Bool {
+        (risk == .standard && operation == .read) || rawValue <= Self.strictLimit.rawValue
     }
 
     public init?(shortName: String) {
@@ -87,7 +92,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
     public var defaultVaultDir: String?
     /// Further vault directories. Use `allVaults` to read them together with the default one.
     public private(set) var vaults: [VaultBinding]?
-    /// Use `grantDuration` to read it.
+    /// The duration preselected in the approval window. Use `grantDuration` to read it.
     public var grantDurationSeconds: Int?
     /// Use `preselectedScope` to read it.
     public var defaultScope: GrantScope?
@@ -169,7 +174,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
             }
         }
         if let grantDurationSeconds, GrantDuration(rawValue: grantDurationSeconds) == nil {
-            throw NanoKeyError("免弹授权时长只能是 30 分钟、2 小时或 8 小时")
+            throw NanoKeyError("默认预选时长只能是 \(GrantDuration.allCases.map(\.title).joined(separator: "、"))")
         }
         if let defaultScope, !Self.selectableScopes.contains(defaultScope) {
             throw NanoKeyError("默认预选范围只能是仅本次或当前会话")

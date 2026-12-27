@@ -252,7 +252,7 @@ final class UpdateReminderTests: XCTestCase {
             Thread.detachNewThread {
                 continuation.resume(returning: Result {
                     try service.approvals.perform(
-                        request, timeout: 5, isAbandoned: { false }, shortcut: { nil }, authorize: { _, _ in "ok" }
+                        request, timeout: 5, isAbandoned: { false }, shortcut: { nil }, authorize: { _, _, _ in "ok" }
                     )
                 })
             }

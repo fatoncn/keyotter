@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -5,6 +6,8 @@ import Foundation
 public struct VaultFile: Sendable {
     static let maximumSize = 1 << 20
     public let path: String
+    /// Where the requested name itself is: `path`, or the link that leads there.
+    let requestedPath: String
     public let format: VaultFormat
     public let keys: [String]
     /// The age public keys the file says it is encrypted to.
@@ -13,11 +16,16 @@ public struct VaultFile: Sendable {
     public let tier: EnvironmentTier
     let data: Data
     let mode: mode_t
+    /// Identifies these exact bytes, to notice later changes.
+    var digest: Data { Data(SHA256.hash(data: data)) }
 
     public init(path requested: String) throws {
         guard let resolved = realpath(requested, nil) else { throw NanoKeyError("找不到保险库：\(requested)") }
         defer { free(resolved) }
         path = String(cString: resolved)
+        let name = (requested as NSString).lastPathComponent
+        let parent = (requested as NSString).deletingLastPathComponent
+        requestedPath = canonicalPath(parent.isEmpty ? "." : parent).map { ($0 == "/" ? "" : $0) + "/" + name } ?? path
         tier = max(EnvironmentTier(vaultPath: path), EnvironmentTier(vaultPath: requested))
         format = try VaultFormat(path: path)
         guard let file = try RegularFile(path: path, maximumSize: Self.maximumSize) else {
@@ -28,6 +36,12 @@ public struct VaultFile: Sendable {
         let contents = try SopsKeyParser.contents(of: data, format: format)
         keys = contents.entries.map(\.name)
         recipients = contents.recipients
+    }
+
+    /// Like `tier`, and in `directory`, a vault directory, every directory above the requested name counts too.
+    func tier(in directory: String?) -> EnvironmentTier {
+        let relative = directory.flatMap { VaultBinding.relativePath(of: requestedPath, below: $0) }
+        return relative.map(EnvironmentTier.isProduction(relativePath:)) == true ? .prod : tier
     }
 }
 

@@ -35,6 +35,11 @@ public final class SecretBuffer: @unchecked Sendable {
         data.wipe()
     }
 
+    convenience init(text: String) {
+        var data = Data(text.utf8)
+        self.init(consuming: &data)
+    }
+
     deinit {
         wipe()
         memory.deallocate()
@@ -216,6 +221,7 @@ public enum ExecutableResolver {
 struct RegularFile {
     let data: Data
     let mode: mode_t
+    let owner: uid_t
     private let handle: FileHandle
 
     /// - Returns: nil when the file does not exist.
@@ -230,6 +236,7 @@ struct RegularFile {
             throw NanoKeyError("文件必须归当前用户所有且权限为 0600：\(path)")
         }
         mode = info.st_mode & 0o777
+        owner = info.st_uid
         data = try handle.read(upToCount: maximumSize + 1) ?? Data()
         guard data.count <= maximumSize else { throw NanoKeyError("文件超过 \(maximumSize / 1024) KiB：\(path)") }
     }

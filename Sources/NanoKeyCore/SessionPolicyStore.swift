@@ -2,6 +2,8 @@ import Foundation
 
 public enum VaultOperation: String, Codable, Sendable {
     case read, write
+    /// Changes nothing but risk levels.
+    case risk
 }
 
 /// Decides which process a "this session" approval is bound to.
@@ -245,7 +247,7 @@ public struct CallerContext: Sendable {
     }
 }
 
-public struct SessionGrant: Identifiable, Equatable, Sendable {
+public struct SessionGrant: Identifiable, Sendable {
     public let id: String
     public let target: GrantTarget
     public let label: String
@@ -255,6 +257,12 @@ public struct SessionGrant: Identifiable, Equatable, Sendable {
     public let vaultName: String?
     public let vaultPath: String
     public let operation: VaultOperation
+    /// The highest level in the approved request.
+    public let risk: RiskLevel
+    /// The vault's bytes when a read was approved. Empty for writes, which change them.
+    let vaultDigest: Data
+    /// The approved values, only for `standard` reads. They make the master key unnecessary.
+    fileprivate(set) var cachedValues: [String: SecretBuffer]
     /// When each approved key expires. Every key keeps the time it was approved for.
     public fileprivate(set) var keyExpiries: [String: TimeInterval]
 
@@ -262,6 +270,15 @@ public struct SessionGrant: Identifiable, Equatable, Sendable {
     /// When the last key expires, and the grant with it.
     public var expiresAt: TimeInterval { keyExpiries.values.max() ?? 0 }
     public var hasMixedExpiries: Bool { Set(keyExpiries.values).count > 1 }
+    /// Such a grant is served from `cachedValues` and stays valid while the screen is locked.
+    public var outlivesScreenLock: Bool { risk == .standard && operation == .read }
+
+    fileprivate mutating func drop(_ keys: some Sequence<String>) {
+        for key in keys {
+            cachedValues.removeValue(forKey: key)?.wipe()
+            keyExpiries[key] = nil
+        }
+    }
 }
 
 /// In-memory approvals. Not thread-safe; `AgentService` serialises access.
@@ -272,36 +289,50 @@ public struct SessionPolicyStore {
 
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
-    /// Approving more keys for the same target, master key, vault and operation adds them to the existing grant.
-    /// Only the keys approved now get a new expiry; the others keep theirs.
+    /// Approving more keys for the same target, master key, vault, operation and level adds them to the existing grant.
+    /// Approving a key again never shortens it. A grant for other contents of the vault is replaced.
     public mutating func add(
         _ target: GrantTarget, label: String, keyName: String, vaultName: String? = nil, vaultPath: String,
-        operation: VaultOperation, keys: Set<String>, lifetime: TimeInterval = Self.lifetime
+        operation: VaultOperation, keys: Set<String>, lifetime: TimeInterval = Self.lifetime,
+        risk: RiskLevel = .standard, vaultDigest: Data = Data(), values: [String: SecretBuffer] = [:]
     ) {
         removeExpired()
         let expiresAt = now() + lifetime
         let expiries = Dictionary(uniqueKeysWithValues: keys.map { ($0, expiresAt) })
-        if let index = grants.firstIndex(where: {
-            $0.keyName == keyName && $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
-        }) {
-            grants[index].keyExpiries.merge(expiries) { $1 }
+        let isSame = { (grant: SessionGrant) in
+            grant.keyName == keyName && grant.target == target && grant.vaultPath == vaultPath && grant.operation == operation && grant.risk == risk
+        }
+        remove { isSame($0) && $0.vaultDigest != vaultDigest }
+        if let index = grants.firstIndex(where: isSame) {
+            grants[index].keyExpiries.merge(expiries, uniquingKeysWith: max)
+            for (key, value) in values { grants[index].cachedValues.updateValue(value, forKey: key)?.wipe() }
             return
         }
         grants.append(SessionGrant(
             id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, keyName: keyName,
-            vaultName: vaultName, vaultPath: vaultPath, operation: operation, keyExpiries: expiries
+            vaultName: vaultName, vaultPath: vaultPath, operation: operation, risk: risk, vaultDigest: vaultDigest,
+            cachedValues: values, keyExpiries: expiries
         ))
     }
 
-    /// True when the grants covering this caller together include every requested key.
+    /// The requested keys with their cached values, or with nil where the master key is needed. Nil unless grants
+    /// cover every key at its current level and, for a read, the vault's current bytes.
     /// `caller` must come from a chain freshly read from the kernel for this very request.
-    public func allows(
-        _ caller: CallerContext, keyName: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
-    ) -> Bool {
+    func coverage(
+        of keys: [String: RiskLevel], for caller: CallerContext, keyName: String, vaultPath: String, operation: VaultOperation,
+        vaultDigest: Data = Data()
+    ) -> [String: SecretBuffer?]? {
         let covering = active.filter {
-            $0.keyName == keyName && $0.vaultPath == vaultPath && $0.operation == operation && caller.isCovered(by: $0.target)
+            $0.keyName == keyName && $0.vaultPath == vaultPath && $0.operation == operation && $0.vaultDigest == vaultDigest
+                && caller.isCovered(by: $0.target)
         }
-        return !covering.isEmpty && keys.isSubset(of: covering.reduce(into: Set()) { $0.formUnion($1.allowedKeys) })
+        var result: [String: SecretBuffer?] = [:]
+        for (key, risk) in keys {
+            let grants = covering.filter { $0.risk >= risk && $0.allowedKeys.contains(key) }
+            guard !grants.isEmpty else { return nil }
+            result.updateValue(grants.lazy.compactMap { $0.cachedValues[key] }.first, forKey: key)
+        }
+        return result
     }
 
     /// The grants that still cover something, with only the keys that have not expired.
@@ -314,14 +345,53 @@ public struct SessionPolicyStore {
         }
     }
 
-    public mutating func removeExpired() { grants = active }
+    /// Like every removal below, wipes the cached values at once and tells whether anything was removed.
+    @discardableResult
+    public mutating func removeExpired() -> Bool {
+        let now = now()
+        return drop { grant in grant.keyExpiries.filter { $0.value <= now }.map(\.key) }
+    }
+
+    /// Drops the grants of sessions and hosts that are gone. Nothing can use those any more.
+    @discardableResult
+    mutating func removeExited(isAlive: (ProcessIdentity) -> Bool) -> Bool {
+        drop { isAlive($0.target.owner) ? [] : Array($0.keyExpiries.keys) }
+    }
+
+    /// Drops what no longer matches a vault: reads of other contents, and keys whose level was raised since.
+    @discardableResult
+    mutating func removeOutdated(vaultPath: String, vaultDigest: Data, level: (String) -> RiskLevel) -> Bool {
+        drop { grant in
+            guard grant.vaultPath == vaultPath else { return [] }
+            if grant.operation == .read, grant.vaultDigest != vaultDigest { return Array(grant.keyExpiries.keys) }
+            return grant.keyExpiries.keys.filter { level($0) > grant.risk }
+        }
+    }
+
+    private mutating func drop(_ keys: (SessionGrant) -> [String]) -> Bool {
+        var isChanged = false
+        for index in grants.indices {
+            let dropped = keys(grants[index])
+            grants[index].drop(dropped)
+            isChanged = isChanged || !dropped.isEmpty
+        }
+        grants.removeAll { $0.keyExpiries.isEmpty }
+        return isChanged
+    }
+
+    private mutating func remove(where isRemoved: (SessionGrant) -> Bool) {
+        _ = drop { isRemoved($0) ? Array($0.keyExpiries.keys) : [] }
+    }
 
     @discardableResult
     public mutating func revoke(id: String) -> Bool {
         let before = grants.count
-        grants.removeAll { $0.id == id }
+        remove { $0.id == id }
         return grants.count < before
     }
 
-    public mutating func removeAll() { grants.removeAll() }
+    public mutating func removeAll() { remove { _ in true } }
+
+    /// Everything but approved `standard` reads.
+    mutating func removeForScreenLock() { remove { !$0.outlivesScreenLock } }
 }

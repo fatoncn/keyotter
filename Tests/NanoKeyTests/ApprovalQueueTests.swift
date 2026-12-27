@@ -10,7 +10,7 @@ final class ApprovalQueueTests: XCTestCase {
     }
 
     private func perform(_ queue: ApprovalQueue, _ request: ApprovalRequest, timeout: TimeInterval = 5) throws -> String {
-        try queue.perform(request, timeout: timeout, isAbandoned: { false }, shortcut: { nil }, authorize: { _, _ in "ok" })
+        try queue.perform(request, timeout: timeout, isAbandoned: { false }, shortcut: { nil }, authorize: { _, _, _ in "ok" })
     }
 
     func testUnansweredRequestIsRejectedAtTheDeadline() {
@@ -62,7 +62,7 @@ final class ApprovalQueueTests: XCTestCase {
         XCTAssertThrowsError(try perform(queue, request())) { XCTAssertTrue($0.localizedDescription.contains("锁定")) }
         queue.onPresent = nil
         XCTAssertThrowsError(try queue.perform(
-            request(), timeout: 5, isAbandoned: { true }, shortcut: { nil }, authorize: { _, _ in }
+            request(), timeout: 5, isAbandoned: { true }, shortcut: { nil }, authorize: { _, _, _ in }
         ))
     }
 }

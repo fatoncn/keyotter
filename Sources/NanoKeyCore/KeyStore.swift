@@ -274,7 +274,7 @@ public struct KeyStore: Sendable {
 
     /// Refuses a write that does not say where it goes, as soon as there is more than one vault directory or master
     /// key: a guess could put a secret into the wrong repository. An unreadable key is an error, not one key less.
-    public func requireOnlyOneDestination() throws {
+    public func requireOnlyOneDestination(for command: String) throws {
         let (vaults, keys) = (try loadConfig().allVaults, try loadKeys().map(\.name))
         guard vaults.count > 1 || keys.count > 1 else { return }
         let names = vaults.isEmpty ? "无" : vaults.map(\.name).joined(separator: "、")
@@ -282,7 +282,7 @@ public struct KeyStore: Sendable {
         let note = keys.filter { key in !vaults.contains { $0.key == key } }.map {
             "；主密钥 \($0) 还没有绑定密钥库，可用 nanokey config \($0 == Self.defaultName ? "" : "--bind-vault \($0) ")--vault-dir <目录> 绑定"
         }.joined()
-        throw NanoKeyError("本机有多个密钥库或多把主密钥，set 必须用 -v <密钥库> 指明写到哪里，或用 /、~/、./、../ 开头的 --file 路径。可选的密钥库：\(names)\(note)")
+        throw NanoKeyError("本机有多个密钥库或多把主密钥，\(command) 必须用 -v <密钥库> 指明写到哪里，或用 /、~/、./、../ 开头的 --file 路径。可选的密钥库：\(names)\(note)")
     }
 
     /// Whether `--file` names a place in the file system, rather than one inside a vault directory.

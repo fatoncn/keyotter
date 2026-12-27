@@ -43,6 +43,25 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertFalse(allows(store, workerChain(100, start: 101), "/v", .read))
     }
 
+    func testGrantsOfExitedProcessesAreWiped() {
+        var store = SessionPolicyStore()
+        let (gone, alive) = (processNode(100, 50, "/a").identity, processNode(200, 50, "/b").identity)
+        var values: [SecretBuffer] = []
+        for target in [GrantTarget.session(gone), .project(owner: gone, directory: "/p/web/app"), .host(gone), .session(alive)] {
+            let value = SecretBuffer(text: "v")
+            values.append(value)
+            store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"], values: ["K": value])
+        }
+        XCTAssertFalse(store.removeExited { _ in true })
+        XCTAssertEqual(store.active.count, 4)
+        XCTAssertTrue(store.removeExited { $0 == alive })
+        XCTAssertEqual(store.active.map(\.target), [.session(alive)])
+        XCTAssertEqual(values.map { try? $0.text }, [nil, nil, nil, "v"])
+        // The same PID, but another process.
+        XCTAssertTrue(store.removeExited { $0 == processNode(200, 50, "/c", start: 201).identity })
+        XCTAssertTrue(store.active.isEmpty)
+    }
+
     func testExpiryRevocationAndClearing() throws {
         nonisolated(unsafe) var now: TimeInterval = 1000
         var store = SessionPolicyStore(now: { now })
@@ -93,11 +112,11 @@ final class SessionPolicyTests: XCTestCase {
         }
     }
 
-    func testApprovingAKeyAgainSetsItsDuration() {
+    func testApprovingAKeyAgainNeverShortensIt() {
         nonisolated(unsafe) var now: TimeInterval = 0
         var store = SessionPolicyStore(now: { now })
         let target = GrantTarget.session(workerChain(100)[2].identity)
-        for (lifetime, expected) in [(28800.0, 28800.0), (1800, 1810), (7200, 7220)] {
+        for (lifetime, expected) in [(7200.0, 7200.0), (1800, 7200), (7200, 7220), (604800, 604830), (1800, 604830)] {
             store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
             XCTAssertEqual(store.active.map(\.expiresAt), [expected])
             now += 10
