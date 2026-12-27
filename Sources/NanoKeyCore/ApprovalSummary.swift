@@ -131,6 +131,9 @@ public struct ApprovalSummary {
     }
 
     public func note(for scope: GrantScope, lasting duration: GrantDuration) -> String {
+        // Lowering a level is only ever approved once, whatever scope is asked about.
+        if request.operation == .risk { return "仅确认这一次危险等级修改，不保留免弹授权，验证后立即清内存。" }
+        if request.lowersRisk { return "仅放行这一次写入并降低等级，不保留免弹授权，执行后立即清内存。" }
         let count = Set(request.vaults.flatMap(\.keys)).count
         let use = "\(request.operation == .write ? "写" : "读")这 \(count) 个变量"
         let duration = duration.title

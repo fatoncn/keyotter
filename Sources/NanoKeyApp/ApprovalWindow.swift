@@ -206,10 +206,10 @@ struct ApprovalView: View {
         )
     }
 
-    /// As high as the longest text any choice would show, within reason, so that a long project name does not move the buttons.
+    /// As high as the longest text any available choice would show, within reason, so that a long project name does not move the buttons.
     private var note: some View {
         ZStack(alignment: .topLeading) {
-            ForEach(GrantScope.allCases, id: \.self) { Text(summary.note(for: $0, lasting: .halfHour)).lineLimit(2).hidden() }
+            ForEach(GrantScope.allCases.filter(request.allows), id: \.self) { Text(summary.note(for: $0, lasting: .halfHour)).lineLimit(2).hidden() }
             Text(summary.note(for: scope, lasting: duration)).foregroundStyle(scope == .host ? Color.orange : Color.secondary)
         }
         .font(.caption).fixedSize(horizontal: false, vertical: true)

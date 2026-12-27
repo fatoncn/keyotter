@@ -195,6 +195,20 @@ final class RiskWindowTests: XCTestCase {
         }
     }
 
+    func testLoweringNeverPromisesAGrant() {
+        let notes = { (operation: VaultOperation) in
+            let summary = ApprovalSummary(self.request(operation, risk: .asset, lowersRisk: true))
+            return Set(GrantScope.allCases.flatMap { scope in GrantDuration.allCases.map { summary.note(for: scope, lasting: $0) } })
+        }
+        XCTAssertEqual(notes(.risk), ["仅确认这一次危险等级修改，不保留免弹授权，验证后立即清内存。"])
+        XCTAssertEqual(notes(.write), ["仅放行这一次写入并降低等级，不保留免弹授权，执行后立即清内存。"])
+        // No room is kept for choices that cannot be made, not even with a project name that takes two lines.
+        let heights = ["web", "a-project-with-a-rather-long-name-that-needs-two-lines"].map { project in
+            NSHostingView(rootView: ApprovalView(request: request(.risk, risk: .asset, lowersRisk: true, project: project), scope: .once) { _ in }).fittingSize.height
+        }
+        XCTAssertEqual(heights[0], heights[1])
+    }
+
     func testNoChoiceMovesTheButtons() {
         for request in [
             request(risk: .standard), request(risk: .asset, tier: .prod), request(.write, risk: .standard), request(.risk, risk: .asset, lowersRisk: true),
