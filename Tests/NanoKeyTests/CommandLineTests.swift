@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import NanoKeyCore
 
@@ -35,6 +36,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
 
     /// Creating a user-presence key does not prompt; only using it would.
     func testInitShowsRecoveryCodeOnATerminal() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
         let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
         XCTAssertEqual(output.stdout.components(separatedBy: "AGE-SECRET-KEY-1").count, 2)
         XCTAssertNotNil(try KeyStore(directory: directory).load())
@@ -45,6 +47,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(rejected.status, 2)
         XCTAssertFalse((rejected.stdout + rejected.stderr).contains(fakeKey))
 
+        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
         let key = try SopsAdapter().generateMasterKey()
         let imported = try cli("import", input: key.text + "\n")
         XCTAssertEqual(imported.status, 0, imported.stderr)
@@ -66,9 +69,12 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
     }
 
-    /// The whole first run, with the vault directory different from both the data directory and the cwd.
+    /// Everything after initialization, with the vault directory different from both the data directory and the cwd.
     func testInitStatusSetAndDefaultVaultDirectory() throws {
-        _ = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
+        // A software key, so that this also runs where there is no Secure Enclave.
+        try KeyStore(directory: directory).create(
+            secret: try SopsAdapter().generateMasterKey(), sealer: InMemoryKeySealer(), sops: SopsAdapter()
+        )
         let service = AgentService(
             store: KeyStore(directory: directory), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in true }
         )
