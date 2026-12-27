@@ -11,8 +11,11 @@ public enum SessionAnchor {
         "alacritty", "kitty", "tmux", "screen", "zellij", "cursor", "code", "visual studio code", "electron",
         "xcode", "finder", "sshd"
     ]
-    private static let shells: Set<String> = ["sh", "zsh", "bash", "dash"]
-    private static let launchers: Set<String> = ["nanokey", "env", "timeout", "gtimeout", "nohup", "nice"]
+    private static let shells: Set<String> = ["sh", "zsh", "bash", "dash", "fish"]
+    /// `login` sits between Terminal or iTerm2 and the user's shell.
+    private static let launchers: Set<String> = ["nanokey", "env", "timeout", "gtimeout", "nohup", "nice", "login"]
+    private static let agents: Set<String> = ["claude", "codex", "antigravity", "gemini", "aider", "opencode", "goose"]
+    private static let interpreters = ["node", "bun", "deno", "python"]
 
     /// A process that may carry several unrelated sessions. Besides known names this covers anything
     /// shipped inside a GUI app bundle, and anything started directly by launchd (daemons, tmux servers, detached hosts).
@@ -36,6 +39,12 @@ public enum SessionAnchor {
     private static func runsInlineCommand(_ argv: [String]) -> Bool {
         var arguments = argv.dropFirst()
         while let argument = arguments.popFirst(), argument.hasPrefix("-") || argument.hasPrefix("+") {
+            if argument == "--" || argument == "-" { return false }
+            if argument == "--command" || argument.hasPrefix("--command=") { return true }
+            if ["--rcfile", "--init-file", "-rcfile"].contains(argument) {
+                _ = arguments.popFirst()
+                continue
+            }
             if argument.hasPrefix("--") { continue }
             if argument.hasPrefix("-"), argument.contains("c") { return true }
             if argument.hasSuffix("o") || argument.hasSuffix("O") { _ = arguments.popFirst() }
@@ -43,17 +52,30 @@ public enum SessionAnchor {
         return false
     }
 
-    /// Everything below the first multi-session host. Grants are only ever matched inside this part.
+    /// A coding agent. The executable name is not enough: installers may name the file after its version,
+    /// and script-based agents run as `node <script>`. The arguments are chosen by the process itself,
+    /// but claiming to be an agent can only move the anchor inwards, to a narrower grant.
+    static func isAgent(_ node: ProcessNode) -> Bool {
+        var candidates = [node.name] + node.argv.prefix(1)
+        if interpreters.contains(where: node.name.lowercased().hasPrefix) { candidates += node.argv.dropFirst().prefix(1) }
+        return candidates.contains {
+            let name = ($0 as NSString).lastPathComponent.lowercased()
+            return agents.contains(name.hasSuffix(".js") ? String(name.dropLast(3)) : name)
+        }
+    }
+
     /// The first entry is the verified CLI, which itself lives inside NanoKey.app and is never a host.
     static func session(of chain: [ProcessNode]) -> ArraySlice<ProcessNode> {
         let end = chain.dropFirst().firstIndex(where: isHost) ?? chain.endIndex
         return chain[..<end]
     }
 
-    /// The process to bind to, or nil when only a one-time approval is safe.
+    /// The process to bind to, or nil when only a one-time approval is safe. Prefers a coding agent, then
+    /// the outermost process below the host, because inner ones such as `npm` or `make` end with the command.
     public static func select(from chain: [ProcessNode]) -> ProcessNode? {
         let session = session(of: chain)
-        if let worker = session.first(where: { !isWrapper($0) }) { return worker }
+        if let agent = session.last(where: isAgent) { return agent }
+        if let worker = session.last(where: { !isWrapper($0) }) { return worker }
         // Only wrappers below the host: bind to the one directly beneath it, never to the client itself.
         return session.count > 1 && session.count < chain.count ? session.last : nil
     }
