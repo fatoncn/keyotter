@@ -13,6 +13,10 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let operation: VaultOperation
     public let vaults: [VaultSummary]
     public let tier: EnvironmentTier
+    /// The highest level among the requested variables.
+    public let risk: RiskLevel
+    /// Approving also takes variables from `asset` to `standard`.
+    public let lowersRisk: Bool
     /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
     public let command: [String]
     /// The typed name, when it differs from that path.
@@ -28,14 +32,14 @@ public struct ApprovalRequest: Identifiable, Sendable {
     /// The master key that opens every vault of this request.
     public let keyName: String
     public let recipient: String?
-    /// How long the grant lasts, limited for production and fixed when the request arrives so that the user gets what the window says.
+    /// Preselected; the user's preference, unless this request does not allow that much.
     public let grantDuration: GrantDuration
     /// Preselected when the caller does not ask for a scope.
     public let defaultScope: GrantScope
     public let home: String
 
     init(
-        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, command: [String],
+        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
         keyName: String = KeyStore.defaultName, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope,
@@ -44,6 +48,9 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.operation = operation
         self.vaults = vaults
         self.tier = tier
+        let risk = risk ?? (tier == .prod ? .asset : .standard)
+        self.risk = risk
+        self.lowersRisk = lowersRisk
         self.command = command
         self.typedName = typedName
         self.resolvedTarget = resolvedTarget
@@ -54,20 +61,22 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.bindings = bindings
         self.keyName = keyName
         self.recipient = recipient
-        self.grantDuration = grantDuration.limited(for: tier)
+        self.grantDuration = grantDuration.isAllowed(for: risk, operation) ? grantDuration : .strictLimit
         self.defaultScope = defaultScope
         self.home = home
     }
 
     public func allows(_ scope: GrantScope) -> Bool {
-        // Production secrets are never opened up to everything a host runs.
-        scope == .once || (caller.target(for: scope) != nil && !(scope == .host && tier == .prod))
+        // `asset` variables are never opened up to everything a host runs, and lowering a level is never repeated unseen.
+        scope == .once || (!lowersRisk && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
     }
 
+    public func allows(_ duration: GrantDuration) -> Bool { !lowersRisk && duration.isAllowed(for: risk, operation) }
+
     /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
-    /// Production always starts at a one-time approval.
+    /// `asset` variables always start at a one-time approval.
     public var initialScope: GrantScope {
-        guard tier != .prod else { return .once }
+        guard risk != .asset else { return .once }
         let preferred = hints.scope ?? defaultScope
         let wanted = GrantScope.allCases.prefix { $0 != preferred } + [preferred]
         return wanted.last(where: allows) ?? .once
@@ -76,7 +85,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
 
 public enum ApprovalDecision: Equatable, Sendable {
     case deny
-    case allow(GrantScope)
+    /// The duration means nothing for `once`.
+    case allow(GrantScope, GrantDuration)
 }
 
 /// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
@@ -103,7 +113,7 @@ public final class ApprovalQueue: @unchecked Sendable {
     ///   - authorize: runs after the user allowed the request; receives the time left.
     func perform<T>(
         _ request: ApprovalRequest, timeout: TimeInterval, isAbandoned: () -> Bool,
-        shortcut: () -> T?, authorize: (GrantScope, TimeInterval) throws -> T
+        shortcut: () throws -> T?, authorize: (GrantScope, GrantDuration, TimeInterval) throws -> T
     ) throws -> T {
         let deadline = monotonicNow() + timeout
         let entry = Entry(id: request.id)
@@ -138,11 +148,11 @@ public final class ApprovalQueue: @unchecked Sendable {
             if isHead {
                 switch decision {
                 case .deny: throw NanoKeyError("用户拒绝了请求")
-                case .allow(let scope): return try authorize(scope, remaining)
+                case .allow(let scope, let duration): return try authorize(scope, duration, remaining)
                 case nil: break
                 }
                 if !presented {
-                    if let result = shortcut() { return result }
+                    if let result = try shortcut() { return result }
                     presented = true
                     onPresent?(request)
                 }

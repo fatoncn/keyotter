@@ -389,7 +389,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         service.approvals.onPresent = { [presented, approvals = service.approvals] request in
             guard let request else { return }
             presented.append(request)
-            approvals.decide(request.id, decision)
+            approvals.decide(request.id, decision.keepingDuration(of: request))
         }
     }
 
@@ -559,12 +559,14 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try cli("set", "--file", outside, "--key", "default", "ONE", input: "x").stderr, "")
     }
 
+    /// With `asset` variables, because grants for the others keep no master key.
     func testGrantsAndUnlockedKeysAreSeparate() throws {
-        try startService(deciding: .allow(.host))
-        for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/web/dev.yaml", for: key) }
-        let (mine, theirs) = (["-v", "default", "-p", "web", "-e", "dev"], ["-v", "work", "-p", "web", "-e", "dev"])
+        try startService(deciding: .allow(.project))
+        try makeDirectory(directory + "/project")
+        for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/web/prod.yaml", for: key) }
+        let (mine, theirs) = (["-v", "default", "-p", "web", "-e", "prod"], ["-v", "work", "-p", "web", "-e", "prod"])
         let run = { (arguments: [String]) in
-            XCTAssertEqual(try self.start(Self.cliPath, ["run"] + arguments + ["--", "/usr/bin/true"])().stderr, "")
+            XCTAssertEqual(try self.start(Self.cliPath, ["run"] + arguments + ["--", "/usr/bin/true"], directory: self.directory + "/project")().stderr, "")
         }
         try run(mine)
         XCTAssertEqual(unlocked, ["default"])
@@ -579,7 +581,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         let status = try cli("status").stdout
         XCTAssertTrue(status.contains("主密钥 work：\(DisplayText.recipient(workKey)) · 已在内存解锁\n"), status)
         XCTAssertTrue(status.contains("密钥库 work：\(work) · 主密钥 work\n"), status)
-        XCTAssertTrue(status.contains("work · web / dev [ONE]") && status.contains("密钥库 work · 主密钥 work · PID"), status)
+        XCTAssertTrue(status.contains("work · web / prod [ONE] · 资产类") && status.contains("密钥库 work · 主密钥 work · PID"), status)
 
         // Without its grant, a key is wiped at once; the other one stays.
         service.revoke(id: service.status.grants[0].id)
@@ -597,17 +599,21 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
     }
 
     func testExpiryWipesOneKeyAtATime() throws {
-        try startService(deciding: .allow(.host))
-        for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/dev.yaml", for: key) }
+        try startService(deciding: .allow(.project))
+        try makeDirectory(directory + "/project")
+        let read = { (path: String) in
+            XCTAssertEqual(try self.cli("run", "--file", path, "--", "/usr/bin/true", in: self.directory + "/project").stderr, "")
+        }
+        for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/prod.yaml", for: key) }
         try service.updateConfig { $0.grantDurationSeconds = GrantDuration.halfHour.rawValue }
-        _ = try read("--file", personal + "/dev.yaml")
-        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.eightHours.rawValue }
-        _ = try read("--file", work + "/dev.yaml")
+        try read(personal + "/prod.yaml")
+        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.twoHours.rawValue }
+        try read(work + "/prod.yaml")
         XCTAssertEqual(unlocked, ["default", "work"])
         offset = GrantDuration.halfHour.seconds
         service.refresh()
         XCTAssertEqual(unlocked, ["work"])
-        offset = GrantDuration.eightHours.seconds
+        offset = GrantDuration.twoHours.seconds
         service.refresh()
         XCTAssertEqual(unlocked, [])
     }
@@ -726,7 +732,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try cli("list", in: work + "/api").stdout, "api/prod.yaml\nweb/dev.yaml\n")
         XCTAssertEqual(try cli("list", "-v", "default", in: work).stdout, "web/dev.yaml\n")
         XCTAssertEqual(try cli("list", "--all").stdout, "default:web/dev.yaml\nwork:api/prod.yaml\nwork:web/dev.yaml\n")
-        XCTAssertEqual(try cli("keys", "-p", "api", "-e", "prod", in: work).stdout, "ONE\n")
+        XCTAssertEqual(try cli("keys", "-p", "api", "-e", "prod", in: work).stdout, "ONE [asset]\n")
 
         XCTAssertEqual(try cli("recipient").stdout, defaultKey + "\n")
         for arguments in [["--key", "work"], ["-v", "work"], ["--vault", "work"]] {

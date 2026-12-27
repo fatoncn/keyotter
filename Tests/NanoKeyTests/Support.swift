@@ -46,8 +46,25 @@ struct StuckSealer: KeySealer {
 }
 
 extension ApprovalDecision {
-    static let once = allow(.once)
-    static let session = allow(.session)
+    static let once = allow(.once, .standard)
+    static let session = allow(.session, .standard)
+    static func allow(_ scope: GrantScope) -> ApprovalDecision { allow(scope, .standard) }
+
+    /// What a user decides who changes the scope and leaves the preselected duration as it is.
+    func keepingDuration(of request: ApprovalRequest) -> ApprovalDecision {
+        guard case .allow(let scope, _) = self else { return self }
+        return .allow(scope, request.grantDuration)
+    }
+}
+
+extension SessionPolicyStore {
+    /// Coverage of `standard` keys in a vault whose contents do not matter.
+    func allows(
+        _ caller: CallerContext, keyName: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
+    ) -> Bool {
+        let levels = Dictionary(uniqueKeysWithValues: keys.map { ($0, RiskLevel.standard) })
+        return coverage(of: levels, for: caller, keyName: keyName, vaultPath: vaultPath, operation: operation) != nil
+    }
 }
 
 /// A process whose start time follows its PID, so equal PIDs mean the same instance.
@@ -71,10 +88,6 @@ func spawn(_ path: String, _ arguments: [String], environment: [String] = []) th
 }
 
 extension SecretBuffer {
-    convenience init(text: String) {
-        var data = Data(text.utf8)
-        self.init(consuming: &data)
-    }
     var text: String { get throws { try withBytes { String(decoding: $0, as: UTF8.self) } } }
 }
 

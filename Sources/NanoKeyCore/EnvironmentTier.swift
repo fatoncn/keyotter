@@ -15,8 +15,14 @@ public enum EnvironmentTier: Int, Codable, Comparable, Sendable {
     /// Looks at the words in the file name and in its directory's name, so `api-prod.yaml` counts too.
     /// The highest tier wins.
     public init(vaultPath: String) {
-        let words = vaultPath.lowercased().split(separator: "/").suffix(2)
-            .flatMap { $0.split { !$0.isLetter && !$0.isNumber } }
-        self = words.compactMap { Self.names[String($0)] }.max() ?? .general
+        self = Self.highest(in: vaultPath.lowercased().split(separator: "/").suffix(2))
+    }
+
+    /// Whether any directory in a vault directory, or the file itself, is named after production. Unlike an absolute
+    /// path, `relativePath` has no unrelated directories in it, so every level counts.
+    static func isProduction(relativePath: String) -> Bool { highest(in: relativePath.lowercased().split(separator: "/")) == .prod }
+
+    private static func highest(in components: some Sequence<Substring>) -> EnvironmentTier {
+        components.flatMap { $0.split { !$0.isLetter && !$0.isNumber } }.compactMap { names[String($0)] }.max() ?? .general
     }
 }

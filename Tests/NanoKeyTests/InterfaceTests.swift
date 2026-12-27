@@ -38,8 +38,8 @@ final class InterfaceTests: XCTestCase {
         )
         let collapsed = size(ApprovalView(request: dev) { _ in })
         XCTAssertEqual(collapsed.width, 470)
-        XCTAssertLessThan(collapsed.height, 430)
-        XCTAssertLessThan(size(ApprovalView(request: prod) { _ in }).height, 450)
+        XCTAssertLessThan(collapsed.height, 470)
+        XCTAssertLessThan(size(ApprovalView(request: prod) { _ in }).height, 490)
         XCTAssertEqual(size(ApprovalView(request: dev, scope: .host) { _ in }), collapsed, "choosing a scope must not move the buttons")
         let expanded = size(ApprovalView(request: dev, showsDetails: true) { _ in })
         XCTAssertGreaterThan(expanded.height, collapsed.height + 150)
@@ -112,7 +112,7 @@ final class InterfaceTests: XCTestCase {
         )
         let size = self.size(ApprovalView(request: request, showsDetails: false) { _ in })
         XCTAssertEqual(size.width, 470)
-        XCTAssertLessThan(size.height, 800)
+        XCTAssertLessThan(size.height, 850)
     }
 }
 
@@ -148,7 +148,7 @@ final class MenuTests: XCTestCase {
     private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
 
     private let preferences = [
-        "默认密钥库：未设置", "免弹授权时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"
+        "默认密钥库：未设置", "默认预选时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"
     ]
 
     func testStructureInEveryState() throws {
@@ -199,18 +199,18 @@ final class MenuTests: XCTestCase {
 
     func testCheckmarks() throws {
         fill()
-        XCTAssertEqual(titles(try submenu("免弹授权时长")), ["30 分钟", "2 小时（默认）", "8 小时", "生产环境最长 2 小时"])
-        XCTAssertFalse(try item("生产环境", in: submenu("免弹授权时长")).isEnabled)
-        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["2 小时（默认）"])
-        XCTAssertEqual(titles(try submenu("默认预选范围")), ["仅本次", "当前会话（默认）", "生产环境始终预选仅本次"])
+        XCTAssertEqual(titles(try submenu("默认预选时长")), ["30 分钟", "2 小时（默认）", "8 小时", "24 小时", "7 天", "资产类密钥和写入最长 2 小时"])
+        XCTAssertFalse(try item("资产类", in: submenu("默认预选时长")).isEnabled)
+        XCTAssertEqual(checked(try submenu("默认预选时长")), ["2 小时（默认）"])
+        XCTAssertEqual(titles(try submenu("默认预选范围")), ["仅本次", "当前会话（默认）", "资产类密钥始终预选仅本次"])
         XCTAssertEqual(checked(try submenu("默认预选范围")), ["当前会话（默认）"])
-        XCTAssertFalse(try item("生产环境", in: submenu("默认预选范围")).isEnabled)
+        XCTAssertFalse(try item("资产类", in: submenu("默认预选范围")).isEnabled)
         XCTAssertEqual(try item("登录时自动启动").state, .off)
 
         var config = NanoKeyConfig()
         (config.grantDurationSeconds, config.defaultScope) = (28800, .once)
         fill(config: config, startsAtLogin: true)
-        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["8 小时"])
+        XCTAssertEqual(checked(try submenu("默认预选时长")), ["8 小时"])
         XCTAssertEqual(checked(try submenu("默认预选范围")), ["仅本次"])
         XCTAssertEqual(try item("登录时自动启动").state, .on)
     }
@@ -255,9 +255,9 @@ final class MenuTests: XCTestCase {
         try perform(item("复制公钥"))
         XCTAssertEqual(pasteboard.string(forType: .string), "age1demo")
 
-        try perform(item("30 分钟", in: submenu("免弹授权时长")))
+        try perform(item("30 分钟", in: submenu("默认预选时长")))
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
-        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["30 分钟"])
+        XCTAssertEqual(checked(try submenu("默认预选时长")), ["30 分钟"])
         try perform(item("仅本次", in: submenu("默认预选范围")))
         XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
         XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory, "other preferences stay")

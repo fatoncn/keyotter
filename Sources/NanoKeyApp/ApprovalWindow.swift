@@ -72,17 +72,19 @@ struct ApprovalView: View {
     let decide: (ApprovalDecision) -> Void
     private let summary: ApprovalSummary
     @State private var scope: GrantScope
+    @State private var duration: GrantDuration
     @State private var showsDetails: Bool
     @State private var decided = false
 
     init(
-        request: ApprovalRequest, scope: GrantScope? = nil, showsDetails: Bool? = nil,
+        request: ApprovalRequest, scope: GrantScope? = nil, duration: GrantDuration? = nil, showsDetails: Bool? = nil,
         decide: @escaping (ApprovalDecision) -> Void
     ) {
         self.request = request
         self.decide = decide
         summary = ApprovalSummary(request)
         _scope = State(initialValue: scope ?? request.initialScope)
+        _duration = State(initialValue: duration ?? request.grantDuration)
         let isUnusual = summary.hasUnusualProgram || request.vaults.count > Self.visibleVaults
         _showsDetails = State(initialValue: showsDetails ?? isUnusual)
     }
@@ -94,19 +96,16 @@ struct ApprovalView: View {
             details
             VStack(alignment: .leading, spacing: 8) {
                 scopePicker
-                Text(summary.note(for: scope)).font(.caption)
-                    .foregroundStyle(scope == .host ? Color.orange : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if request.tier == .prod {
-                    Text("这是生产环境的密钥，请核对命令后再放行。").font(.caption.bold()).foregroundStyle(.red)
-                }
+                durationPicker
+                note
+                if let warning = summary.warning { Text(warning).font(.caption.bold()).foregroundStyle(.red) }
             }
             HStack {
                 Button("拒绝", role: .cancel) { choose(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button { choose(.allow(scope)) } label: {
+                Button { choose(.allow(scope, duration)) } label: {
                     // `.borderedProminent` keeps its white text but loses its fill while the window is not key.
-                    Label(summary.confirmation(for: scope), systemImage: "touchid")
+                    Label(summary.confirmation(for: scope, lasting: duration), systemImage: "touchid")
                         .font(.body.weight(.medium)).foregroundStyle(Color.white)
                         .padding(.horizontal, 16).frame(minHeight: 32)
                         .background(Color.accentColor, in: .capsule)
@@ -130,7 +129,7 @@ struct ApprovalView: View {
                 Image(systemName: "key.fill").foregroundStyle(.secondary)
                 Text(verbatim: summary.title).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
-                TierBadge(tier: request.tier, prodTitle: "PROD · 生产")
+                TierBadge(tier: request.tier, risk: request.risk, prodTitle: "PROD · 生产")
             }
             if let reason = request.hints.reason {
                 Text(verbatim: "“\(reason)”").font(.callout).foregroundStyle(.secondary).lineLimit(1).help(reason)
@@ -190,39 +189,45 @@ struct ApprovalView: View {
             .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5))
     }
 
-    // MARK: Scope
+    // MARK: Scope and duration
 
-    /// A segmented `Picker` cannot disable single segments, so this draws its own.
     private var scopePicker: some View {
-        HStack(spacing: 2) {
-            ForEach(GrantScope.allCases, id: \.self) { option in
-                let (isSelected, isAvailable) = (option == scope, request.allows(option))
-                Button { scope = option } label: {
-                    Text(verbatim: summary.title(of: option)).font(.callout.weight(isSelected ? .semibold : .regular))
-                        .lineLimit(1).truncationMode(.middle)
-                        .padding(.horizontal, 4)
-                        .frame(maxWidth: .infinity, minHeight: 26)
-                        .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(isAvailable ? 0.85 : 0.25))
-                        .background(
-                            isSelected ? (option == .host ? Color.orange : Color.accentColor) : .clear,
-                            in: .rect(cornerRadius: 6)
-                        )
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .disabled(!isAvailable)
-                .help(unavailableReason(option))
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
+        SegmentRow(
+            options: GrantScope.allCases, selection: $scope, title: summary.title(of:), tint: { $0 == .host ? .orange : .accentColor },
+            isAvailable: request.allows, unavailableReason: unavailableReason
+        )
+    }
+
+    /// Always there, so that choosing a scope does not move the buttons. A one-time approval has no duration.
+    private var durationPicker: some View {
+        SegmentRow(
+            options: GrantDuration.allCases, selection: $duration, title: \.title, tint: { _ in .accentColor },
+            isAvailable: { scope != .once && request.allows($0) }, unavailableReason: unavailableReason
+        )
+    }
+
+    /// As high as the longest text any choice would show, within reason, so that a long project name does not move the buttons.
+    private var note: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(GrantScope.allCases, id: \.self) { Text(summary.note(for: $0, lasting: .halfHour)).lineLimit(2).hidden() }
+            Text(summary.note(for: scope, lasting: duration)).foregroundStyle(scope == .host ? Color.orange : Color.secondary)
         }
-        .padding(2)
-        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
+        .font(.caption).fixedSize(horizontal: false, vertical: true)
     }
 
     private func unavailableReason(_ option: GrantScope) -> String {
-        guard !request.allows(option) else { return "" }
-        if option == .host, request.tier == .prod { return "生产环境密钥禁止授予整个宿主范围" }
+        if request.lowersRisk { return "降低危险等级只能单次放行" }
+        if option == .host, request.risk == .asset { return "资产类密钥禁止授予整个宿主范围" }
         return option == .project ? "当前工作目录不是独立项目目录" : ""
+    }
+
+    private func unavailableReason(_ option: GrantDuration) -> String {
+        if request.lowersRisk { return "降低危险等级只能单次放行" }
+        if !request.allows(option) {
+            let limit = GrantDuration.strictLimit.title
+            return request.risk == .asset ? "资产类密钥免弹时长最长 \(limit)" : "写入授权最长 \(limit)"
+        }
+        return "仅本次放行不留授权，无需选择时长"
     }
 
     private func choose(_ decision: ApprovalDecision) {
@@ -311,12 +316,49 @@ struct ApprovalDetails: View {
     }
 }
 
+/// A segmented `Picker` cannot disable single segments, so this draws its own.
+struct SegmentRow<Option: Hashable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    let tint: (Option) -> Color
+    let isAvailable: (Option) -> Bool
+    let unavailableReason: (Option) -> String
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let (isSelected, isAvailable) = (option == selection, isAvailable(option))
+                Button { selection = option } label: {
+                    Text(verbatim: title(option)).font(.callout.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .foregroundStyle(isAvailable && isSelected ? Color.white : Color.primary.opacity(isAvailable ? 0.85 : 0.25))
+                        .background(
+                            !isSelected ? .clear : isAvailable ? tint(option) : Color.primary.opacity(0.07), in: .rect(cornerRadius: 6)
+                        )
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(!isAvailable)
+                .help(isAvailable ? "" : unavailableReason(option))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
+    }
+}
+
 struct TierBadge: View {
     let tier: EnvironmentTier
+    let risk: RiskLevel
     var prodTitle = "PROD"
 
     var body: some View {
         switch tier {
+        case _ where risk == .asset: CapsuleLabel(title: tier == .prod ? "PROD · 资产类" : "资产类", text: .white, fill: .red)
         case .prod: CapsuleLabel(title: prodTitle, text: .white, fill: .red)
         case .staging: CapsuleLabel(title: "STAGING", text: .orange, fill: .orange.opacity(0.15))
         case .dev: CapsuleLabel(title: "DEV", text: .teal, fill: .teal.opacity(0.15))

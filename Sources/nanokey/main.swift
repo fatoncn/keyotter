@@ -8,11 +8,13 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey status
   nanokey init | import [--key <主密钥>] [--vault-dir <目录>]      新建或导入主密钥，可同时绑定同名密钥库
   nanokey recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h>] [--default-scope <once|session>]
+  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session>]
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   nanokey list [-v <密钥库> | --all]
   nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>)
-  nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--scope <范围>] [--reason <用途>] <键名>
+  nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <standard|asset>]
+               [--scope <范围>] [--reason <用途>] <键名>
+  nanokey risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<standard|asset|default>] [--reason <用途>]
   nanokey run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
   nanokey revoke (--all | --id <授权编号>)
@@ -22,25 +24,28 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
-多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk 改等级时相同。
+危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。
 
 AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
      nanokey status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 NanoKey.app
      nanokey list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
-     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>）
+     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
      nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --scope session --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
-3. --scope 只是预选，由人决定；选够用的最小范围，后三档默认有效 2 小时，只免弹已批准的变量，读写分开授权：
+3. --scope 只是预选，由人决定；选够用的最小范围，后三档预选有效 2 小时，时长由人在弹窗里改，只免弹已批准的变量，读写分开授权：
      once     偶尔用一次
      session  本会话要反复用（不写 --scope 时默认预选它）
      project  同一项目的多个会话都要用
      host     整个应用的所有会话都要用，极少需要
-   授权时长和默认预选范围是用户的偏好，见 nanokey status，不要代为修改。
-   生产环境总是预选 once，不能选 host，最长 2 小时。--reason 最长 120 字符，不要写入秘密。
+   默认预选的时长和范围是用户的偏好，见 nanokey status，不要代为修改。普通变量的读取授权最长 7 天，锁屏后仍有效。
+   资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
+   不要为了少弹窗把资产类降为 standard；确需降级时先问用户，降级每次都要用户在弹窗里确认。
+   --reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
-5. 等人把关。没有可用授权时，run 和更新已有保险库的 set 会弹窗，等用户用 Touch ID 确认，最长 120 秒；
+5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，等用户用 Touch ID 确认，最长 120 秒；
    调用超时至少留 130 秒，另加命令自身的耗时。
 6. 被拒就停。退出码 1 且 stderr 以「nanokey: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
    严禁自动重试、反复弹窗。
@@ -118,11 +123,15 @@ struct Options {
             }
             return scope
         }
+        return RequestHints(scope: scope, reason: try reason())
+    }
+
+    mutating func reason() throws -> String? {
         let reason = try value("--reason")
         guard (reason ?? "").count <= RequestHints.maximumReasonLength else {
             throw UsageError(message: "--reason 最长 \(RequestHints.maximumReasonLength) 字符")
         }
-        return RequestHints(scope: scope, reason: reason)
+        return reason
     }
 
     mutating func flag(_ name: String) -> Bool {
@@ -134,6 +143,13 @@ struct Options {
     mutating func positional(_ label: String) throws -> String {
         guard let first = arguments.first, !first.hasPrefix("-") else { throw UsageError(message: "缺少\(label)") }
         return arguments.removeFirst()
+    }
+
+    /// Everything left over, when only names can be.
+    mutating func positionals(atMost limit: Int) throws -> [String] {
+        guard arguments.count <= limit, !arguments.contains(where: { $0.hasPrefix("-") }) else { return [] }
+        defer { arguments = [] }
+        return arguments
     }
 
     /// Does not echo the leftovers: one of them could be a secret typed by mistake.
@@ -151,9 +167,9 @@ struct VaultArgument {
 
     /// Reading may fall back to the vault directory around the working directory or the default one; writing may
     /// not, as soon as there is more than one place to write to.
-    func resolve(forWriting: Bool = false) throws -> (path: String, isProject: Bool) {
+    func resolve(forWriting command: String? = nil) throws -> (path: String, isProject: Bool) {
         let store = KeyStore.standard
-        if forWriting, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination() }
+        if let command, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination(for: command) }
         let vault = try store.selectedVault(vaultName)
         if let project { return (try store.vaultPath(project: project.name, environment: project.environment, in: vault), true) }
         return (try Options.path(for: file ?? "", in: (vault, vaultName != nil)), false)
@@ -253,9 +269,13 @@ func setValue(_ options: inout Options) throws {
     let vault = try options.vault()
     let hints = try options.hints()
     let requested = try options.value("--key")
+    let risk = try options.value("--risk").map { name in
+        guard let level = RiskLevel(rawValue: name) else { throw UsageError(message: "--risk 只能是 standard 或 asset") }
+        return level
+    }
     let key = try options.positional("键名")
     try options.finish()
-    let (file, isProject) = try vault.resolve(forWriting: true)
+    let (file, isProject) = try vault.resolve(forWriting: "set")
     let directory = (file as NSString).deletingLastPathComponent
     if !isProject, access(directory, F_OK) != 0 {
         throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
@@ -269,6 +289,13 @@ func setValue(_ options: inout Options) throws {
     if let requested, let masterKey, masterKey.name != requested {
         throw NanoKeyError("这个保险库属于主密钥「\(masterKey.name)」，不能用 --key \(DisplayText.plain(requested))")
     }
+    let change = RiskChange(key: key, level: risk)
+    if risk != nil {
+        let levels = try FileRisk(path: file, tier: EnvironmentTier(vaultPath: file), config: store.loadConfig())
+        try levels.requireConfigurable()
+        // Lowering needs the user's approval, which only the app can ask for.
+        if !exists, levels.lowered(by: change, keys: []) != nil { _ = try ask(.status) }
+    }
     var input = try readSecret(prompt: "\(key) 的值（不回显）：")
     defer { input.wipe() }
     guard let value = String(data: input, encoding: .utf8) else {
@@ -276,14 +303,59 @@ func setValue(_ options: inout Options) throws {
     }
     try SopsAdapter.validate(key: key, value: value)
     if exists {
-        _ = try ask(.set(file: file, key: key, value: value, hints: hints))
+        _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
     } else if let masterKey {
         let isNewProject = isProject && mkdir(directory, 0o700) == 0
         // Only removes the directory while it is empty.
         defer { if isNewProject { rmdir(directory) } }
         try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
+        // Only now does the file have a canonical path to save the level under.
+        if risk != nil {
+            do { try setRisk(of: file, change, reason: hints.reason) } catch {
+                throw NanoKeyError("已加密写入 \(key)，但危险等级没有改动：\(error.localizedDescription)")
+            }
+        }
     }
     print("已加密写入 \(key)")
+}
+
+/// Saves a level here, or through the app when it is lowered.
+func setRisk(of file: String, _ change: RiskChange, reason: String?) throws {
+    let vault = try VaultFile(path: file)
+    let levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+    if levels.lowered(by: change, keys: vault.keys) == nil { return try levels.apply(change) }
+    _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
+}
+
+func showOrSetRisk(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let reason = try options.reason()
+    var names = try options.positionals(atMost: 2)
+    try options.finish()
+    let levelNames = RiskLevel.allCases.map(\.rawValue) + ["default"]
+    guard names.count < 2 || levelNames.contains(names[1]) else { throw UsageError(message: "危险等级只能是 standard、asset 或 default") }
+    let level = names.last.flatMap { levelNames.contains($0) ? names.removeLast() : nil }
+    let key = names.first
+
+    let file = try argument.resolve(forWriting: level == nil ? nil : "risk").path
+    let vault = try VaultFile(path: file)
+    var levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+    try levels.requireConfigurable()
+    // A setting may be left from a variable that is gone, and must be removable.
+    if let key, !vault.keys.contains(key), level != "default" || levels.resolve(key).source != .key {
+        throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」")
+    }
+    if let level {
+        try setRisk(of: file, RiskChange(key: key, level: RiskLevel(rawValue: level)), reason: reason)
+        levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+    }
+    let describe = { (name: String, key: String?) in
+        let (level, source) = levels.resolve(key)
+        print("\(DisplayText.plain(name))：\(level.rawValue) \(level.title)（\(source.title)）")
+    }
+    if let key { return describe(key, key) }
+    describe(vault.path, nil)
+    vault.keys.forEach { describe("  " + $0, $0) }
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
@@ -322,17 +394,16 @@ func run(_ options: inout Options, command: [String]?) throws {
     throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
 }
 
-/// Says so when production grants are shorter than the preference.
-func productionNote(_ config: NanoKeyConfig) -> String {
-    let limit = config.grantDuration.limited(for: .prod)
-    return limit == config.grantDuration ? "" : "；生产环境最长 \(limit.title)"
+/// Says so when some grants are shorter than the preference.
+func limitNote(_ config: NanoKeyConfig) -> String {
+    config.grantDuration.isAllowed(for: .asset, .read) ? "" : "；资产类密钥和写入最长 \(GrantDuration.strictLimit.title)"
 }
 
 func configure(_ options: inout Options) throws {
     let directory = try options.value("--vault-dir")
     let duration = try options.value("--grant-ttl").map { name in
         guard let duration = GrantDuration(shortName: name) else {
-            throw UsageError(message: "--grant-ttl 只能是 30m、2h 或 8h")
+            throw UsageError(message: "--grant-ttl 只能是 \(GrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
         }
         return duration
     }
@@ -372,8 +443,8 @@ func configure(_ options: inout Options) throws {
     if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
     if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
     if clearsDirectory { print("已清除默认保险库目录") }
-    if duration != nil { print("免弹授权时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(productionNote(saved))") }
-    if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，生产环境仍预选仅本次") }
+    if duration != nil { print("默认预选时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
+    if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，资产类密钥仍预选仅本次") }
 }
 
 func showStatus() throws {
@@ -382,11 +453,11 @@ func showStatus() throws {
     print("状态：\(status.headline)")
     for key in status.keys { print("主密钥 \(key.name)：\(DisplayText.recipient(key.recipient)) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
     for vault in config.allVaults { print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)") }
-    print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(productionNote(config))")
+    print("默认预选时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
         let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
-        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(source) · PID \(grant.ownerPID)")
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · PID \(grant.ownerPID)")
     }
 }
 
@@ -430,10 +501,13 @@ func main(_ arguments: [String]) throws {
     case "config": try configure(&options)
     case "list": try listVaults(&options)
     case "keys":
-        let vault = try options.vault()
+        let argument = try options.vault()
         try options.finish()
-        try VaultFile(path: vault.resolve().path).keys.forEach { print(DisplayText.plain($0)) }
+        let vault = try VaultFile(path: argument.resolve().path)
+        let levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+        vault.keys.forEach { print(DisplayText.plain($0) + (levels.level(of: $0) == .asset ? " [asset]" : "")) }
     case "set": try setValue(&options)
+    case "risk": try showOrSetRisk(&options)
     case "run": try run(&options, command: split.command)
     case "revoke":
         let id = try options.value("--id")

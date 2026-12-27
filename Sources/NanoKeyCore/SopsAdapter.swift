@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -13,6 +14,8 @@ public struct VaultFile: Sendable {
     public let tier: EnvironmentTier
     let data: Data
     let mode: mode_t
+    /// Identifies these exact bytes, to notice later changes.
+    var digest: Data { Data(SHA256.hash(data: data)) }
 
     public init(path requested: String) throws {
         guard let resolved = realpath(requested, nil) else { throw NanoKeyError("找不到保险库：\(requested)") }

@@ -36,7 +36,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         service.approvals.onPresent = { [presented, approvals = service.approvals] request in
             guard let request else { return }
             presented.append(request)
-            if let decision { approvals.decide(request.id, decision) }
+            if let decision { approvals.decide(request.id, decision.keepingDuration(of: request)) }
         }
     }
 
@@ -146,7 +146,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(presented.values.count, 1)
         XCTAssertEqual(sealer.unsealCount, 1)
         XCTAssertEqual(presented.values[0].caller.anchor?.argv, ["/bin/sh", script])
-        XCTAssertEqual(service.status.state, .unlocked)
+        XCTAssertEqual(service.status.state, .locked, "approved values make the master key unnecessary")
 
         // A sibling worker gets its own prompt.
         XCTAssertEqual(try start("/bin/sh", [script], input: "1\n")().stdout, "v\n")
@@ -156,7 +156,6 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(listed.stdout.contains("免弹授权中（2 条）"), listed.stdout)
         XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
         XCTAssertEqual(service.status.grants.count, 1)
-        XCTAssertEqual(service.status.state, .unlocked)
         XCTAssertEqual(try cli("lock").status, 0)
         XCTAssertEqual(service.status.grants, [])
         XCTAssertEqual(service.status.state, .locked)
@@ -204,7 +203,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.env", ["ONE": "v"])
         let read = [["run", "--file", path, "--", "/usr/bin/true"]]
         var asked = 0
-        for (name, duration) in [("30m", GrantDuration.halfHour), ("2h", .twoHours), ("8h", .eightHours)] {
+        for (name, duration) in [("30m", GrantDuration.halfHour), ("2h", .twoHours), ("8h", .eightHours), ("24h", .oneDay), ("7d", .sevenDays)] {
             XCTAssertEqual(try cli("config", "--grant-ttl", name).status, 0)
             XCTAssertEqual(try worker(read).stderr, "")
             asked += 1
@@ -222,7 +221,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         nonisolated(unsafe) var offset: TimeInterval = 0
         try startService(deciding: .session, now: { monotonicNow() + offset })
         let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
-        XCTAssertTrue(try cli("config", "--grant-ttl", "8h").stdout.contains("生产环境最长 2 小时"))
+        XCTAssertTrue(try cli("config", "--grant-ttl", "8h").stdout.contains("资产类密钥和写入最长 2 小时"))
         for path in [dev, prod] { XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "") }
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev, prod])
         offset = GrantDuration.twoHours.seconds
@@ -238,7 +237,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         service.approvals.onPresent = { [service = service!] request in
             guard let request else { return }
             try? service.updateConfig { $0.grantDurationSeconds = GrantDuration.eightHours.rawValue }
-            service.approvals.decide(request.id, .allow(.host))
+            service.approvals.decide(request.id, .allow(.host, request.grantDuration))
         }
         XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "")
         XCTAssertEqual(service.status.grants.count, 1)

@@ -22,7 +22,7 @@
   <p>
     <img src="docs/images/approval-dev.png" width="370" alt="Approval window for a development vault: secrets, command, source" valign="top">
     &nbsp;&nbsp;
-    <img src="docs/images/approval-prod.png" width="370" alt="Approval window for a production vault: red badge, one-time approval preselected" valign="top">
+    <img src="docs/images/approval-prod.png" width="370" alt="Approval window for a production vault: red badge, one-time approval preselected (screenshot of an earlier version)" valign="top">
   </p>
 </div>
 
@@ -108,12 +108,12 @@ Copied secrets are marked so that clipboard managers following [nspasteboard.org
 
 ### Preferences
 
-All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone. Production grants last 2 hours at most, even when 8 hours is selected.
+All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
 | 默认密钥库 (default vault directory) | Choose, show in Finder, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
-| 免弹授权时长 (grant duration) | 30 minutes, 2 hours (default), 8 hours | `nanokey config --grant-ttl <30m\|2h\|8h>` |
+| 默认预选时长 (preselected duration) | 30 minutes, 2 hours (default), 8 hours, 24 hours, 7 days | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 (preselected scope) | Once, session (default) | `nanokey config --default-scope <once\|session>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
@@ -177,28 +177,59 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Look first: `nanokey status`, `nanokey list` and `nanokey keys -p webapp -e dev` neither decrypt nor prompt.
 - Request only the variables you need, and say why:
   `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason 'integration tests' -- pnpm test`
-- Pick the narrowest `--scope` that works: `once` for occasional use, `session` only for repeated use. Use `once` for production.
+- Pick the narrowest `--scope` that works: `once` for occasional use, `session` only for repeated use. Use `once` for `asset` variables, which `nanokey keys` marks `[asset]`.
+- Never lower an `asset` variable to `standard` just to avoid prompts. If it is really needed, ask the user first.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
 - Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
 - Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
 
-### 4. Choosing a scope
+### 4. Marking what must not leak
+
+Mark secrets that cost money or data when they leak, such as payment keys and production databases, as **`asset`**. Logging, monitoring and development secrets are **`standard`**.
+
+| | `standard` | `asset` |
+| --- | --- | --- |
+| By default | Every other file | Any directory or file name inside the vault directory contains `prod` or `production` |
+| Read grants last at most | 7 days | 2 hours |
+| Screen lock, sleep, switching users | Stay valid | Revoked at once |
+| Can be opened to `host` | Yes | No |
+| Preselected | Your preferences | `once` |
+
+Write grants last 2 hours at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
+
+```sh
+nanokey risk -p webapp -e dev                          # every variable's level and where it comes from
+nanokey risk --file shared/billing.yaml asset          # the whole file
+nanokey risk -p webapp -e dev STRIPE_API_KEY asset     # one variable, which beats the file's setting
+nanokey risk -p webapp -e dev STRIPE_API_KEY default   # remove that setting
+nanokey set -p webapp -e dev --risk asset STRIPE_API_KEY
+```
+
+- Going from `asset` to `standard` needs a one-time approval with Touch ID. Raising a level does not.
+- Settings live in `.nanokey.json` in the vault directory. Commit it with the vaults: it holds only paths, variable names and levels. If it is damaged, NanoKey stops instead of falling back to `standard`.
+- Set the level again after renaming or moving a vault file.
+- Files outside every bound vault directory cannot have settings. Their level follows from the last directory name and the file name.
+
+### 5. Choosing a scope
 
 | Scope | Good for | Lasts | Who can use the approved variables |
 | --- | --- | --- | --- |
-| `once` | Deployments, migrations, anything in production | This command | Only this command |
-| `session` | One agent session running tests repeatedly | 2 hours by default | Any command in that session |
-| `project` | Several agents or tabs on one project | 2 hours by default | Any process of the same application working inside the project |
-| `host` | Rarely needed; you trust every session in the application | 2 hours by default | Every session in that terminal, editor or orchestrator |
+| `once` | Deployments, migrations, every `asset` variable | This command | Only this command |
+| `session` | One agent session running tests repeatedly | Chosen in the window | Any command in that session |
+| `project` | Several agents or tabs on one project | Chosen in the window | Any process of the same application working inside the project |
+| `host` | Rarely needed; you trust every session in the application | Chosen in the window | Every session in that terminal, editor or orchestrator |
 
 - Grants cover only the approved variables. Other variables and writes need their own approval.
-- **Production** vaults (named `prod` or `production`) always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
-- Locking the screen, sleeping, pressing `⌘L` in the menu or running `nanokey lock` revokes every grant and wipes the master key from memory.
+- Choose 30 minutes, 2 hours, 8 hours, 24 hours or 7 days in the window. Approving a variable again never shortens an existing grant.
+- **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
+- Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.
+- Any change to a vault file, including `git pull` and `nanokey set`, ends its read grants, and the next use asks again.
+- To revoke **everything** at once, press `⌘L` in the menu or run `nanokey lock`.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
-### 5. More devices and other platforms
+### 6. More devices and other platforms
 
 **A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`. Import further keys with `nanokey import --key <name> --vault-dir <dir>`.
 
@@ -223,7 +254,8 @@ unset SOPS_AGE_KEY
 nanokey status                                  # state, master keys, vault directories, active grants
 nanokey list                                    # or -v <directory>, or --all
 nanokey recipient                               # public key; or --key <key>, or -v <directory>
-nanokey keys -p webapp -e dev                   # variable names, without decrypting
+nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset]
+nanokey risk -p webapp -e dev                   # show levels; add [variable] and standard, asset or default to change them
 nanokey set -p webapp -e dev API_TOKEN          # hidden prompt, or read from a pipe
 nanokey run -p webapp -e dev -- <command>       # inject and run
 nanokey revoke --all                            # or --id <grant>
@@ -256,8 +288,10 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 - **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json`, `keys/` or `config.json` so that new vaults are encrypted to someone else.
+- **Direct changes to levels.** `.nanokey.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `nanokey` asks. Look at this file before merging someone else's changes.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.
-- **Memory remnants.** Master key buffers are wiped, but copies inside system frameworks cannot be guaranteed.
+- **`standard` values in memory.** While a grant for reading `standard` variables is valid, up to 7 days, the approved values stay in the memory of `NanoKey.app`, also while the screen is locked. They are never written to a file and are wiped when the grant ends. Master keys and `asset` grants are still cleared on every lock. macOS may move memory to its encrypted swap file or a hibernation image.
+- **Memory remnants.** Buffers for master keys and values are wiped, but copies made while decrypting or inside system frameworks cannot be guaranteed.
 
 ## Privacy & Uninstalling
 

@@ -40,7 +40,7 @@ final class VaultIndexTests: TemporaryDirectoryTestCase {
         let index = try VaultIndex.build(from: store)
         XCTAssertEqual(index.directory, vaults)
         XCTAssertEqual(index.entries, [
-            .init(vaultRelativePath: "web/prod.yaml", fullPath: vaults + "/web/prod.yaml", keyName: "API_TOKEN", tier: .prod),
+            .init(vaultRelativePath: "web/prod.yaml", fullPath: vaults + "/web/prod.yaml", keyName: "API_TOKEN", tier: .prod, risk: .asset),
             .init(vaultRelativePath: "web/staging.json", fullPath: vaults + "/web/staging.json", keyName: "DB_URL", tier: .staging),
             .init(vaultRelativePath: "worker/dev.env", fullPath: vaults + "/worker/dev.env", keyName: "API_TOKEN", tier: .dev)
         ])

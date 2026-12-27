@@ -93,11 +93,11 @@ final class SessionPolicyTests: XCTestCase {
         }
     }
 
-    func testApprovingAKeyAgainSetsItsDuration() {
+    func testApprovingAKeyAgainNeverShortensIt() {
         nonisolated(unsafe) var now: TimeInterval = 0
         var store = SessionPolicyStore(now: { now })
         let target = GrantTarget.session(workerChain(100)[2].identity)
-        for (lifetime, expected) in [(28800.0, 28800.0), (1800, 1810), (7200, 7220)] {
+        for (lifetime, expected) in [(7200.0, 7200.0), (1800, 7200), (7200, 7220), (604800, 604830), (1800, 604830)] {
             store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
             XCTAssertEqual(store.active.map(\.expiresAt), [expected])
             now += 10
