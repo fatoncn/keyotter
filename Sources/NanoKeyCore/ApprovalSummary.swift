@@ -97,29 +97,25 @@ public struct ApprovalSummary {
     // MARK: How far
 
     public func title(of scope: GrantScope) -> String {
-        switch scope {
-        case .once: "仅本次"
-        case .session: "当前会话"
-        case .project: "当前项目"
-        case .host: hostName.map { "整个 \($0)" } ?? "整个宿主"
-        }
+        scope == .host ? hostName.map { "整个 \($0)" } ?? "整个宿主" : scope.title
     }
 
     public func note(for scope: GrantScope) -> String {
         let count = Set(request.vaults.flatMap(\.keys)).count
         let use = "\(request.operation == .write ? "写" : "读")这 \(count) 个变量"
+        let duration = request.grantDuration.title
         switch scope {
         case .once: return "仅放行这一次命令，执行后立即清内存。"
-        case .session: return "2 小时内当前 \(principal) 会话\(use)免弹窗，锁屏即失效。"
+        case .session: return "\(duration)内当前 \(principal) 会话\(use)免弹窗，锁屏即失效。"
         case .project:
             let name = DisplayText.plain(((request.caller.projectDirectory ?? "") as NSString).lastPathComponent)
-            return "2 小时内 \(hostName ?? principal) 下 \(name) 内的会话\(use)免弹窗，锁屏即失效。"
-        case .host: return "⚠️ 2 小时内 \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，锁屏即失效。"
+            return "\(duration)内 \(hostName ?? principal) 下 \(name) 内的会话\(use)免弹窗，锁屏即失效。"
+        case .host: return "⚠️ \(duration)内 \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，锁屏即失效。"
         }
     }
 
     public func confirmation(for scope: GrantScope) -> String {
-        scope == .once ? "Touch ID 单次放行" : "Touch ID 放行 (2h)"
+        scope == .once ? "Touch ID 单次放行" : "Touch ID 放行 (\(request.grantDuration.shortName))"
     }
 
     private func shortPath(_ path: String) -> String { DisplayText.path(path, home: request.home) }
@@ -136,7 +132,13 @@ extension AgentStatus.Grant {
         let shown = keys.prefix(3).map(DisplayText.plain).joined(separator: ", ")
         let more = keys.count > 3 ? " +\(keys.count - 3)" : ""
         let action = operation == .write ? "写入 " : ""
-        return "\(label) · \(action)\(vault) [\(shown)\(more)] · 剩 \(secondsLeft / 60) 分钟"
+        return "\(label) · \(action)\(vault) [\(shown)\(more)] · \(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
+    }
+
+    private var timeLeft: String {
+        let (hours, minutes) = (secondsLeft / 60).quotientAndRemainder(dividingBy: 60)
+        if hours == 0 { return "\(minutes) 分钟" }
+        return "\(hours) 小时" + (minutes == 0 ? "" : " \(minutes) 分钟")
     }
 }
 
@@ -144,6 +146,6 @@ extension AgentStatus {
     /// Says what is protected right now. "Locked" and "unlocked" were read as the state of the vaults.
     public var headline: String {
         if state == .uninitialized { return "未初始化" }
-        return grants.isEmpty ? "受保护中 · 无活动免弹授权" : "活动免弹授权：\(grants.count) 条（锁屏即清）"
+        return grants.isEmpty ? "受保护中 · 无活动免弹授权" : "免弹授权中（\(grants.count) 条）"
     }
 }

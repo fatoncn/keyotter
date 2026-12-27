@@ -67,6 +67,43 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertFalse(allowed())
     }
 
+    /// Approving one key must neither lengthen nor shorten what was approved for another.
+    func testEveryKeyKeepsItsOwnExpiry() {
+        for (first, second) in [(GrantDuration.halfHour, GrantDuration.eightHours), (.eightHours, .halfHour)] {
+            nonisolated(unsafe) var now: TimeInterval = 0
+            var store = SessionPolicyStore(now: { now })
+            let chain = workerChain(100)
+            let target = GrantTarget.session(chain[2].identity)
+            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["A"], lifetime: first.seconds)
+            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["B"], lifetime: second.seconds)
+            XCTAssertTrue(allows(store, chain, "/v", keys: ["A", "B"]))
+            XCTAssertEqual(store.active.map(\.hasMixedExpiries), [true])
+            XCTAssertEqual(store.active.map(\.expiresAt), [GrantDuration.eightHours.seconds])
+
+            now = 31 * 60
+            let (gone, left) = first == .halfHour ? ("A", "B") : ("B", "A")
+            XCTAssertFalse(allows(store, chain, "/v", keys: [gone]))
+            XCTAssertFalse(allows(store, chain, "/v", keys: ["A", "B"]))
+            XCTAssertTrue(allows(store, chain, "/v", keys: [left]))
+            XCTAssertEqual(store.active.map(\.allowedKeys), [[left]])
+            XCTAssertEqual(store.active.map(\.hasMixedExpiries), [false])
+
+            now = GrantDuration.eightHours.seconds
+            XCTAssertTrue(store.active.isEmpty)
+        }
+    }
+
+    func testApprovingAKeyAgainSetsItsDuration() {
+        nonisolated(unsafe) var now: TimeInterval = 0
+        var store = SessionPolicyStore(now: { now })
+        let target = GrantTarget.session(workerChain(100)[2].identity)
+        for (lifetime, expected) in [(28800.0, 28800.0), (1800, 1810), (7200, 7220)] {
+            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
+            XCTAssertEqual(store.active.map(\.expiresAt), [expected])
+            now += 10
+        }
+    }
+
     func testKeysAreGrantedOneByOneAndMerged() {
         nonisolated(unsafe) var now: TimeInterval = 0
         var store = SessionPolicyStore(now: { now })
@@ -79,7 +116,7 @@ final class SessionPolicyTests: XCTestCase {
         add(chain[2], to: &store, "/v", keys: ["K2"])
         XCTAssertEqual(store.active.count, 1)
         XCTAssertEqual(store.active[0].allowedKeys, ["K1", "K2"])
-        XCTAssertEqual(store.active[0].expiresAt, 100 + SessionPolicyStore.lifetime)
+        XCTAssertEqual(store.active[0].keyExpiries, ["K1": SessionPolicyStore.lifetime, "K2": 100 + SessionPolicyStore.lifetime])
 
         // Grants of different scopes add up.
         store.add(.host(chain[3].identity), label: "", vaultPath: "/v", operation: .read, keys: ["K3"])

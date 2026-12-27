@@ -1,14 +1,23 @@
 import AppKit
 import NanoKeyCore
+import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var service: AgentService!
     private var approvalWindow: ApprovalWindow!
     private let clipboard = RecoveryClipboard()
+    private let pasteboard: NSPasteboard
+    private var directoryPanel: NSOpenPanel?
     private lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+
+    /// Tests pass their own service and pasteboard; the app creates its service after launch.
+    init(service: AgentService? = nil, pasteboard: NSPasteboard = .general) {
+        self.service = service
+        self.pasteboard = pasteboard
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -83,35 +92,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         let status = service.status
         showIcon(for: status)
-        fill(menu, for: status, defaultDirectory: service.defaultVaultDirectory)
+        fill(
+            menu, for: status, config: service.config, startsAtLogin: SMAppService.mainApp.status == .enabled,
+            version: Self.versionTitle(Bundle.main.infoDictionary)
+        )
     }
 
-    func fill(_ menu: NSMenu, for status: AgentStatus, defaultDirectory: String?) {
+    /// Builds the menu from its arguments alone, so that tests need neither a login item nor a bundle.
+    func fill(_ menu: NSMenu, for status: AgentStatus, config: NanoKeyConfig, startsAtLogin: Bool, version: String) {
         menu.removeAllItems()
-        let title = status.state == .uninitialized ? "NanoKey：\(status.headline)" : status.headline
-        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
-        if status.state != .uninitialized, let defaultDirectory {
-            let path = DisplayText.path(defaultDirectory)
-            menu.addItem(withTitle: "默认密钥库：\(path)", action: nil, keyEquivalent: "").isEnabled = false
-        }
+        let isInitialized = status.state != .uninitialized
+        addNote(isInitialized ? status.headline : "NanoKey：\(status.headline)", to: menu)
         menu.addItem(.separator())
 
-        if status.state == .uninitialized {
-            add("初始化新密钥…", #selector(showGenerate), to: menu)
-            add("导入恢复码…", #selector(showImport), to: menu)
-            menu.addItem(.separator())
-        } else if !status.grants.isEmpty {
+        if !status.grants.isEmpty {
             for grant in status.grants {
-                let item = add(grant.summary(defaultDirectory: defaultDirectory), #selector(revokeGrant), to: menu)
+                let item = add(grant.summary(defaultDirectory: config.defaultVaultDir), #selector(revokeGrant), to: menu)
                 item.representedObject = grant.id
                 let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
                 item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n\(keys)\nPID \(grant.ownerPID)"
             }
-            menu.addItem(.separator())
             add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: menu)
             menu.addItem(.separator())
         }
+        if isInitialized {
+            add("复制公钥（age1…）", #selector(copyRecipient), to: menu).representedObject = status.recipient
+        } else {
+            add("初始化新密钥…", #selector(showGenerate), to: menu)
+            add("导入恢复码…", #selector(showImport), to: menu)
+        }
+        menu.addItem(.separator())
+
+        addPreferences(config, startsAtLogin: startsAtLogin, to: menu)
+        menu.addItem(.separator())
+        addNote(version, to: menu)
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    private func addPreferences(_ config: NanoKeyConfig, startsAtLogin: Bool, to menu: NSMenu) {
+        let directory = config.defaultVaultDir
+        let vaults = addSubmenu("默认密钥库：\(directory.map { DisplayText.path($0) } ?? "未设置")", to: menu)
+        add("选择默认密钥库目录…", #selector(chooseVaultDirectory), to: vaults)
+        add("在访达中打开", #selector(revealVaultDirectory), to: vaults).isEnabled = directory != nil
+        add("清除默认目录", #selector(clearVaultDirectory), to: vaults).isEnabled = directory != nil
+
+        let durations = addSubmenu("免弹授权时长", to: menu)
+        for duration in GrantDuration.allCases {
+            let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
+            item.tag = duration.rawValue
+            item.state = duration == config.grantDuration ? .on : .off
+        }
+        durations.addItem(.separator())
+        addNote("生产环境最长 \(GrantDuration.productionLimit.title)", to: durations)
+
+        let scopes = addSubmenu("默认预选范围", to: menu)
+        for scope in NanoKeyConfig.selectableScopes {
+            let isStandard = scope == NanoKeyConfig.standardScope
+            let item = add(scope.title + (isStandard ? "（默认）" : ""), #selector(setDefaultScope), to: scopes)
+            item.representedObject = scope
+            item.state = scope == config.preselectedScope ? .on : .off
+        }
+        scopes.addItem(.separator())
+        addNote("生产环境始终预选仅本次", to: scopes)
+
+        add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
+    }
+
+    static func versionTitle(_ info: [String: Any]?) -> String {
+        let version = ["NanoKeyDisplayVersion", "CFBundleShortVersionString"].lazy.compactMap { info?[$0] as? String }.first
+        return version.map { "NanoKey v\($0)" } ?? "NanoKey 开发版"
     }
 
     @discardableResult
@@ -121,10 +170,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func addNote(_ title: String, to menu: NSMenu) {
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+    }
+
+    private func addSubmenu(_ title: String, to menu: NSMenu) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+        return submenu
+    }
+
+    // MARK: Actions
+
     @objc private func showGenerate() { setupWindow.show(.generate) }
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func lockNow() { service.lockNow() }
+
+    /// The public half of the master key: anyone may see it, and it can only encrypt.
+    @objc private func copyRecipient(_ sender: NSMenuItem) {
+        guard let recipient = sender.representedObject as? String else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(recipient, forType: .string)
+    }
+
+    @objc private func chooseVaultDirectory() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let directoryPanel { return directoryPanel.makeKeyAndOrderFront(nil) }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.message = "选择存放保险库文件的目录"
+        panel.prompt = "选择"
+        panel.directoryURL = service.config.defaultVaultDir.map { URL(fileURLWithPath: $0) }
+        directoryPanel = panel
+        // Not modal: approval requests have to stay answerable while it is open.
+        panel.begin { [weak self] response in
+            self?.directoryPanel = nil
+            guard response == .OK, let path = panel.url?.path else { return }
+            self?.updateConfig { $0.defaultVaultDir = try KeyStore.existingDirectory(path) }
+        }
+    }
+
+    @objc private func revealVaultDirectory() {
+        guard let directory = service.config.defaultVaultDir else { return }
+        if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directory) {
+            showError("无法打开默认密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
+        }
+    }
+
+    @objc private func clearVaultDirectory() { updateConfig { $0.defaultVaultDir = nil } }
+    @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }
+
+    @objc private func setDefaultScope(_ sender: NSMenuItem) {
+        updateConfig { $0.defaultScope = sender.representedObject as? GrantScope }
+    }
+
+    private func updateConfig(_ change: (inout NanoKeyConfig) throws -> Void) {
+        do { try service.updateConfig(change) } catch { showError("无法保存设置", error.localizedDescription) }
+    }
+
+    @objc private func toggleLoginItem() {
+        let item = SMAppService.mainApp
+        do {
+            if item.status == .enabled { return try item.unregister() }
+            if item.status != .requiresApproval { try item.register() }
+            // The user turned it off in System Settings before, and only they can turn it on again there.
+            if item.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            showError("无法更改登录时自动启动", "\(error.localizedDescription)\n\n也可以在「系统设置 → 通用 → 登录项」里手动设置。")
+        }
+    }
+
+    private func showError(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
 
     /// Never visible for a menu-bar app, but without it ⌘V does nothing in text fields.
     private static func editMenu() -> NSMenu {

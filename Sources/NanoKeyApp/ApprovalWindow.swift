@@ -30,6 +30,8 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         panel.title = "NanoKey"
         panel.level = .modalPanel
         panel.hidesOnDeactivate = false
+        // An error message on the screen must not make a request unanswerable.
+        panel.worksWhenModal = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
         panel.center()

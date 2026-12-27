@@ -144,6 +144,15 @@ public enum SessionAnchor {
 /// How far one approval reaches, narrowest first.
 public enum GrantScope: String, Codable, CaseIterable, Sendable {
     case once, session, project, host
+
+    public var title: String {
+        switch self {
+        case .once: "仅本次"
+        case .session: "当前会话"
+        case .project: "当前项目"
+        case .host: "整个应用"
+        }
+    }
 }
 
 /// What a grant is bound to. `once` leaves no grant, so it has no target.
@@ -242,34 +251,41 @@ public struct SessionGrant: Identifiable, Equatable, Sendable {
     public let label: String
     public let vaultPath: String
     public let operation: VaultOperation
-    public fileprivate(set) var allowedKeys: Set<String>
-    public fileprivate(set) var expiresAt: TimeInterval
+    /// When each approved key expires. Every key keeps the time it was approved for.
+    public fileprivate(set) var keyExpiries: [String: TimeInterval]
+
+    public var allowedKeys: Set<String> { Set(keyExpiries.keys) }
+    /// When the last key expires, and the grant with it.
+    public var expiresAt: TimeInterval { keyExpiries.values.max() ?? 0 }
+    public var hasMixedExpiries: Bool { Set(keyExpiries.values).count > 1 }
 }
 
 /// In-memory approvals. Not thread-safe; `AgentService` serialises access.
 public struct SessionPolicyStore {
-    public static let lifetime: TimeInterval = 2 * 60 * 60
+    public static let lifetime = GrantDuration.standard.seconds
     private var grants: [SessionGrant] = []
     private let now: () -> TimeInterval
 
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
-    /// Approving more keys for the same target, vault and operation extends the existing grant.
+    /// Approving more keys for the same target, vault and operation adds them to the existing grant.
+    /// Only the keys approved now get a new expiry; the others keep theirs.
     public mutating func add(
-        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
+        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>,
+        lifetime: TimeInterval = Self.lifetime
     ) {
         removeExpired()
-        let expiresAt = now() + Self.lifetime
+        let expiresAt = now() + lifetime
+        let expiries = Dictionary(uniqueKeysWithValues: keys.map { ($0, expiresAt) })
         if let index = grants.firstIndex(where: {
             $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
         }) {
-            grants[index].allowedKeys.formUnion(keys)
-            grants[index].expiresAt = expiresAt
+            grants[index].keyExpiries.merge(expiries) { $1 }
             return
         }
         grants.append(SessionGrant(
             id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, vaultPath: vaultPath,
-            operation: operation, allowedKeys: keys, expiresAt: expiresAt
+            operation: operation, keyExpiries: expiries
         ))
     }
 
@@ -282,7 +298,15 @@ public struct SessionPolicyStore {
         return !covering.isEmpty && keys.isSubset(of: covering.reduce(into: Set()) { $0.formUnion($1.allowedKeys) })
     }
 
-    public var active: [SessionGrant] { grants.filter { $0.expiresAt > now() } }
+    /// The grants that still cover something, with only the keys that have not expired.
+    public var active: [SessionGrant] {
+        let now = now()
+        return grants.compactMap { grant in
+            var grant = grant
+            grant.keyExpiries = grant.keyExpiries.filter { $0.value > now }
+            return grant.keyExpiries.isEmpty ? nil : grant
+        }
+    }
 
     public mutating func removeExpired() { grants = active }
 

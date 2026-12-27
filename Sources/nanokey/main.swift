@@ -7,7 +7,7 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 
   nanokey status
   nanokey init | import
-  nanokey config (--vault-dir <目录> | --clear-vault-dir)
+  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h>] [--default-scope <once|session>]
   nanokey list
   nanokey keys (--file <保险库> | -p <项目> -e <环境>)
   nanokey set  (--file <保险库> | -p <项目> -e <环境>) [--scope <范围>] [--reason <用途>] <键名>
@@ -27,12 +27,13 @@ AI agent 调用规范（你组装请求，人只把关）：
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
      nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --scope session --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
-3. --scope 只是预选，由人决定；选够用的最小范围，后三档有效 2 小时，只免弹已批准的变量，读写分开授权：
+3. --scope 只是预选，由人决定；选够用的最小范围，后三档默认有效 2 小时，只免弹已批准的变量，读写分开授权：
      once     偶尔用一次
-     session  本会话要反复用（不写 --scope 时预选它）
+     session  本会话要反复用（不写 --scope 时默认预选它）
      project  同一项目的多个会话都要用
      host     整个应用的所有会话都要用，极少需要
-   生产环境总是预选 once，且不能选 host。--reason 最长 120 字符，不要写入秘密。
+   授权时长和默认预选范围是用户的偏好，见 nanokey status，不要代为修改。
+   生产环境总是预选 once，不能选 host，最长 2 小时。--reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
 5. 等人把关。没有可用授权时，run 和更新已有保险库的 set 会弹窗，等用户用 Touch ID 确认，最长 120 秒；
    调用超时至少留 130 秒，另加命令自身的耗时。
@@ -244,27 +245,56 @@ func run(_ options: inout Options, command: [String]?) throws {
     throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
 }
 
+/// Says so when production grants are shorter than the preference.
+func productionNote(_ config: NanoKeyConfig) -> String {
+    let limit = config.grantDuration.limited(for: .prod)
+    return limit == config.grantDuration ? "" : "；生产环境最长 \(limit.title)"
+}
+
 func configure(_ options: inout Options) throws {
     let directory = try options.value("--vault-dir")
-    guard options.flag("--clear-vault-dir") != (directory != nil) else {
-        throw UsageError(message: "config 需要 --vault-dir 或 --clear-vault-dir 之一")
+    let duration = try options.value("--grant-ttl").map { name in
+        guard let duration = GrantDuration(shortName: name) else {
+            throw UsageError(message: "--grant-ttl 只能是 30m、2h 或 8h")
+        }
+        return duration
     }
+    let scope = try options.value("--default-scope").map { name in
+        guard let scope = GrantScope(rawValue: name), NanoKeyConfig.selectableScopes.contains(scope) else {
+            throw UsageError(message: "--default-scope 只能是 once 或 session")
+        }
+        return scope
+    }
+    let clearsDirectory = options.flag("--clear-vault-dir")
     try options.finish()
-    if let saved = try KeyStore.standard.setDefaultVaultDirectory(directory) {
-        print("默认保险库目录：\(DisplayText.plain(saved))")
-    } else {
-        print("已清除默认保险库目录")
+    guard directory == nil || !clearsDirectory else {
+        throw UsageError(message: "--vault-dir 和 --clear-vault-dir 不能同时使用")
     }
+    guard directory != nil || clearsDirectory || duration != nil || scope != nil else {
+        throw UsageError(message: "config 至少需要一个设置项")
+    }
+    let saved = try KeyStore.standard.updateConfig {
+        if let directory { $0.defaultVaultDir = try KeyStore.existingDirectory(directory) }
+        if clearsDirectory { $0.defaultVaultDir = nil }
+        if let duration { $0.grantDurationSeconds = duration.rawValue }
+        if let scope { $0.defaultScope = scope }
+    }
+    if directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
+    if clearsDirectory { print("已清除默认保险库目录") }
+    if duration != nil { print("免弹授权时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(productionNote(saved))") }
+    if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，生产环境仍预选仅本次") }
 }
 
 func showStatus() throws {
     guard case .status(let status) = try ask(.status) else { throw NanoKeyError("响应异常") }
-    let directory = try KeyStore.standard.loadConfig().defaultVaultDir
+    let config = try KeyStore.standard.loadConfig()
     print("状态：\(status.headline)")
     if let recipient = status.recipient { print("公钥：\(recipient)") }
-    if let directory { print("默认保险库目录：\(DisplayText.plain(directory))") }
+    if let directory = config.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(directory))") }
+    print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(productionNote(config))")
+    print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
-        print("  \(grant.id)  \(grant.summary(defaultDirectory: directory)) · PID \(grant.ownerPID)")
+        print("  \(grant.id)  \(grant.summary(defaultDirectory: config.defaultVaultDir)) · PID \(grant.ownerPID)")
     }
 }
 

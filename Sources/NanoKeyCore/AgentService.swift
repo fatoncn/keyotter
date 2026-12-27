@@ -79,7 +79,8 @@ public final class AgentService: @unchecked Sendable {
             let grants = policy.active.map {
                 AgentStatus.Grant(
                     id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: $0.target.owner.pid, vaultPath: $0.vaultPath,
-                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now))
+                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now)),
+                    hasMixedExpiries: $0.hasMixedExpiries
                 )
             }
             let state: AgentStatus.State = sealed == nil ? .uninitialized : (unlockedKey == nil ? .locked : .unlocked)
@@ -87,8 +88,13 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    /// An unreadable configuration only costs the short names in the interface.
-    public var defaultVaultDirectory: String? { try? store.loadConfig().defaultVaultDir }
+    /// Read afresh every time, because the CLI may change it. An unreadable file means defaults.
+    public var config: NanoKeyConfig { (try? store.loadConfig()) ?? NanoKeyConfig() }
+
+    public func updateConfig(_ change: (inout NanoKeyConfig) throws -> Void) throws {
+        try store.updateConfig(change)
+        onChange?()
+    }
 
     public func initialize(with secret: SecretBuffer) throws {
         try store.create(secret: secret, sealer: sealer, sops: sops)
@@ -222,11 +228,13 @@ public final class AgentService: @unchecked Sendable {
         guard path.hasPrefix("/"), !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
               executable.isCurrent
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
+        let config = config
         let request = ApprovalRequest(
             operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + command.dropFirst(),
             typedName: typed == path ? nil : typed,
             resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
-            chain: chain, hints: hints, defaultVaultDirectory: defaultVaultDirectory
+            chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
+            grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
         return try withApprovedKey(request, fd: fd) { secret in
             var result: [String: String] = [:]
@@ -244,9 +252,11 @@ public final class AgentService: @unchecked Sendable {
         let vault = try VaultFile(path: file)
         let path = vault.path
         let chain = try callerChain(peer)
+        let config = config
         let request = ApprovalRequest(
             operation: .write, vaults: [VaultSummary(path: path, keys: [key])], tier: vault.tier, command: chain[0].argv,
-            chain: chain, hints: hints, defaultVaultDirectory: defaultVaultDirectory
+            chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
+            grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
         try withApprovedKey(request, fd: fd) { secret in
             // Read again under the lock: another write may have finished while this one was waiting.
@@ -336,7 +346,7 @@ public final class AgentService: @unchecked Sendable {
                 for vault in request.vaults {
                     policy.add(
                         target, label: request.caller.label(for: target), vaultPath: vault.path,
-                        operation: request.operation, keys: Set(vault.keys)
+                        operation: request.operation, keys: Set(vault.keys), lifetime: request.grantDuration.seconds
                     )
                 }
                 if unlockedKey == nil { unlockedKey = try secret.copy() }

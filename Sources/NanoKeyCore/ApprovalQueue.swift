@@ -22,12 +22,18 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let caller: CallerContext
     public let hints: RequestHints
     public let defaultVaultDirectory: String?
+    /// How long the grant lasts, limited for production and fixed when the request arrives so that the user gets what the window says.
+    public let grantDuration: GrantDuration
+    /// Preselected when the caller does not ask for a scope.
+    public let defaultScope: GrantScope
     public let home: String
 
     init(
         operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
-        hints: RequestHints = RequestHints(), defaultVaultDirectory: String? = nil, home: String = userHomeDirectory()
+        hints: RequestHints = RequestHints(), defaultVaultDirectory: String? = nil,
+        grantDuration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope,
+        home: String = userHomeDirectory()
     ) {
         self.operation = operation
         self.vaults = vaults
@@ -40,6 +46,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
         caller = CallerContext(chain: chain, home: home)
         self.hints = hints
         self.defaultVaultDirectory = defaultVaultDirectory
+        self.grantDuration = grantDuration.limited(for: tier)
+        self.defaultScope = defaultScope
         self.home = home
     }
 
@@ -48,11 +56,12 @@ public struct ApprovalRequest: Identifiable, Sendable {
         scope == .once || (caller.target(for: scope) != nil && !(scope == .host && tier == .prod))
     }
 
-    /// The preselected scope: what the caller asked for, or the nearest narrower one that is available.
+    /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
     /// Production always starts at a one-time approval.
     public var initialScope: GrantScope {
         guard tier != .prod else { return .once }
-        let wanted = GrantScope.allCases.prefix { $0 != (hints.scope ?? .session) } + [hints.scope ?? .session]
+        let preferred = hints.scope ?? defaultScope
+        let wanted = GrantScope.allCases.prefix { $0 != preferred } + [preferred]
         return wanted.last(where: allows) ?? .once
     }
 }

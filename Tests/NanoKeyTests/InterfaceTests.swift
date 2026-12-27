@@ -62,29 +62,125 @@ final class InterfaceTests: XCTestCase {
         XCTAssertEqual(size.width, 470)
         XCTAssertLessThan(size.height, 800)
     }
+}
 
-    func testMenuSaysWhatIsProtected() {
-        let menu = NSMenu()
-        let titles = { (status: AgentStatus) in
-            AppDelegate().fill(menu, for: status, defaultDirectory: userHomeDirectory() + "/vaults")
-            return menu.items.filter { !$0.isSeparatorItem }.map(\.title)
-        }
-        XCTAssertEqual(
-            titles(AgentStatus(state: .uninitialized, recipient: nil, grants: [])),
-            ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…", "退出 NanoKey"]
-        )
-        XCTAssertEqual(
-            titles(AgentStatus(state: .locked, recipient: "age1", grants: [])),
-            ["受保护中 · 无活动免弹授权", "默认密钥库：~/vaults", "退出 NanoKey"]
-        )
-        let grant = AgentStatus.Grant(
-            id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, vaultPath: userHomeDirectory() + "/vaults/web/dev.yaml",
-            operation: .read, keys: ["A", "B", "C", "D"], secondsLeft: 600
-        )
-        XCTAssertEqual(titles(AgentStatus(state: .unlocked, recipient: "age1", grants: [grant])), [
-            "活动免弹授权：1 条（锁屏即清）", "默认密钥库：~/vaults", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟",
-            "收回全部免弹授权（清内存）", "退出 NanoKey"
+/// Builds the menu and performs its items without a menu bar, a login item, a panel or the user's clipboard.
+@MainActor
+final class MenuTests: XCTestCase {
+    private let menu = NSMenu()
+    private let grant = AgentStatus.Grant(
+        id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, vaultPath: "/Users/demo/vaults/web/dev.yaml",
+        operation: .read, keys: ["A", "B", "C", "D"], secondsLeft: 600
+    )
+
+    private func fill(
+        _ state: AgentStatus.State = .locked, grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
+        startsAtLogin: Bool = false, delegate: AppDelegate? = nil
+    ) {
+        let status = AgentStatus(state: state, recipient: state == .uninitialized ? nil : "age1demo", grants: grants)
+        (delegate ?? AppDelegate()).fill(menu, for: status, config: config, startsAtLogin: startsAtLogin, version: "NanoKey v9.9.9")
+    }
+
+    private func titles(_ menu: NSMenu) -> [String] { menu.items.filter { !$0.isSeparatorItem }.map(\.title) }
+
+    private func item(_ title: String, in menu: NSMenu? = nil) throws -> NSMenuItem {
+        try XCTUnwrap((menu ?? self.menu).items.first { $0.title.hasPrefix(title) }, title)
+    }
+
+    private func submenu(_ title: String) throws -> NSMenu { try XCTUnwrap(item(title).submenu) }
+
+    private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
+
+    private let preferences = ["默认密钥库：未设置", "免弹授权时长", "默认预选范围", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"]
+
+    func testStructureInEveryState() throws {
+        fill(.uninitialized)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…"] + preferences)
+        fill(.locked)
+        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "复制公钥（age1…）"] + preferences)
+
+        var config = NanoKeyConfig()
+        config.defaultVaultDir = "/Users/demo/vaults"
+        fill(.unlocked, grants: [grant], config: config)
+        XCTAssertEqual(Array(titles(menu).prefix(5)), [
+            "免弹授权中（1 条）", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟", "收回全部免弹授权（清内存）",
+            "复制公钥（age1…）", "默认密钥库：\(DisplayText.path("/Users/demo/vaults"))"
         ])
-        XCTAssertEqual(menu.items.first { $0.title.hasPrefix("收回") }?.keyEquivalent, "l")
+        XCTAssertEqual(try item("收回").keyEquivalent, "l")
+        XCTAssertEqual(try item("退出").keyEquivalent, "q")
+        XCTAssertFalse(try item("NanoKey v").isEnabled)
+        for (previous, next) in zip(menu.items, menu.items.dropFirst()) {
+            XCTAssertFalse(previous.isSeparatorItem && next.isSeparatorItem, "no doubled separators")
+        }
+    }
+
+    func testVaultDirectoryItems() throws {
+        fill()
+        var vaults = try submenu("默认密钥库")
+        XCTAssertEqual(titles(vaults), ["选择默认密钥库目录…", "在访达中打开", "清除默认目录"])
+        XCTAssertFalse(vaults.autoenablesItems, "AppKit would enable every item again")
+        XCTAssertEqual(vaults.items.map(\.isEnabled), [true, false, false])
+        var config = NanoKeyConfig()
+        config.defaultVaultDir = "/Users/demo/vaults"
+        fill(config: config)
+        vaults = try submenu("默认密钥库")
+        XCTAssertEqual(vaults.items.map(\.isEnabled), [true, true, true])
+    }
+
+    func testCheckmarks() throws {
+        fill()
+        XCTAssertEqual(titles(try submenu("免弹授权时长")), ["30 分钟", "2 小时（默认）", "8 小时", "生产环境最长 2 小时"])
+        XCTAssertFalse(try item("生产环境", in: submenu("免弹授权时长")).isEnabled)
+        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["2 小时（默认）"])
+        XCTAssertEqual(titles(try submenu("默认预选范围")), ["仅本次", "当前会话（默认）", "生产环境始终预选仅本次"])
+        XCTAssertEqual(checked(try submenu("默认预选范围")), ["当前会话（默认）"])
+        XCTAssertFalse(try item("生产环境", in: submenu("默认预选范围")).isEnabled)
+        XCTAssertEqual(try item("登录时自动启动").state, .off)
+
+        var config = NanoKeyConfig()
+        (config.grantDurationSeconds, config.defaultScope) = (28800, .once)
+        fill(config: config, startsAtLogin: true)
+        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["8 小时"])
+        XCTAssertEqual(checked(try submenu("默认预选范围")), ["仅本次"])
+        XCTAssertEqual(try item("登录时自动启动").state, .on)
+    }
+
+    func testItemsDoWhatTheySay() throws {
+        var template = Array("/private/tmp/nk-XXXXXX".utf8CString)
+        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let store = KeyStore(directory: directory)
+        try store.updateConfig { $0.defaultVaultDir = directory }
+        let service = AgentService(store: store, sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false })
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+        let perform = { (item: NSMenuItem) in
+            _ = (item.target as? NSObject)?.perform(try XCTUnwrap(item.action), with: item)
+            self.fill(config: service.config, delegate: delegate)
+        }
+        fill(config: service.config, delegate: delegate)
+
+        try perform(item("复制公钥"))
+        XCTAssertEqual(pasteboard.string(forType: .string), "age1demo")
+
+        try perform(item("30 分钟", in: submenu("免弹授权时长")))
+        XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
+        XCTAssertEqual(checked(try submenu("免弹授权时长")), ["30 分钟"])
+        try perform(item("仅本次", in: submenu("默认预选范围")))
+        XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
+        XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory, "other preferences stay")
+        try perform(item("清除", in: submenu("默认密钥库")))
+        XCTAssertNil(try store.loadConfig().defaultVaultDir)
+        XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
+    }
+
+    func testVersionTitle() {
+        XCTAssertEqual(AppDelegate.versionTitle(["CFBundleShortVersionString": "0.3.0"]), "NanoKey v0.3.0")
+        XCTAssertEqual(
+            AppDelegate.versionTitle(["CFBundleShortVersionString": "0.3.0", "NanoKeyDisplayVersion": "0.3.0-beta.1"]),
+            "NanoKey v0.3.0-beta.1"
+        )
+        for info in [nil, [:]] as [[String: Any]?] { XCTAssertEqual(AppDelegate.versionTitle(info), "NanoKey 开发版") }
     }
 }
