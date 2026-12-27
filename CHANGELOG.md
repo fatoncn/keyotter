@@ -4,6 +4,19 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.4.2] - 2026-12-27
+
+### 新增
+
+- **新版本提醒**：GitHub Release 有新的正式版时，在屏幕右上角提醒，每 30 天最多一次。可以选「前往下载」打开发布页，或选「稍后」关闭；不会自动下载或安装。
+  - App 启动约 10 秒后检查一次，之后每 24 小时一次；距上次提醒不满 30 天时不联网。
+  - 提醒不抢键盘焦点，也不影响审批弹窗、快速填密和锁屏时清除授权。正在审批、快速填密或初始化时不提醒，留到下次检查。
+  - 离线、限流或请求失败时没有任何提示，也不占用这 30 天。
+
+### 变更
+
+- 在此之前 NanoKey 不发起任何网络请求；现在 App 会为检查新版本匿名读取 GitHub 的公开接口，只附带 NanoKey 的版本号。命令行工具仍不联网。
+
 ## [0.4.1] - 2026-12-27
 
 只有一个密钥库和一把主密钥时，用法不变。
@@ -112,6 +125,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.4.2]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.2
 [0.4.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.3.0

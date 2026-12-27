@@ -11,8 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pasteboard: NSPasteboard
     private let hotKey: HotKeyManager
     private var directoryPanel: NSOpenPanel?
-    private lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
-    private lazy var quickFill = QuickFillController(service: service, clipboard: clipboard)
+    lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
+    lazy var quickFill = QuickFillController(service: service, clipboard: clipboard)
+    private lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
+        self?.isBusy ?? true
+    }
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -45,11 +48,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeLockEvents()
         hotKey.onPress = { [weak self] in self?.quickFill.toggle() }
         applyHotKeyPreference()
+        updateReminder.start()
+    }
+
+    /// Whether an approval request, quick fill, a setup window or another dialog is waiting for the user.
+    var isBusy: Bool {
+        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || directoryPanel != nil
+            || NSApplication.shared.modalWindow != nil
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         hotKey.setEnabled(false)
         guard service != nil else { return }
+        updateReminder.stop()
         quickFill.close()
         service.stop()  // locks, which also clears the clipboard
     }

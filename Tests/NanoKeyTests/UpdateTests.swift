@@ -1,0 +1,356 @@
+import AppKit
+import XCTest
+@testable import NanoKeyApp
+@testable import NanoKeyCore
+
+private let page = "https://github.com/fatoncn/nanokey/releases/tag/"
+
+private func payload(_ tag: String = "v0.5.0", url: String? = nil, draft: Bool = false, prerelease: Bool = false) -> Data {
+    Data(#"{"tag_name":"\#(tag)","html_url":"\#(url ?? page + tag)","draft":\#(draft),"prerelease":\#(prerelease)}"#.utf8)
+}
+
+private func answer(_ status: Int, _ body: Data = payload()) -> UpdateChecker.Transport {
+    { request in (body, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!) }
+}
+
+/// Never reaches the preferences system.
+private final class MemoryDefaults: UserDefaults {
+    var stored: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { stored[key] }
+    override func set(_ value: Any?, forKey key: String) { stored[key] = value }
+    override func set(_ value: Double, forKey key: String) { stored[key] = value }
+}
+
+final class UpdateCheckerTests: XCTestCase {
+    private let current = SemVer("0.4.2")!
+    private let day: TimeInterval = 24 * 3600
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testVersionsAreThreePlainNumbers() throws {
+        XCTAssertEqual(SemVer("v0.4.2"), current)
+        XCTAssertEqual(current.description, "0.4.2")
+        XCTAssertEqual(SemVer("0.0.0")?.description, "0.0.0")
+        let ascending = try ["0.0.9", "0.4.2", "0.4.3", "0.4.10", "0.10.0", "1.0.0", "10.0.0"].map { try XCTUnwrap(SemVer($0)) }
+        for (lower, higher) in zip(ascending, ascending.dropFirst()) {
+            XCTAssertLessThan(lower, higher)
+            XCTAssertFalse(higher < lower)
+        }
+        XCTAssertFalse(current < current)
+        for text in [
+            "", "v", "0.5", "0.5.0.1", "vv0.5.0", "V0.5.0", "0.5.", ".5.0", "0..5", "-1.5.0", "+0.5.0", "0.5.0-beta.1", "0.5.0-rc1", "0.5.0+7",
+            "01.5.0", "0.05.0", "0.5.00", " 0.5.0", "0.5.0\n", "0.５.0", "0.5.99999999999999999999"
+        ] {
+            XCTAssertNil(SemVer(text), text)
+        }
+    }
+
+    func testCurrentVersion() {
+        let version = { UpdateChecker.currentVersion($0)?.description }
+        XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2"]), "0.4.2")
+        XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2", "NanoKeyDisplayVersion": "0.4.2-beta.1"]), "0.4.2")
+        for info in [nil, [:], ["CFBundleShortVersionString": "dev"], ["CFBundleShortVersionString": 4]] as [[String: Any]?] {
+            XCTAssertNil(version(info))
+        }
+    }
+
+    func testOnlyNewerOfficialReleasesCount() throws {
+        let found = { (data: Data) in UpdateChecker.update(in: data, from: self.current) }
+        for tag in ["v0.4.3", "0.5.0", "v1.0.0"] {
+            let update = try XCTUnwrap(found(payload(tag)))
+            XCTAssertEqual(update.version, SemVer(tag))
+            XCTAssertEqual(update.url.absoluteString, page + tag)
+        }
+        for tag in ["v0.4.2", "v0.4.1", "v0.5.0-beta.1", "v0.5.0+7", "v0.05.0", "latest"] { XCTAssertNil(found(payload(tag)), tag) }
+        XCTAssertNil(found(payload(draft: true)))
+        XCTAssertNil(found(payload(prerelease: true)))
+        for body in ["", "[]", "not json", #"{"message":"Not Found"}"#, #"{"tag_name":"v0.5.0","html_url":"\#(page)v0.5.0"}"#] {
+            XCTAssertNil(found(Data(body.utf8)), body)
+        }
+    }
+
+    func testOnlyThePageOfTheTagIsOpened() {
+        for url in [
+            "http://github.com/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://example.com/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://github.com.example.com/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://github.com@example.com/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://user@github.com/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://github.com:8443/fatoncn/nanokey/releases/tag/v0.5.0",
+            "https://github.com/fatoncn/nanokey-fork/releases/tag/v0.5.0",
+            "https://github.com/someone/nanokey/releases/tag/v0.5.0",
+            "https://github.com/fatoncn/nanokey/issues/1", "https://github.com/fatoncn/nanokey/releases", page,
+            page + "v0.6.0", page + "v0.5.0/", page + "v0.5.0/extra", page + "../v0.5.0", page + "v0.5.0?x=1", page + "v0.5.0#x",
+            "file:///Applications", ""
+        ] {
+            XCTAssertNil(UpdateChecker.update(in: payload(url: url), from: current), url)
+        }
+    }
+
+    func testRemindsAtMostEveryThirtyDays() {
+        let defaults = MemoryDefaults()
+        let isDue = { UpdateChecker.isDue(at: self.start + $0 * self.day, defaults: defaults) }
+        XCTAssertTrue(isDue(0))
+        XCTAssertTrue(defaults.stored.isEmpty, "asking alone records nothing")
+        UpdateChecker.recordPrompt(at: start, defaults: defaults)
+        XCTAssertEqual(defaults.stored as? [String: Double], ["NanoKeyLastUpdatePromptAt": 1_800_000_000])
+        XCTAssertFalse(isDue(0))
+        XCTAssertFalse(isDue(29.99))
+        XCTAssertTrue(isDue(30))
+        for broken in ["text", 0, -5, Double.nan, Double.infinity] as [Any] {
+            defaults.stored[UpdateChecker.lastPromptKey] = broken
+            XCTAssertTrue(isDue(0), "\(broken)")
+        }
+    }
+
+    func testSettingTheClockBackStartsTheThirtyDaysAgain() {
+        for lead: Double in [1.0 / 24, 5 * 365] {
+            let defaults = MemoryDefaults()
+            UpdateChecker.recordPrompt(at: start + lead * day, defaults: defaults)
+            XCTAssertFalse(UpdateChecker.isDue(at: start, defaults: defaults))
+            XCTAssertEqual(defaults.stored[UpdateChecker.lastPromptKey] as? Double, start.timeIntervalSince1970)
+            XCTAssertFalse(UpdateChecker.isDue(at: start + 29.99 * day, defaults: defaults))
+            XCTAssertTrue(UpdateChecker.isDue(at: start + 30 * day, defaults: defaults))
+        }
+    }
+
+    func testRequestCarriesNoCredentials() {
+        let request = UpdateChecker.request(from: current)
+        XCTAssertEqual(request.url?.absoluteString, "https://api.github.com/repos/fatoncn/nanokey/releases/latest")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertEqual(request.timeoutInterval, 10)
+        XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(request.allHTTPHeaderFields, ["Accept": "application/vnd.github+json", "User-Agent": "NanoKey/0.4.2"])
+    }
+}
+
+/// The panel is built but never put on the screen.
+@MainActor
+final class UpdateReminderTests: XCTestCase {
+    private let defaults = MemoryDefaults()
+    private var now = Date(timeIntervalSince1970: 1_800_000_000)
+    private var presented: [NSPanel] = []
+    private var opened: [URL] = []
+    private var isBusy = false
+
+    private func environment(_ transport: @escaping UpdateChecker.Transport) -> UpdateEnvironment {
+        UpdateEnvironment(
+            defaults: defaults, now: { self.now }, sleep: { _ in throw CancellationError() }, transport: transport,
+            present: {
+                XCTAssertNotNil(self.defaults.stored[UpdateChecker.lastPromptKey], "recorded before it is shown")
+                self.presented.append($0)
+            },
+            open: { self.opened.append($0) }
+        )
+    }
+
+    private func reminder(_ version: String? = "0.4.2", _ transport: @escaping UpdateChecker.Transport = answer(200)) -> UpdateReminder {
+        UpdateReminder(current: version.flatMap(SemVer.init), environment: environment(transport)) { self.isBusy }
+    }
+
+    func testShowsOncePerThirtyDays() async throws {
+        let requests = Recorder<URLRequest>()
+        let reminder = reminder("0.4.2") { request in
+            requests.append(request)
+            return try await answer(200)(request)
+        }
+        await reminder.check()
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(defaults.stored[UpdateChecker.lastPromptKey] as? Double, now.timeIntervalSince1970)
+        now += UpdateChecker.promptInterval
+        await reminder.check()
+        XCTAssertEqual(presented.count, 1, "the first one still waits for an answer")
+        XCTAssertEqual(requests.values.count, 1)
+
+        try XCTUnwrap(reminder.panel).laterButton.performClick(nil)
+        XCTAssertNil(reminder.panel)
+        XCTAssertEqual(opened, [])
+        await reminder.check()
+        XCTAssertEqual(presented.count, 2)
+        try XCTUnwrap(reminder.panel).downloadButton.performClick(nil)
+        XCTAssertNil(reminder.panel)
+        XCTAssertEqual(opened.map(\.absoluteString), [page + "v0.5.0"])
+
+        now += UpdateChecker.promptInterval - 1
+        await reminder.check()
+        XCTAssertEqual(presented.count, 2)
+        XCTAssertEqual(requests.values.count, 2, "no request before the 30 days are over")
+    }
+
+    func testFailuresAreSilentAndCostNothing() async {
+        for status in [301, 304, 403, 404, 429, 500] { await reminder("0.4.2", answer(status)).check() }
+        for code in [URLError.notConnectedToInternet, .timedOut, .cannotFindHost] {
+            await reminder("0.4.2") { _ in throw URLError(code) }.check()
+        }
+        await reminder("0.4.2") { (payload(), URLResponse(url: $0.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)) }.check()
+        await reminder("0.4.2", answer(200, Data("<html>".utf8))).check()
+        await reminder("0.5.0").check()
+        await reminder(nil).check()
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertTrue(defaults.stored.isEmpty)
+        await reminder().check()
+        XCTAssertEqual(presented.count, 1, "the next check still may remind")
+    }
+
+    func testGivesWayToAnythingThatStartedDuringTheRequest() async {
+        let reminder = reminder("0.4.2") { request in
+            await MainActor.run { self.isBusy = true }
+            return try await answer(200)(request)
+        }
+        await reminder.check()
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertTrue(defaults.stored.isEmpty)
+    }
+
+    func testChecksAfterTenSecondsAndThenDaily() async {
+        var delays: [Duration] = []
+        let requests = Recorder<URLRequest>()
+        let finished = expectation(description: "third delay")
+        var environment = environment { request in
+            requests.append(request)
+            throw URLError(.timedOut)
+        }
+        environment.sleep = {
+            delays.append($0)
+            if delays.count == 3 {
+                finished.fulfill()
+                throw CancellationError()
+            }
+        }
+        let reminder = UpdateReminder(current: SemVer("0.4.2"), environment: environment) { false }
+        reminder.start()
+        reminder.start()
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertEqual(delays, [.seconds(10), .seconds(86_400), .seconds(86_400)])
+        XCTAssertEqual(requests.values.count, 2)
+        reminder.stop()
+    }
+
+    func testPanelStaysOutOfTheWay() async throws {
+        let reminder = reminder()
+        await reminder.check()
+        let panel = try XCTUnwrap(reminder.panel)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertTrue(panel.styleMask.isSuperset(of: [.closable, .nonactivatingPanel]))
+        XCTAssertLessThan(panel.level.rawValue, NSWindow.Level.modalPanel.rawValue, "approval requests stay above it")
+        XCTAssertTrue(panel.downloadButton.acceptsFirstMouse(for: nil))
+        let size = try XCTUnwrap(panel.contentView).fittingSize
+        XCTAssertLessThan(size.width, 380)
+        XCTAssertLessThan(size.height, 150)
+        panel.close()
+        XCTAssertNil(reminder.panel, "the close button is the same as 稍后")
+        await reminder.check()
+        XCTAssertEqual(presented.count, 1)
+    }
+
+    // MARK: Next to the rest of the app
+
+    private func approve(_ service: AgentService, whilePending: @escaping @MainActor (UUID) -> Void) async -> Result<String, Error> {
+        let request = ApprovalRequest(
+            operation: .read, vaults: [.init(path: "/v", keys: ["A"])], tier: .general, command: ["/x"], chain: [processNode(9, 8, "/x")]
+        )
+        // Through the main queue, as `ApprovalWindow` does it.
+        service.approvals.onPresent = { shown in
+            guard let shown else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { whilePending(shown.id) } }
+        }
+        return await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                continuation.resume(returning: Result {
+                    try service.approvals.perform(
+                        request, timeout: 5, isAbandoned: { false }, shortcut: { nil }, authorize: { _, _ in "ok" }
+                    )
+                })
+            }
+        }
+    }
+
+    private func makeService() -> AgentService {
+        AgentService(store: KeyStore(directory: "/nonexistent"), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false })
+    }
+
+    func testApprovalsAndLockingWorkWhileItWaits() async throws {
+        let service = makeService()
+        let reminder = reminder()
+        await reminder.check()
+        XCTAssertNotNil(reminder.panel)
+
+        let approved = await approve(service) { service.approvals.decide($0, .once) }
+        XCTAssertEqual(try approved.get(), "ok")
+
+        let locks = Recorder<Bool>()
+        service.onLock = { locks.append(true) }
+        let generation = service.currentLockGeneration
+        let locked = await approve(service) { _ in service.lockNow() }
+        XCTAssertThrowsError(try locked.get()) { XCTAssertTrue($0.localizedDescription.contains("锁定")) }
+        XCTAssertEqual(service.currentLockGeneration, generation + 1)
+        XCTAssertEqual(locks.values, [true])
+        XCTAssertNotNil(reminder.panel, "still waiting for its own answer")
+    }
+
+    func testAppIsBusyWhileAnythingIsOpen() async throws {
+        let service = makeService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+        let clipboard = SecureClipboard(pasteboard: pasteboard)
+        delegate.quickFill = QuickFillController(
+            service: service, clipboard: clipboard, environment: FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in })
+        )
+        let reminder = UpdateReminder(current: SemVer("0.4.2"), environment: environment(answer(200))) { delegate.isBusy }
+        let assertGivesWay = { (what: String) in
+            XCTAssertTrue(delegate.isBusy, what)
+            await reminder.check()
+            XCTAssertTrue(self.presented.isEmpty, what)
+            XCTAssertTrue(self.defaults.stored.isEmpty, what)
+        }
+        XCTAssertFalse(delegate.isBusy)
+
+        let checked = expectation(description: "checked during an approval")
+        _ = await approve(service) { id in
+            Task {
+                await assertGivesWay("approval")
+                service.approvals.decide(id, .deny)
+                checked.fulfill()
+            }
+        }
+        await fulfillment(of: [checked], timeout: 5)
+        XCTAssertFalse(delegate.isBusy)
+
+        delegate.quickFill.show()
+        await assertGivesWay("quick fill")
+        delegate.quickFill.close()
+        XCTAssertFalse(delegate.isBusy)
+
+        var setup: NSWindow?
+        delegate.setupWindow.present = { setup = $0 }
+        delegate.setupWindow.show(.importCode)
+        await assertGivesWay("setup")
+        try XCTUnwrap(setup).close()
+        XCTAssertFalse(delegate.isBusy)
+
+        await reminder.check()
+        XCTAssertEqual(presented.count, 1)
+    }
+
+    func testQuickFillOpensWhileItWaits() async {
+        let service = makeService()
+        let reminder = reminder()
+        await reminder.check()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        var shown = 0
+        let quickFill = QuickFillController(
+            service: service, clipboard: SecureClipboard(pasteboard: pasteboard),
+            environment: FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in shown += 1 })
+        )
+        quickFill.toggle()
+        XCTAssertEqual(shown, 1)
+        XCTAssertTrue(quickFill.isActive)
+        XCTAssertNotNil(reminder.panel)
+        quickFill.toggle()
+        XCTAssertFalse(quickFill.isActive)
+    }
+}

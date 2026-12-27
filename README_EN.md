@@ -80,7 +80,7 @@ ditto dist/NanoKey.app /Applications/NanoKey.app
 open /Applications/NanoKey.app
 ```
 
-Then create the link from step 3 above. To upgrade, quit the app, delete the old `/Applications/NanoKey.app`, put the new one in place and reopen it.
+Then create the link from step 3 above. To upgrade, quit the app, delete the old `/Applications/NanoKey.app`, put the new one in place and reopen it. When a new stable release is out, NanoKey says so in the top right corner of the screen, at most once every 30 days. It never downloads or installs anything by itself.
 
 ### First use
 
@@ -261,7 +261,9 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 ## Privacy & Uninstalling
 
-No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
+No telemetry, analytics or crash reporting. The only network request is the update check: about 10 seconds after launch and every 24 hours from then on, the app anonymously reads the latest release of this repository from GitHub, sending nothing but its own version number. It makes no request within 30 days of the last reminder, and says nothing when offline, rate-limited or unsuccessful. The command-line tool never goes online.
+
+Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values. The time of the last update reminder is kept as `NanoKeyLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.nanokey`).
 
 **Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
 
@@ -269,6 +271,7 @@ No telemetry, analytics or crash reporting, and NanoKey itself makes no network 
 rm -rf /Applications/NanoKey.app
 rm -f ~/.local/bin/nanokey
 rm -rf ~/Library/Application\ Support/NanoKey
+defaults delete com.fatoncn.nanokey 2>/dev/null
 ```
 
 ## License

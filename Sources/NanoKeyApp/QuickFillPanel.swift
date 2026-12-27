@@ -29,6 +29,7 @@ struct FillEnvironment {
             event?.post(tap: .cgAnnotatedSessionEventTap)
         }
     }
+    var present: (QuickFillPanel) -> Void = { $0.present() }
     var notify: (_ text: String, _ duration: TimeInterval) -> Void = { Toast.show($0, for: $1) }
 }
 
@@ -45,6 +46,8 @@ final class QuickFillController: NSObject, NSWindowDelegate {
     private var panel: QuickFillPanel?
     private var target: FillTarget?
     private var isFilling = false
+    /// Open, or waiting for Touch ID.
+    var isActive: Bool { panel != nil || isFilling }
 
     init(service: AgentService, clipboard: SecureClipboard, environment: FillEnvironment? = nil) {
         self.service = service
@@ -69,7 +72,7 @@ final class QuickFillController: NSObject, NSWindowDelegate {
         } else {
             load(into: model)
         }
-        panel.present()
+        environment.present(panel)
     }
 
     func close() {

@@ -8,6 +8,12 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     private let service: AgentService
     private let clipboard: SecureClipboard
     private var window: NSWindow?
+    var isOpen: Bool { window != nil }
+    /// Replaceable so that tests show nothing.
+    var present: @MainActor (NSWindow) -> Void = {
+        NSApp.activate(ignoringOtherApps: true)
+        $0.makeKeyAndOrderFront(nil)
+    }
 
     init(service: AgentService, clipboard: SecureClipboard) {
         self.service = service
@@ -29,8 +35,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         window.sharingType = .none
         window.center()
         self.window = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        present(window)
     }
 }
 
