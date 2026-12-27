@@ -1,0 +1,5 @@
+module CBSM [system] {
+    header "shim.h"
+    link "bsm"
+    export *
+}
