@@ -31,8 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        service?.stop()
-        clipboard.clearIfOwned()
+        service?.stop()  // locks, which also clears the clipboard
     }
 
     private func startService() throws {
@@ -51,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         service.onChange = { [weak self] in
             Task { @MainActor in self?.refreshIcon() }
         }
+        clipboard.clearOnLock(of: service)
         try service.start()
     }
 
@@ -124,10 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func revokeAll() { service.revoke(id: nil) }
-    @objc private func lockNow() {
-        service.lockNow()
-        clipboard.clearIfOwned()
-    }
+    @objc private func lockNow() { service.lockNow() }
 
     /// Never visible for a menu-bar app, but without it ⌘V does nothing in text fields.
     private static func editMenu() -> NSMenu {

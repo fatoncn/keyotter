@@ -24,6 +24,18 @@ final class RecoveryClipboard {
         }
     }
 
+    /// Covers every way to lock: the menu, the screen lock and `nanokey lock`. A lock on the main thread
+    /// clears at once, which matters when the app is quitting; other threads have to hop over.
+    func clearOnLock(of service: AgentService) {
+        service.onLock = { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.clearIfOwned() }
+            } else {
+                DispatchQueue.main.async { self?.clearIfOwned() }
+            }
+        }
+    }
+
     func clearIfOwned() {
         if let ownedChange, pasteboard.changeCount == ownedChange { pasteboard.clearContents() }
         ownedChange = nil
@@ -88,7 +100,7 @@ struct SetupView: View {
                 HStack { Spacer(); Button("完成") { close() } }
             } else {
                 Text(mode == .generate
-                    ? "将生成新的 age 主密钥，由本机安全隔区封存，每次使用都要通过 Touch ID 或登录密码。"
+                    ? "将生成新的 age 主密钥，由本机安全隔区封存，解封需要通过 Touch ID 或登录密码。"
                     : "粘贴 AGE-SECRET-KEY-1… 恢复码，它会由本机安全隔区封存。")
                 if mode == .importCode { SecureField("AGE-SECRET-KEY-1…", text: $input) }
                 HStack {
