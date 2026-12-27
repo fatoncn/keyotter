@@ -337,8 +337,7 @@ public final class AgentService: @unchecked Sendable {
         let chain = try callerChain(peer)
         let storesPlainText = record.event.risk == .config
         if storesPlainText, known.file?.keys.contains(key) != true {
-            try record.requireConfigAccess()
-            return try levels.saveConfig(key, value)
+            return try levels.saveConfig(key, value, log: record.requireConfigAccess)
         }
         guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)

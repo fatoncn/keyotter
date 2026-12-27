@@ -86,7 +86,11 @@ public struct AuditEvent: Codable, Equatable, Sendable {
             return text.count > limit ? text.prefix(limit) + "…" : text
         }
         let clean = { shorten($0, 1024) }
-        let list = { (texts: [String]) in texts.prefix(200).map { shorten($0, 256) } + (texts.count > 201 ? ["…+\(texts.count - 200)"] : texts.dropFirst(200).map(clean)) }
+        let list = { (texts: [String]) in
+            // One entry more is the marker of a list that was cut before.
+            let shown = texts.prefix(texts.count > 201 ? 200 : 201).map { shorten($0, 256) }
+            return shown.count < texts.count ? shown + ["…+\(texts.count - shown.count)"] : shown
+        }
         var event = self
         for field in [\AuditEvent.vault, \.duration, \.host, \.anchor, \.cwd, \.target, \.error] { event[keyPath: field] = self[keyPath: field].map(clean) }
         (event.ts, event.keys, event.chain) = (clean(ts), list(keys), list(chain))

@@ -138,8 +138,12 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     }
 
     /// The app and the CLI take turns. Locks the directory itself, so that no lock file ends up in the repository.
-    /// - Parameter finish: runs while still locked. When it fails, the file is put back as it was.
-    static func update(in directory: String, _ change: (inout RiskPolicy) throws -> Void, finish: () throws -> Void = {}) throws {
+    /// - Parameters:
+    ///   - prepare: runs when nothing but writing the file is left to go wrong, also when it would stay the same.
+    ///   - finish: runs while still locked. When it fails, the file is put back as it was.
+    static func update(
+        in directory: String, _ change: (inout RiskPolicy) throws -> Void, prepare: () throws -> Void = {}, finish: () throws -> Void = {}
+    ) throws {
         let fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw NanoKeyError.posix("打开密钥库目录") }
         defer { close(fd) }
@@ -147,7 +151,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         var (policy, file) = try load(from: directory)
         let before = policy
         try change(&policy)
-        guard policy != before else { return }
+        guard policy != before else { return try prepare() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let (data, path) = (try encoder.encode(policy) + Data("\n".utf8), directory + "/" + fileName)
@@ -155,6 +159,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         guard data.count <= maximumSize else {
             throw NanoKeyError("\(fileName) 写入后会超过 \(maximumSize / 1024) KiB，已放弃写入：\(DisplayText.plain(path))")
         }
+        try prepare()
         // Public like the names in the vaults, and Git checks files out with this mode.
         try AtomicFile.write(data, to: path, mode: file?.mode ?? 0o644, replacing: true)
         do { try finish() } catch {
@@ -233,10 +238,11 @@ public struct FileRisk: Sendable {
         return after.level(of: change.key)
     }
 
-    /// One name with two values, e.g. after merging two branches: neither may win silently.
+    /// One name with two values, e.g. after merging two branches: neither may win silently. Says where in full, because
+    /// several vault directories may hold the same relative path.
     func requireNoConflict(with keys: [String]) throws {
         if let key = keys.first(where: { configs[$0] != nil }) {
-            throw NanoKeyError("「\(DisplayText.plain(key))」既在 \(RiskPolicy.fileName) 的 configs 里，又在加密的保险库里，已停止操作，请删掉其中一个：\(DisplayText.plain(path))")
+            throw NanoKeyError("「\(DisplayText.plain(key))」既在 \(RiskPolicy.fileName) 的 configs 里，又在加密的保险库里，已停止操作，请删掉其中一个：\(DisplayText.plain(directory + "/" + path))")
         }
     }
 
@@ -291,12 +297,13 @@ public struct FileRisk: Sendable {
     }
 
     /// Stores a variable that is `config` already, or new.
-    public func saveConfig(_ key: String, _ value: String) throws {
+    /// - Parameter log: puts the write on record once it is sure to be allowed. When that fails, nothing is stored.
+    public func saveConfig(_ key: String, _ value: String, log: () throws -> Void) throws {
         try requireConfigurable()
-        try RiskPolicy.update(in: directory) { policy in
+        try RiskPolicy.update(in: directory, { policy in
             guard try !encryptedKeys().contains(key) else { throw Self.changed }
             policy.setConfig(value, for: key, in: path)
-        }
+        }, prepare: log)
     }
 
     /// Turns an encrypted variable into `config`. When `remove` cannot take it out of the vault, nothing has changed.

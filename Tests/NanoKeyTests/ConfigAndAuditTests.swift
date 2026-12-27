@@ -125,6 +125,12 @@ final class AuditLogTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(saved.keys.count, 201)
         XCTAssertEqual(saved.keys.last, "…+4800")
         XCTAssertLessThan(try Data(contentsOf: URL(fileURLWithPath: log.path)).count, AuditLog.maximumSize / 2)
+        event.keys = Array(event.keys.prefix(201))
+        let cleaned = event.cleaned()
+        XCTAssertEqual(cleaned.keys.count, 201)
+        XCTAssertEqual(Set(cleaned.keys.map(\.count)), [257], "the last one is no longer than the others")
+        XCTAssertTrue(cleaned.keys[200].hasPrefix("KEY_200_"))
+        XCTAssertEqual(saved.cleaned(), saved, "cleaning twice changes nothing")
     }
 
     func testLogCommand() throws {
@@ -337,7 +343,12 @@ final class ConfigTests: MultiKeyTestCase {
         let before = try Data(contentsOf: URL(fileURLWithPath: policyPath))
         assertRefused(try set("a.yaml", "K4", big, "--risk", "config"), "超过 1024 KiB")
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: policyPath)), before)
-        XCTAssertEqual(try log(2), ["cli write allowed config_free K4", "cli write error config_free K4"])
+        try startService()
+        assertRefused(try set("a.yaml", "K4", big, "--risk", "config"), "超过 1024 KiB")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: policyPath)), before)
+        XCTAssertEqual(try log(3), ["cli write allowed config_free K3", "cli write error none K4", "agent write error none K4"], "never called allowed")
+        XCTAssertEqual(try set("a.yaml", "K3", big).stderr, "")
+        XCTAssertEqual(try log(1), ["agent write allowed config_free K3"], "also when nothing changes")
         XCTAssertEqual(try nanokey("keys", "--file", "a.yaml").stdout, "K0 [config]\nK1 [config]\nK2 [config]\nK3 [config]\n")
     }
 
@@ -363,7 +374,7 @@ final class ConfigTests: MultiKeyTestCase {
 
     func testConcurrentProcessesLoseNothing() throws {
         try bindOnly()
-        for worker in 0..<8 { try FileRisk(path: personal + "/a.yaml", tier: .general, config: store.loadConfig()).saveConfig("K\(worker)", "v") }
+        for worker in 0..<8 { try FileRisk(path: personal + "/a.yaml", tier: .general, config: store.loadConfig()).saveConfig("K\(worker)", "v") {} }
         // Close to the limit, so that the log is rotated in the middle.
         var filler = AuditEvent(source: .app, action: .lock, chain: [])
         filler.error = String(repeating: "x", count: 1000)
@@ -429,7 +440,6 @@ final class ConfigTests: MultiKeyTestCase {
             ("link", { XCTAssertEqual(rename(log, log + ".kept"), 0); XCTAssertEqual(symlink(log + ".kept", log), 0) })
         ] {
             let before = try Data(contentsOf: URL(fileURLWithPath: log))
-            // Broken from the start, or only while the user is being asked.
             for file in ["a.yaml", "prod.yaml"] {
                 breakLog()
                 assertRefused(try read(file), "无法写入调用日志")
@@ -438,6 +448,7 @@ final class ConfigTests: MultiKeyTestCase {
             }
             XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: log)), before, "nothing made up")
         }
+        // Broken only while the user is being asked.
         for (count, file) in ["a.yaml", "prod.yaml"].enumerated() {
             service.approvals.onPresent = { [presented, approvals = service.approvals] request in
                 guard let request else { return }
@@ -754,6 +765,18 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual([prompts, unseals], [1, 1])
         service.stop()
         assertRefused(try read("a.yaml", only: "URL"), "已停止操作，请删掉其中一个")
+    }
+
+    func testAConflictSaysInWhichVaultDirectoryItIs() throws {
+        try setUpBothKeys()
+        for (directory, key) in [(personal, defaultKey), (work, workKey)] { try createVault(directory + "/svc/prod.yaml", for: key) }
+        try startService()
+        try #"{"version": 1, "configs": {"svc/prod.yaml": {"ONE": "plain"}}}"#.write(toFile: work + "/.nanokey.json", atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try service.quickFillIndex()) {
+            XCTAssertTrue($0.localizedDescription.hasSuffix("：" + self.work + "/svc/prod.yaml"), $0.localizedDescription)
+        }
+        assertRefused(try nanokey("keys", "-v", "work", "--file", "svc/prod.yaml"), work + "/svc/prod.yaml")
+        XCTAssertEqual(try nanokey("keys", "-v", "default", "--file", "svc/prod.yaml").stdout, "ONE [asset]\n")
     }
 
     // MARK: Quick fill

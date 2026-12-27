@@ -312,7 +312,7 @@ func setValue(_ options: inout Options) throws {
         _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
     } else if let masterKey {
         let wasConfig = vault.configs[key] != nil
-        try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) {
+        try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) { _ in
             if wasConfig {
                 try vault.encryptIntoNewFile(value, change, recipient: masterKey.recipient, sops: SopsAdapter())
             } else {
@@ -348,7 +348,9 @@ func setConfig(_ key: String, in vault: Vault, file: String, risk: RiskLevel?, h
     do {
         _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
     } catch let error as NanoKeyError where error == AgentClient.notRunning && !isEncrypted {
-        try recorded(.write, [key], in: vault, .config, isConfigAccess: true) { try vault.levels.saveConfig(key, value) }
+        try recorded(.write, [key], in: vault, .config, isConfigAccess: true) {
+            try vault.levels.saveConfig(key, value, log: $0.requireConfigAccess)
+        }
     }
     print("已明文写入配置 \(key)")
 }
@@ -357,17 +359,16 @@ func warnAboutHistory(_ key: String) {
     fputs("nanokey: \(key) 已改为加密存储，但旧明文仍留在 Git 历史中，如系误存真密钥请轮换并清理历史\n", stderr)
 }
 
-/// Logs what this process does without the app. `config` values are off limits when it cannot be logged.
+/// Logs what this process does without the app. With `isConfigAccess`, `body` has to log it before it takes effect.
 func recorded(
     _ action: AuditAction, _ keys: [String] = [], in vault: Vault? = nil, _ risk: RiskLevel? = nil, isConfigAccess: Bool = false,
-    _ body: () throws -> Void
+    _ body: (AuditRecord) throws -> Void
 ) throws {
     let record = AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
     (record.event.keys, record.event.risk) = (keys, risk)
     do {
         if let vault { record.event.vault = try KeyStore.standard.loadConfig().label(ofVault: vault.path) }
-        if isConfigAccess { try record.requireConfigAccess() }
-        try body()
+        try body(record)
     } catch {
         record.fail(error)
         throw error
@@ -385,7 +386,7 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?) throws {
     if !isLocal {
         _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
     } else {
-        try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) {
+        try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) { _ in
             guard let value else { return try vault.levels.apply(change) }
             let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
             try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
