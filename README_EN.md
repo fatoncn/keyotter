@@ -94,6 +94,18 @@ Then create the link from step 3 above. To upgrade, quit the app, delete the old
    nanokey run -p webapp -e dev --reason 'integration tests' -- pnpm test:integration
    ```
 
+### Quick fill
+
+To put a secret into a web page or any other app without opening a terminal:
+
+1. With the cursor in the input field, press `⌥⌘K` or choose 「快速填密…」 (quick fill) in the menu bar.
+2. An empty search field lists the 5 most recently used secrets. Type a variable or project name, such as `webapp token`, to search all vaults.
+3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID.
+
+Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches the default vault directory only.
+
+Copied secrets are marked so that clipboard managers following [nspasteboard.org](http://nspasteboard.org) do not record them, and they are not synced to other devices.
+
 ### Preferences
 
 All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone. Production grants last 2 hours at most, even when 8 hours is selected.
@@ -103,6 +115,7 @@ All of them are in the menu bar menu. Changes apply to new requests at once and 
 | 默认密钥库 (default vault directory) | Choose, show in Finder, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
 | 免弹授权时长 (grant duration) | 30 minutes, 2 hours (default), 8 hours | `nanokey config --grant-ttl <30m\|2h\|8h>` |
 | 默认预选范围 (preselected scope) | Once, session (default) | `nanokey config --default-scope <once\|session>` |
+| 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
 
 The menu can also copy the public key, which is not a secret and needs no Touch ID.
@@ -216,11 +229,12 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 - **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json` so that new vaults are encrypted to someone else.
+- **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.
 - **Memory remnants.** Master key buffers are wiped, but copies inside system frameworks cannot be guaranteed.
 
 ## Privacy & Uninstalling
 
-No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`.
+No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
 
 **Confirm that your recovery code is backed up offline before uninstalling.** Without it, deleting `keystore.json` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
 

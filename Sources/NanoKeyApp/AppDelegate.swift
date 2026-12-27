@@ -6,17 +6,22 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var service: AgentService!
     private var approvalWindow: ApprovalWindow!
-    private let clipboard = RecoveryClipboard()
+    /// The only one: `AgentService.onLock` has room for a single listener.
+    private let clipboard: SecureClipboard
     private let pasteboard: NSPasteboard
+    private let hotKey: HotKeyManager
     private var directoryPanel: NSOpenPanel?
     private lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
+    private lazy var quickFill = QuickFillController(service: service, clipboard: clipboard)
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
-    /// Tests pass their own service and pasteboard; the app creates its service after launch.
-    init(service: AgentService? = nil, pasteboard: NSPasteboard = .general) {
+    /// Tests pass their own service, pasteboard and key combination; the app creates its service after launch.
+    init(service: AgentService? = nil, pasteboard: NSPasteboard = .general, hotKey: HotKeyManager? = nil) {
         self.service = service
         self.pasteboard = pasteboard
+        self.hotKey = hotKey ?? HotKeyManager()
+        clipboard = SecureClipboard(pasteboard: pasteboard)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -38,10 +43,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refreshIcon()
         observeLockEvents()
+        hotKey.onPress = { [weak self] in self?.quickFill.toggle() }
+        applyHotKeyPreference()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        service?.stop()  // locks, which also clears the clipboard
+        hotKey.setEnabled(false)
+        guard service != nil else { return }
+        quickFill.close()
+        service.stop()  // locks, which also clears the clipboard
     }
 
     private func startService() throws {
@@ -78,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    private func applyHotKeyPreference() { hotKey.setEnabled(service.config.usesQuickFillHotKey) }
+
     private func refreshIcon() { showIcon(for: service.status) }
 
     private func showIcon(for status: AgentStatus) {
@@ -92,19 +104,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         let status = service.status
         showIcon(for: status)
+        // Tries again if another app held the combination before.
+        applyHotKeyPreference()
         fill(
-            menu, for: status, config: service.config, startsAtLogin: SMAppService.mainApp.status == .enabled,
+            menu, for: status, config: service.config, hotKey: hotKey.state, startsAtLogin: SMAppService.mainApp.status == .enabled,
             version: Self.versionTitle(Bundle.main.infoDictionary)
         )
     }
 
     /// Builds the menu from its arguments alone, so that tests need neither a login item nor a bundle.
-    func fill(_ menu: NSMenu, for status: AgentStatus, config: NanoKeyConfig, startsAtLogin: Bool, version: String) {
+    func fill(
+        _ menu: NSMenu, for status: AgentStatus, config: NanoKeyConfig, hotKey: HotKeyManager.State, startsAtLogin: Bool,
+        version: String
+    ) {
         menu.removeAllItems()
         let isInitialized = status.state != .uninitialized
         addNote(isInitialized ? status.headline : "NanoKey：\(status.headline)", to: menu)
         menu.addItem(.separator())
 
+        if isInitialized {
+            addQuickFill(hotKey, to: menu)
+            menu.addItem(.separator())
+        }
         if !status.grants.isEmpty {
             for grant in status.grants {
                 let item = add(grant.summary(defaultDirectory: config.defaultVaultDir), #selector(revokeGrant), to: menu)
@@ -127,6 +148,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         addNote(version, to: menu)
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
+        let note = switch hotKey {
+        case .off, .active: ""
+        case .conflict: "（快捷键被占用）"
+        case .failed(let status): "（快捷键注册失败：\(status)）"
+        }
+        let item = add("快速填密…" + note, #selector(showQuickFill), to: menu)
+        if hotKey == .active {
+            item.keyEquivalent = "k"
+            item.keyEquivalentModifierMask = [.option, .command]
+        }
     }
 
     private func addPreferences(_ config: NanoKeyConfig, startsAtLogin: Bool, to menu: NSMenu) {
@@ -155,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scopes.addItem(.separator())
         addNote("生产环境始终预选仅本次", to: scopes)
 
+        add("启用全局快捷键（⌥⌘K）", #selector(toggleHotKey), to: menu).state = config.usesQuickFillHotKey ? .on : .off
         add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
     }
 
@@ -183,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Actions
 
+    @objc private func showQuickFill() { quickFill.show() }
     @objc private func showGenerate() { setupWindow.show(.generate) }
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
@@ -226,6 +262,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func setDefaultScope(_ sender: NSMenuItem) {
         updateConfig { $0.defaultScope = sender.representedObject as? GrantScope }
+    }
+
+    @objc private func toggleHotKey() {
+        updateConfig { $0.quickFillHotKeyEnabled = !$0.usesQuickFillHotKey }
+        applyHotKeyPreference()
     }
 
     private func updateConfig(_ change: (inout NanoKeyConfig) throws -> Void) {

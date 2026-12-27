@@ -183,6 +183,17 @@ public struct SopsAdapter: Sendable {
         }
     }
 
+    /// The value of one variable, whatever its type. `sops --extract` is no alternative: it decrypts the whole
+    /// file too, and fails for numbers, booleans and names with quotes or brackets.
+    func decryptSingleKey(_ vault: VaultFile, key: String, secret: SecretBuffer, broker: SopsKeyBroker) throws -> String {
+        guard let value = try decrypt(vault, secret: secret, broker: broker)[key] else {
+            throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」")
+        }
+        guard !value.isEmpty else { throw NanoKeyError("「\(DisplayText.plain(key))」的值为空，没有可填入的内容") }
+        guard !value.contains("\0") else { throw NanoKeyError("「\(DisplayText.plain(key))」的值包含 NUL，无法填入") }
+        return value
+    }
+
     /// Edits a ciphertext copy next to the vault, then renames it into place.
     func update(_ vault: VaultFile, key: String, value: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
         try Self.validate(key: key, value: value)

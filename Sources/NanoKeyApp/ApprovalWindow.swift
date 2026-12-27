@@ -123,26 +123,12 @@ struct ApprovalView: View {
                 Image(systemName: "key.fill").foregroundStyle(.secondary)
                 Text(verbatim: summary.title).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
-                badge
+                TierBadge(tier: request.tier, prodTitle: "PROD · 生产")
             }
             if let reason = request.hints.reason {
                 Text(verbatim: "“\(reason)”").font(.callout).foregroundStyle(.secondary).lineLimit(1).help(reason)
             }
         }
-    }
-
-    @ViewBuilder private var badge: some View {
-        switch request.tier {
-        case .prod: capsule("PROD · 生产", text: .white, fill: .red)
-        case .staging: capsule("STAGING", text: .orange, fill: .orange.opacity(0.15))
-        case .dev: capsule("DEV", text: .teal, fill: .teal.opacity(0.15))
-        case .general: EmptyView()
-        }
-    }
-
-    private func capsule(_ title: String, text: Color, fill: Color) -> some View {
-        Text(title).font(.caption.bold()).foregroundStyle(text).fixedSize()
-            .padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: .capsule)
     }
 
     private var card: some View {
@@ -180,7 +166,7 @@ struct ApprovalView: View {
         let label = summary.label(for: vault)
         HStack(spacing: 6) {
             Text(verbatim: label.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-            if label.isExternal { capsule("外部文件", text: .orange, fill: .orange.opacity(0.12)) }
+            if label.isExternal { CapsuleLabel(title: "外部文件", text: .orange, fill: .orange.opacity(0.12)) }
         }
         FlowLayout(spacing: 6) {
             ForEach(Array(vault.keys.prefix(Self.visibleKeys).enumerated()), id: \.offset) { chip(DisplayText.plain($1)) }
@@ -310,6 +296,31 @@ struct ApprovalDetails: View {
 
     private func code(_ text: String) -> some View {
         Text(verbatim: text).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TierBadge: View {
+    let tier: EnvironmentTier
+    var prodTitle = "PROD"
+
+    var body: some View {
+        switch tier {
+        case .prod: CapsuleLabel(title: prodTitle, text: .white, fill: .red)
+        case .staging: CapsuleLabel(title: "STAGING", text: .orange, fill: .orange.opacity(0.15))
+        case .dev: CapsuleLabel(title: "DEV", text: .teal, fill: .teal.opacity(0.15))
+        case .general: EmptyView()
+        }
+    }
+}
+
+struct CapsuleLabel: View {
+    let title: String
+    let text: Color
+    let fill: Color
+
+    var body: some View {
+        Text(title).font(.caption.bold()).foregroundStyle(text).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: .capsule)
     }
 }
 

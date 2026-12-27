@@ -2,54 +2,14 @@ import AppKit
 import NanoKeyCore
 import SwiftUI
 
-/// Puts the recovery code on the clipboard briefly, and removes it only while it is still ours.
-@MainActor
-final class RecoveryClipboard {
-    private let pasteboard: NSPasteboard
-    private var ownedChange: Int?
-
-    init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
-
-    func copy(_ code: String, lifetime: TimeInterval = 60) {
-        pasteboard.clearContents()
-        pasteboard.setString(code, forType: .string)
-        // Ask clipboard managers not to record it.
-        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
-            pasteboard.setString("", forType: NSPasteboard.PasteboardType(marker))
-        }
-        let change = pasteboard.changeCount
-        ownedChange = change
-        DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) { [weak self] in
-            if self?.ownedChange == change { self?.clearIfOwned() }
-        }
-    }
-
-    /// Covers every way to lock: the menu, the screen lock and `nanokey lock`. A lock on the main thread
-    /// clears at once, which matters when the app is quitting; other threads have to hop over.
-    func clearOnLock(of service: AgentService) {
-        service.onLock = { [weak self] in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.clearIfOwned() }
-            } else {
-                DispatchQueue.main.async { self?.clearIfOwned() }
-            }
-        }
-    }
-
-    func clearIfOwned() {
-        if let ownedChange, pasteboard.changeCount == ownedChange { pasteboard.clearContents() }
-        ownedChange = nil
-    }
-}
-
 @MainActor
 final class SetupWindow: NSObject, NSWindowDelegate {
     enum Mode { case generate, importCode }
     private let service: AgentService
-    private let clipboard: RecoveryClipboard
+    private let clipboard: SecureClipboard
     private var window: NSWindow?
 
-    init(service: AgentService, clipboard: RecoveryClipboard) {
+    init(service: AgentService, clipboard: SecureClipboard) {
         self.service = service
         self.clipboard = clipboard
     }
@@ -76,7 +36,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
 struct SetupView: View {
     let mode: SetupWindow.Mode
     let service: AgentService
-    let clipboard: RecoveryClipboard
+    let clipboard: SecureClipboard
     let close: () -> Void
     @State private var input = ""
     @State private var recoveryCode: String?

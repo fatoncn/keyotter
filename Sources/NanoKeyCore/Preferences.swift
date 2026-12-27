@@ -48,6 +48,8 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
     public var grantDurationSeconds: Int?
     /// Use `preselectedScope` to read it.
     public var defaultScope: GrantScope?
+    /// Use `usesQuickFillHotKey` to read it.
+    public var quickFillHotKeyEnabled: Bool?
 
     public init() {}
 
@@ -60,7 +62,10 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
             .flatMap(GrantDuration.init(rawValue:))?.rawValue
         defaultScope = (try? values.decode(GrantScope.self, forKey: .defaultScope))
             .flatMap { Self.selectableScopes.contains($0) ? $0 : nil }
+        quickFillHotKeyEnabled = try? values.decode(Bool.self, forKey: .quickFillHotKeyEnabled)
     }
+
+    public var usesQuickFillHotKey: Bool { quickFillHotKeyEnabled ?? true }
 
     public var grantDuration: GrantDuration { grantDurationSeconds.flatMap(GrantDuration.init(rawValue:)) ?? .standard }
 

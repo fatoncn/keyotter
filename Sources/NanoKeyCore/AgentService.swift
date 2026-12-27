@@ -25,7 +25,8 @@ public final class AgentService: @unchecked Sendable {
     private var unlockedKey: SecretBuffer?
     private var inFlight: [ObjectIdentifier: SecretBuffer] = [:]
     private var lockGeneration = 0
-    private var pendingUnseal: UnsealCancellation?
+    /// More than one when a quick fill and an approval ask at the same time.
+    private var pendingUnseals: [ObjectIdentifier: UnsealCancellation] = [:]
     private var server: SocketServer?
     private var expiryTimer: DispatchSourceTimer?
 
@@ -103,14 +104,14 @@ public final class AgentService: @unchecked Sendable {
 
     /// Drops every grant and key, withdraws a pending Touch ID prompt, cancels waiting requests and stops decryptions in progress.
     public func lockNow() {
-        let unseal = lock.withLock {
+        let unseals = lock.withLock {
             lockGeneration += 1
             policy.removeAll()
             inFlight.values.forEach { $0.wipe() }
             wipeIfIdle()
-            return pendingUnseal
+            return Array(pendingUnseals.values)
         }
-        unseal?.cancel()
+        unseals.forEach { $0.cancel() }
         broker.invalidateAll()
         approvals.cancelAll()
         onLock?()
@@ -230,7 +231,7 @@ public final class AgentService: @unchecked Sendable {
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
         let config = config
         let request = ApprovalRequest(
-            operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + command.dropFirst(),
+            operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + Array(command.dropFirst()),
             typedName: typed == path ? nil : typed,
             resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
             chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
@@ -272,7 +273,48 @@ public final class AgentService: @unchecked Sendable {
         return chain
     }
 
+    // MARK: Quick fill
+
+    /// What the quick-fill panel offers. Reads names only, so it neither decrypts nor prompts.
+    public func quickFillIndex() throws -> VaultIndex { try VaultIndex.build(from: store) }
+
+    /// Changes on every lock, before the lock takes any other effect. Work that began earlier compares it to
+    /// notice a lock on any thread at once, without waiting for `onLock` to reach the main queue.
+    public var currentLockGeneration: Int { lock.withLock { lockGeneration } }
+
+    public var recentKeys: [RecentKeyRecord] { store.loadRecentKeys() }
+
+    /// Decrypts one variable for the person at the keyboard. Blocks on a Touch ID prompt of its own every time:
+    /// it neither uses nor creates grants, and the master key does not outlive the call.
+    public func decryptKeyForQuickFill(vaultPath: String, key: String) throws -> String {
+        let generation = lock.withLock { lockGeneration }
+        guard let sealed = try sealedKey() else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
+        let vault = try VaultFile(path: vaultPath)
+        guard vault.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+        // The same name often exists in several environments.
+        let label = ApprovalSummary.label(forVault: vault.path, defaultDirectory: config.defaultVaultDir)
+        let secret = try unseal(
+            sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name)）", timeout: approvalTimeout, generation: generation
+        )
+        defer {
+            secret.wipe()
+            lock.withLock { inFlight[ObjectIdentifier(secret)] = nil }
+        }
+        // From here on `lockNow()` wipes the key, which makes the decryption fail.
+        try lock.withLock {
+            guard generation == lockGeneration else { throw Self.lockedError }
+            inFlight[ObjectIdentifier(secret)] = secret
+        }
+        let value = try sops.decryptSingleKey(vault, key: key, secret: secret, broker: broker)
+        guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
+        // Forgetting to list it next time is no reason to withhold it now.
+        try? store.recordRecentKey(vaultPath: vault.path, key: key)
+        return value
+    }
+
     // MARK: Approval
+
+    private static let lockedError = NanoKeyError("请求已取消：NanoKey 被锁定")
 
     /// Runs `body` with a private copy of the master key that is wiped afterwards, or earlier by `lockNow()`.
     private func withApprovedKey<T>(_ request: ApprovalRequest, fd: Int32, _ body: (SecretBuffer) throws -> T) throws -> T {
@@ -298,17 +340,16 @@ public final class AgentService: @unchecked Sendable {
     private func unseal(
         _ sealed: SealedKey, reason: String, timeout: TimeInterval, generation: Int
     ) throws -> SecretBuffer {
-        let locked = NanoKeyError("请求已取消：NanoKey 被锁定")
         let cancellation = UnsealCancellation()
         try lock.withLock {
-            guard generation == lockGeneration else { throw locked }
-            pendingUnseal = cancellation
+            guard generation == lockGeneration else { throw Self.lockedError }
+            pendingUnseals[ObjectIdentifier(cancellation)] = cancellation
         }
-        defer { lock.withLock { pendingUnseal = nil } }
+        defer { lock.withLock { pendingUnseals[ObjectIdentifier(cancellation)] = nil } }
         do {
             return try sealer.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
         } catch {
-            throw lock.withLock { generation == lockGeneration } ? error : locked
+            throw lock.withLock { generation == lockGeneration } ? error : Self.lockedError
         }
     }
 
@@ -334,7 +375,7 @@ public final class AgentService: @unchecked Sendable {
         try lock.withLock {
             guard generation == lockGeneration else {
                 secret.wipe()
-                throw NanoKeyError("请求已取消：NanoKey 被锁定")
+                throw Self.lockedError
             }
             if scope != .once {
                 guard request.allows(scope), let target = request.caller.target(for: scope),

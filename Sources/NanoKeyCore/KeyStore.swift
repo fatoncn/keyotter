@@ -1,11 +1,12 @@
 import Darwin
 import Foundation
 
-/// The NanoKey data directory: `keystore.json`, `config.json` and the agent socket.
+/// The NanoKey data directory: `keystore.json`, `config.json`, `recent.json` and the agent socket.
 public struct KeyStore: Sendable {
     public let directory: String
     public var keystorePath: String { directory + "/keystore.json" }
     public var configPath: String { directory + "/config.json" }
+    public var recentKeysPath: String { directory + "/recent.json" }
     public var socketPath: String { directory + "/agent.sock" }
 
     public init(directory: String) { self.directory = directory }
@@ -175,6 +176,26 @@ public struct KeyStore: Sendable {
         }
         try visit("", depth: 0)
         return result.sorted()
+    }
+
+    /// The variables filled in last, newest first. Only a convenience, so an unreadable file counts as empty.
+    public func loadRecentKeys() -> [RecentKeyRecord] {
+        let records = (try? read([RecentKeyRecord].self, from: recentKeysPath)) ?? []
+        return Array(records.prefix(RecentKeyRecord.maximumCount))
+    }
+
+    /// Puts a variable at the top of the list. `vaultPath` must be canonical.
+    public func recordRecentKey(vaultPath: String, key: String, now: Date = Date()) throws {
+        var path = vaultPath
+        if let root = try loadConfig().defaultVaultDir.flatMap(canonicalPath), root != "/", DisplayText.isPath(path, inside: root) {
+            path = String(path.dropFirst(root.count + 1))
+        }
+        let others = loadRecentKeys().filter { $0.vaultPath != path || $0.key != key }
+        let records = [RecentKeyRecord(vaultPath: path, key: key, usedAt: now)] + others
+        try prepareDirectory()
+        try AtomicFile.write(
+            JSONEncoder().encode(Array(records.prefix(RecentKeyRecord.maximumCount))), to: recentKeysPath, mode: 0o600, replacing: true
+        )
     }
 
     /// Seals a master key. Never overwrites: losing the old keystore would strand every existing vault.
