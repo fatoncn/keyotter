@@ -96,7 +96,7 @@ Then create the link from step 3 above. To upgrade, quit the app, delete the old
 
 ### Preferences
 
-All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone.
+All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone. Production grants last 2 hours at most, even when 8 hours is selected.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
