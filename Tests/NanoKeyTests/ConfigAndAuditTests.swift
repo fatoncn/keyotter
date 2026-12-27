@@ -415,6 +415,52 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertTrue(created.stderr.contains("没有记入调用日志"), created.stderr)
     }
 
+    /// Otherwise the user would confirm for nothing, and a refused request would leave a grant behind.
+    func testWithoutALogAMixedRunNeitherAsksNorGrants() throws {
+        let recipient = try addKey("default", vaultDirectory: personal)
+        try createVault(personal + "/a.yaml", for: recipient)
+        try createVault(personal + "/prod.yaml", for: recipient)
+        try startService(deciding: .allow(.project, .twoHours))
+        for file in ["a.yaml", "prod.yaml"] { XCTAssertEqual(try set(file, "URL", "u", "--risk", "config").stderr, "") }
+        let log = store.auditLog.path
+        let clean = { XCTAssertEqual(rename(log + ".kept", log), 0) }
+        for (name, breakLog) in [
+            ("0644", { XCTAssertEqual(chmod(log, 0o644), 0) }),
+            ("link", { XCTAssertEqual(rename(log, log + ".kept"), 0); XCTAssertEqual(symlink(log + ".kept", log), 0) })
+        ] {
+            let before = try Data(contentsOf: URL(fileURLWithPath: log))
+            // Broken from the start, or only while the user is being asked.
+            for file in ["a.yaml", "prod.yaml"] {
+                breakLog()
+                assertRefused(try read(file), "无法写入调用日志")
+                XCTAssertEqual([prompts, unseals, service.status.grants.count], [0, 0, 0], name)
+                if name == "link" { clean() } else { XCTAssertEqual(chmod(log, 0o600), 0) }
+            }
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: log)), before, "nothing made up")
+        }
+        for (count, file) in ["a.yaml", "prod.yaml"].enumerated() {
+            service.approvals.onPresent = { [presented, approvals = service.approvals] request in
+                guard let request else { return }
+                presented.append(request)
+                XCTAssertEqual(chmod(log, 0o644), 0)
+                approvals.decide(request.id, .allow(.project, .twoHours))
+            }
+            assertRefused(try read(file), "无法写入调用日志")
+            XCTAssertEqual([prompts, unseals], [count + 1, count + 1])
+            XCTAssertEqual(service.status.grants, [])
+            XCTAssertEqual(service.status.keys.map(\.isUnlocked), [false])
+            XCTAssertEqual(chmod(log, 0o600), 0)
+        }
+        decide(.allow(.project, .twoHours))
+        for _ in 0..<2 { XCTAssertEqual(try read("a.yaml").stdout.split(separator: "\n").sorted(), ["ONE=v", "URL=u"]) }
+        XCTAssertEqual(prompts, 3)
+        XCTAssertEqual(try self.log(2), ["agent read granted touch_id ONE,URL", "agent read allowed grant ONE,URL"], "once each")
+        XCTAssertEqual(chmod(log, 0o644), 0)
+        assertRefused(try read("a.yaml"), "无法写入调用日志")
+        XCTAssertEqual(chmod(log, 0o600), 0)
+        XCTAssertEqual(service.status.grants.count, 1, "an earlier grant stays")
+    }
+
     func testEveryOutcomeIsRecorded() throws {
         let recipient = try addKey("default", vaultDirectory: personal)
         try createVault(personal + "/a.yaml", for: recipient)

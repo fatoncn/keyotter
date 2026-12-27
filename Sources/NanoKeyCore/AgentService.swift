@@ -308,7 +308,8 @@ public final class AgentService: @unchecked Sendable {
             chain: chain, hints: hints, bindings: config.allVaults, keyName: key.name, recipient: key.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
-        let values = try withApproval(request, of: vaults, sealed: key.sealed, fd: fd, record) { secret in
+        if selection.hasConfigs { try record.verify() }
+        let values = try withApproval(request, of: vaults, sealed: key.sealed, fd: fd, record, needsLog: selection.hasConfigs) { secret in
             var result: VaultValues = [:]
             for (vault, keys, _) in encrypted {
                 let values = try sops.decrypt(vault, secret: secret, broker: broker).filter { keys.contains($0.key) }
@@ -317,7 +318,7 @@ public final class AgentService: @unchecked Sendable {
             }
             return result
         }
-        if selection.hasConfigs { try record.require() } else { record.save() }
+        if !selection.hasConfigs { record.save() }
         return selection.values(decrypted: values)
     }
 
@@ -562,14 +563,17 @@ public final class AgentService: @unchecked Sendable {
     /// Returns what an earlier approval covers, or asks and runs `body` with the master key, which is wiped
     /// afterwards, or earlier by a lock. All of it happens before the next request in the queue gets its turn, so
     /// that one can use the grant.
+    /// - Parameter needsLog: writes `record` itself, and gives neither values nor a grant when that fails.
     private func withApproval(
-        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, fd: Int32, _ record: AuditRecord,
+        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, fd: Int32, _ record: AuditRecord, needsLog: Bool = false,
         _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues {
         let generation = lock.withLock { lockGeneration }
         func reuse() throws -> VaultValues? {
             let values = try reuseGrants(for: request, of: vaults, body)
-            if values != nil { record.event.auth = .grant }
+            guard let values else { return nil }
+            record.event.auth = .grant
+            if needsLog { try record.require() }
             return values
         }
         return try reuse() ?? approvals.perform(
@@ -583,6 +587,7 @@ public final class AgentService: @unchecked Sendable {
                 (record.event.scope, record.event.duration) = (scope, scope == .once ? nil : duration.shortName)
                 let target = try admit(secret, for: request, scope: scope, duration: duration, generation: generation)
                 let values = try body(secret)
+                if needsLog { try record.require() }
                 if let target {
                     try addGrants(to: target, for: request, of: vaults, values, lasting: duration, secret, generation: generation)
                 }

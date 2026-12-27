@@ -140,6 +140,12 @@ public struct AuditLog: Sendable {
         }
     }
 
+    /// Throws when `append` would refuse the files as they are now. Writes nothing.
+    func verify() throws {
+        try store.prepareDirectory()
+        try withLock { if RiskPolicy.exists(path) { _ = try Self.open(path, O_WRONLY | O_APPEND) } }
+    }
+
     /// The latest events, oldest first, and how many lines could not be understood.
     public func entries(limit: Int) throws -> (events: [AuditEvent], damaged: Int) {
         guard try store.exists(store.directory) else { return ([], 0) }
@@ -201,8 +207,13 @@ public final class AuditRecord: @unchecked Sendable {
 
     /// Call before `config` values are handed out or changed: the log is all that watches over them, so without it
     /// nothing happens.
-    public func require() throws {
-        do { try log.append(event) } catch {
+    public func require() throws { try demand { try log.append(event) } }
+
+    /// Spares the user an approval that `require` would turn down afterwards. Logs nothing.
+    func verify() throws { try demand(log.verify) }
+
+    private func demand(_ access: () throws -> Void) throws {
+        do { try access() } catch {
             isBroken = true
             throw NanoKeyError("无法写入调用日志，已拒绝免授权的配置操作：\(error.localizedDescription)")
         }
