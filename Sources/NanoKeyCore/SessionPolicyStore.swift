@@ -271,7 +271,7 @@ public struct SessionGrant: Identifiable, Sendable {
     public var expiresAt: TimeInterval { keyExpiries.values.max() ?? 0 }
     public var hasMixedExpiries: Bool { Set(keyExpiries.values).count > 1 }
     /// Such a grant is served from `cachedValues` and stays valid while the screen is locked.
-    public var outlivesScreenLock: Bool { risk == .standard && operation == .read }
+    public var outlivesScreenLock: Bool { risk < .asset && operation == .read }
 
     fileprivate mutating func drop(_ keys: some Sequence<String>) {
         for key in keys {

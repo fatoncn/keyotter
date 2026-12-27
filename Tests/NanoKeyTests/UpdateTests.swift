@@ -275,6 +275,7 @@ final class UpdateReminderTests: XCTestCase {
         }
         delegate.approvalWindow.present = { _ in }
         delegate.setupWindow.present = { _ in }
+        delegate.auditLogWindow.present = { _ in }
         delegate.quickFill.environment = FillEnvironment(canPaste: { false }, target: { nil }, present: { _ in })
         return delegate
     }
@@ -354,6 +355,21 @@ final class UpdateReminderTests: XCTestCase {
         XCTAssertNil(app.updateReminder.panel)
         XCTAssertTrue(app.setupWindow.isOpen)
         try XCTUnwrap(setup).close()
+    }
+
+    func testTheCallLogDismissesIt() async throws {
+        let app = makeApp(makeService())
+        await app.updateReminder.check()
+        var window: NSWindow?
+        app.auditLogWindow.present = {
+            XCTAssertNil(app.updateReminder.panel, "gone before NanoKey is activated")
+            window = $0
+        }
+        app.auditLogWindow.show()
+        XCTAssertNil(app.updateReminder.panel)
+        XCTAssertTrue(app.isBusy)
+        try XCTUnwrap(window).close()
+        XCTAssertFalse(app.isBusy)
     }
 
     func testGivesWayWhileAnythingIsOpen() async throws {

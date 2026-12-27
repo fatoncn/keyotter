@@ -8,7 +8,7 @@ public struct MasterKey: Equatable, Sendable {
     public var recipient: String { sealed.recipient }
 }
 
-/// The NanoKey data directory: `keystore.json`, `keys/`, `config.json`, `recent.json` and the agent socket.
+/// The NanoKey data directory: `keystore.json`, `keys/`, `config.json`, `recent.json`, the call log and the agent socket.
 public struct KeyStore: Sendable {
     /// The master key in `keystore.json`, and the vault directory in `defaultVaultDir`.
     public static let defaultName = "default"
@@ -19,6 +19,7 @@ public struct KeyStore: Sendable {
     public var configPath: String { directory + "/config.json" }
     public var recentKeysPath: String { directory + "/recent.json" }
     public var socketPath: String { directory + "/agent.sock" }
+    public var auditLog: AuditLog { AuditLog(store: self) }
 
     public init(directory: String) { self.directory = directory }
 
@@ -41,7 +42,7 @@ public struct KeyStore: Sendable {
     }
 
     /// False when missing; throws when it exists but others could have tampered with it.
-    private func exists(_ directory: String) throws -> Bool {
+    func exists(_ directory: String) throws -> Bool {
         var info = stat()
         if lstat(directory, &info) != 0 {
             guard errno == ENOENT else { throw NanoKeyError.posix("读取数据目录") }
@@ -191,29 +192,12 @@ public struct KeyStore: Sendable {
     /// Not reentrant.
     private func withConfigLock<T>(_ body: () throws -> T) throws -> T {
         try prepareDirectory()
-        let lock = try lockConfig()
-        defer {
-            _ = flock(lock, LOCK_UN)
-            close(lock)
-        }
-        return try body()
-    }
-
-    /// Waits briefly rather than forever: the app calls this on its main thread, which also has to react
-    /// when the screen is locked. The file stays, because removing it would let two holders in.
-    private func lockConfig() throws -> Int32 {
+        // The file stays, because removing it would let two holders in.
         let fd = open(directory + "/.config.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw NanoKeyError.posix("打开设置锁文件") }
-        for _ in 0..<100 {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
-            guard errno == EWOULDBLOCK || errno == EINTR else {
-                defer { close(fd) }
-                throw NanoKeyError.posix("锁定设置")
-            }
-            usleep(20_000)
-        }
-        close(fd)
-        throw NanoKeyError("设置正在被其他程序修改，请稍后重试")
+        defer { close(fd) }
+        try FileLock.acquire(fd, "设置")
+        return try body()
     }
 
     /// Replaces the `~` that the shell leaves alone inside quotes.
@@ -370,6 +354,12 @@ public struct KeyStore: Sendable {
         }
         try visit("", depth: 0)
         return result.sorted()
+    }
+
+    /// Vaults that hold nothing but `config` variables, so there is no file to find.
+    public func listConfigVaults(in vault: VaultBinding?) throws -> [String] {
+        guard let root = try vault.map(Self.root) else { return [] }
+        return try RiskPolicy.load(from: root).policy.configVaults(missingIn: root)
     }
 
     /// The variables filled in last, newest first. Only a convenience, so an unreadable file counts as empty.

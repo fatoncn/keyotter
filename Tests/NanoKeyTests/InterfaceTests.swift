@@ -148,7 +148,7 @@ final class MenuTests: XCTestCase {
     private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
 
     private let preferences = [
-        "默认密钥库：未设置", "默认预选时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "NanoKey v9.9.9", "退出 NanoKey"
+        "默认密钥库：未设置", "默认预选时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "查看调用日志…", "NanoKey v9.9.9", "退出 NanoKey"
     ]
 
     func testStructureInEveryState() throws {

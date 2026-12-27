@@ -12,13 +12,14 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   nanokey list [-v <密钥库> | --all]
   nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>)
-  nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <standard|asset>]
+  nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <config|standard|asset>]
                [--scope <范围>] [--reason <用途>] <键名>
-  nanokey risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<standard|asset|default>] [--reason <用途>]
+  nanokey risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
   nanokey run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
   nanokey revoke (--all | --id <授权编号>)
   nanokey lock                          收回全部授权并清除内存中的主密钥
+  nanokey log [--limit <条数>] [--json]  查看本机调用日志，默认最近 50 条
 
 -p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
@@ -27,12 +28,14 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk 改等级时相同。
 危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。
 risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
+配置 config 用于非密钥的值：明文存在 .nanokey.json 里并随 Git 同步，读写都不弹窗，只记调用日志。只能逐个键设置，仓库必须私有；
+凭据一律用 standard 或 asset。已加密的键改为 config 要用户确认；改回加密后，旧明文仍留在 Git 历史里。
 
 AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
      nanokey status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 NanoKey.app
      nanokey list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
-     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]
+     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]，配置标 [config]
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
      nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --scope session --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
@@ -43,7 +46,7 @@ AI agent 调用规范（你组装请求，人只把关）：
      host     整个应用的所有会话都要用，极少需要
    默认预选的时长和范围是用户的偏好，见 nanokey status，不要代为修改。普通变量的读取授权最长 7 天，锁屏后仍有效。
    资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
-   不要为了少弹窗把资产类降为 standard；确需降级时先问用户，降级每次都要用户在弹窗里确认。
+   不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
 5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，等用户用 Touch ID 确认，最长 120 秒；
@@ -267,23 +270,30 @@ func showRecipient(_ options: inout Options) throws {
 }
 
 func setValue(_ options: inout Options) throws {
-    let vault = try options.vault()
+    let argument = try options.vault()
     let hints = try options.hints()
     let requested = try options.value("--key")
     let risk = try options.value("--risk").map { name in
-        guard let level = RiskLevel(rawValue: name) else { throw UsageError(message: "--risk 只能是 standard 或 asset") }
+        guard let level = RiskLevel(rawValue: name) else { throw UsageError(message: "--risk 只能是 config、standard 或 asset") }
         return level
     }
     let key = try options.positional("键名")
     try options.finish()
-    let (file, isProject) = try vault.resolve(forWriting: "set")
+    let (file, isProject) = try argument.resolve(forWriting: "set")
     let directory = (file as NSString).deletingLastPathComponent
+    let store = KeyStore.standard
+    let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
+    // What is `config` stays so unless `--risk` says otherwise.
+    if risk == .config || (risk == nil && vault.configs[key] != nil) {
+        guard requested == nil else { throw NanoKeyError("配置不加密，不能用 --key") }
+        try vault.levels.requireConfigurable()
+        return try setConfig(key, in: vault, file: file, risk: risk, hints: hints)
+    }
     if !isProject, access(directory, F_OK) != 0 {
         throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
     }
     // Decided before asking for the value: a refusal must not cost the user a secret typed for nothing.
-    let store = KeyStore.standard
-    let exists = access(file, F_OK) == 0
+    let exists = vault.file != nil
     let masterKey = exists
         ? try requested.map { _ in try store.key(toOpen: VaultFile(path: file), config: store.loadConfig()).key }
         : try store.key(toCreate: file, requested: requested)
@@ -292,40 +302,96 @@ func setValue(_ options: inout Options) throws {
     }
     let change = RiskChange(key: key, level: risk)
     if risk != nil {
-        let levels = try FileRisk(path: file, tier: EnvironmentTier(vaultPath: file), config: store.loadConfig())
-        try levels.requireConfigurable()
+        try vault.levels.requireConfigurable()
         // Lowering needs the user's approval, which only the app can ask for.
-        if !exists, levels.lowered(by: change, keys: []) != nil { _ = try ask(.status) }
+        if !exists, vault.levels.lowered(by: change, keys: []) != nil { _ = try ask(.status) }
     }
-    var input = try readSecret(prompt: "\(key) 的值（不回显）：")
-    defer { input.wipe() }
-    guard let value = String(data: input, encoding: .utf8) else {
-        throw NanoKeyError("密钥值必须是 UTF-8 文本")
-    }
-    try SopsAdapter.validate(key: key, value: value)
+    let value = try readValue(of: key)
     if exists {
         _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
     } else if let masterKey {
         let isNewProject = isProject && mkdir(directory, 0o700) == 0
         // Only removes the directory while it is empty.
         defer { if isNewProject { rmdir(directory) } }
-        try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
+        let wasConfig = vault.configs[key] != nil
+        try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) {
+            if wasConfig {
+                try vault.encryptIntoNewFile(value, change, recipient: masterKey.recipient, sops: SopsAdapter())
+            } else {
+                try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
+            }
+        }
         // Only now does the file have a canonical path to save the level under.
-        if risk != nil {
+        if risk != nil, !wasConfig {
             do { try setRisk(of: file, change, reason: hints.reason) } catch {
                 throw NanoKeyError("已加密写入 \(key)，但危险等级没有改动：\(error.localizedDescription)")
             }
         }
     }
+    if vault.configs[key] != nil { warnAboutHistory(key) }
     print("已加密写入 \(key)")
 }
 
-/// Saves a level here, or through the app when it is lowered.
+func readValue(of key: String) throws -> String {
+    var input = try readSecret(prompt: "\(key) 的值（不回显）：")
+    defer { input.wipe() }
+    guard let value = String(data: input, encoding: .utf8) else { throw NanoKeyError("密钥值必须是 UTF-8 文本") }
+    try SopsAdapter.validate(key: key, value: value)
+    return value
+}
+
+/// Stores a value in plain text, through the app if it runs. Only replacing an encrypted value depends on it.
+func setConfig(_ key: String, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints) throws {
+    let isEncrypted = vault.file?.keys.contains(key) == true
+    if isEncrypted { _ = try ask(.status) }
+    let value = try readValue(of: key)
+    do {
+        _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
+    } catch let error as NanoKeyError where error == AgentClient.notRunning && !isEncrypted {
+        try recorded(.write, [key], in: vault, .config, isConfigAccess: true) { try vault.levels.saveConfig(key, value) }
+    }
+    print("已明文写入配置 \(key)")
+}
+
+func warnAboutHistory(_ key: String) {
+    fputs("nanokey: \(key) 已改为加密存储，但旧明文仍留在 Git 历史中，如系误存真密钥请轮换并清理历史\n", stderr)
+}
+
+/// Logs what this process does without the app. `config` values are off limits when it cannot be logged.
+func recorded(
+    _ action: AuditAction, _ keys: [String] = [], in vault: Vault? = nil, _ risk: RiskLevel? = nil, isConfigAccess: Bool = false,
+    _ body: () throws -> Void
+) throws {
+    let record = AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
+    (record.event.keys, record.event.risk) = (keys, risk)
+    do {
+        if let vault { record.event.vault = try KeyStore.standard.loadConfig().label(ofVault: vault.path) }
+        if isConfigAccess { try record.requireConfigAccess() }
+        try body()
+    } catch {
+        record.fail(error)
+        throw error
+    }
+    if !isConfigAccess { record.save() }
+}
+
+/// Saves a level here, or through the app when that takes the master key.
 func setRisk(of file: String, _ change: RiskChange, reason: String?) throws {
-    let vault = try VaultFile(path: file)
-    let levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
-    if levels.lowered(by: change, keys: vault.keys) == nil { return try levels.apply(change) }
-    _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
+    let store = KeyStore.standard
+    let vault = try Vault(path: file, config: store.loadConfig())
+    let value = change.key.flatMap { vault.configs[$0] }
+    if change.level == .config, value != nil { return }
+    let isLocal = value == nil ? vault.levels.lowered(by: change, keys: vault.file?.keys ?? []) == nil : vault.file == nil
+    if !isLocal {
+        _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
+    } else {
+        try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) {
+            guard let value else { return try vault.levels.apply(change) }
+            let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
+            try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
+        }
+    }
+    if let key = change.key, value != nil { warnAboutHistory(key) }
 }
 
 func showOrSetRisk(_ options: inout Options) throws {
@@ -334,13 +400,15 @@ func showOrSetRisk(_ options: inout Options) throws {
     var names = try options.positionals(atMost: 2)
     try options.finish()
     let levelNames = RiskLevel.allCases.map(\.rawValue) + ["default"]
-    guard names.count < 2 || levelNames.contains(names[1]) else { throw UsageError(message: "危险等级只能是 standard、asset 或 default") }
+    guard names.count < 2 || levelNames.contains(names[1]) else { throw UsageError(message: "危险等级只能是 config、standard、asset 或 default") }
     let level = names.last.flatMap { levelNames.contains($0) ? names.removeLast() : nil }
     let key = names.first
+    // Secrets added to the file later would silently end up in plain text.
+    if key == nil, level == RiskLevel.config.rawValue { throw UsageError(message: "不能把整个文件设为 config，请写明键名") }
 
     let file = try argument.resolve(forWriting: level == nil ? nil : "risk").path
-    let vault = try VaultFile(path: file)
-    var levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+    let vault = try Vault(path: file, config: KeyStore.standard.loadConfig())
+    var levels = vault.levels
     try levels.requireConfigurable()
     // A setting may be left from a variable that is gone, and must be removable.
     if let key, !vault.keys.contains(key), level != "default" || levels.resolve(key).source != .key {
@@ -348,7 +416,7 @@ func showOrSetRisk(_ options: inout Options) throws {
     }
     if let level {
         try setRisk(of: file, RiskChange(key: key, level: RiskLevel(rawValue: level)), reason: reason)
-        levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
+        levels = try Vault(path: file, config: KeyStore.standard.loadConfig(), isNew: true).levels
     }
     let describe = { (name: String, key: String?) in
         let (level, source) = levels.resolve(key)
@@ -380,7 +448,13 @@ func run(_ options: inout Options, command: [String]?) throws {
     }
 
     let request = AgentRequest.run(files: files, only: only, executable: executable, pristine: pristine, hints: hints)
-    guard case .environment(let values) = try ask(request) else { throw NanoKeyError("响应异常") }
+    let values: [String: String]
+    do {
+        guard case .environment(let answer) = try ask(request) else { throw NanoKeyError("响应异常") }
+        values = answer
+    } catch let error as NanoKeyError where error == AgentClient.notRunning {
+        values = try readConfigs(files, only: only, executable: executable)
+    }
     SanitizedEnvironment.apply(pristine: pristine)
     for (name, value) in values { setenv(name, value, 1) }
     // argv[0] stays as typed: virtual environments and multi-call programs depend on it.
@@ -393,6 +467,38 @@ func run(_ options: inout Options, command: [String]?) throws {
     execv(executable.launchPath, &arguments)
     let reason = String(cString: strerror(errno))
     throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
+}
+
+/// The variables of a `run` while the app is not running, which takes that all of them are `config`.
+func readConfigs(_ files: [String], only: [String]?, executable: ResolvedExecutable) throws -> [String: String] {
+    let store = KeyStore.standard
+    let record = AuditRecord(.cli, .read, chain: ProcessInspector.chain(from: getpid()), log: store.auditLog)
+    record.event.target = (executable.launchPath as NSString).lastPathComponent
+    record.event.vault = files.joined(separator: ", ")
+    do {
+        let config = try store.loadConfig()
+        let selection = try VaultSelection(files: files, only: only, config: config)
+        selection.describe(in: &record.event, config: config)
+        guard selection.isConfigOnly else { throw AgentClient.notRunning }
+        try record.requireConfigAccess()
+        return selection.values()
+    } catch {
+        record.fail(error)
+        throw error
+    }
+}
+
+func showLog(_ options: inout Options) throws {
+    let limit = try options.value("--limit").map { text in
+        guard let limit = Int(text), (1...1000).contains(limit) else { throw UsageError(message: "--limit 只能是 1 到 1000") }
+        return limit
+    }
+    let isJSON = options.flag("--json")
+    try options.finish()
+    let (events, damaged) = try KeyStore.standard.auditLog.entries(limit: limit ?? 50)
+    for event in events { print(isJSON ? String(decoding: try AuditLog.encode(event), as: UTF8.self) : event.summary) }
+    if damaged > 0 { fputs("有 \(damaged) 行无法识别，已跳过\n", stderr) }
+    if events.isEmpty { fputs("还没有调用日志\n", stderr) }
 }
 
 /// Says so when some grants are shorter than the preference.
@@ -482,6 +588,12 @@ func listVaults(_ options: inout Options) throws {
         vaults.forEach { print(prefix + DisplayText.plain($0)) }
         if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
         if !vaults.isEmpty { isEmpty = false }
+        do {
+            for path in try store.listConfigVaults(in: directory) {
+                print(prefix + DisplayText.plain(path) + " [config]")
+                isEmpty = false
+            }
+        } catch { fputs("没有列出纯配置的保险库：\(error.localizedDescription)\n", stderr) }
     }
     if let failure { throw failure }
     if isEmpty { fputs("没有找到保险库文件\n", stderr) }
@@ -504,9 +616,11 @@ func main(_ arguments: [String]) throws {
     case "keys":
         let argument = try options.vault()
         try options.finish()
-        let vault = try VaultFile(path: argument.resolve().path)
-        let levels = try FileRisk(vault, config: KeyStore.standard.loadConfig())
-        vault.keys.forEach { print(DisplayText.plain($0) + (levels.level(of: $0) == .asset ? " [asset]" : "")) }
+        let vault = try Vault(path: argument.resolve().path, config: KeyStore.standard.loadConfig())
+        for key in vault.keys {
+            let level = vault.levels.level(of: key)
+            print(DisplayText.plain(key) + (level == .standard ? "" : " [\(level.rawValue)]"))
+        }
     case "set": try setValue(&options)
     case "risk": try showOrSetRisk(&options)
     case "run": try run(&options, command: split.command)
@@ -520,6 +634,7 @@ func main(_ arguments: [String]) throws {
         try options.finish()
         _ = try ask(.lock)
         print("已收回全部免弹授权，并清除内存中的全部主密钥")
+    case "log": try showLog(&options)
     case "--internal-sops-key":
         let key = try client().fetchSopsKey(nonce: options.positional("编号"))
         try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }

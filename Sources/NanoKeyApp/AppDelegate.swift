@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
     lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
     lazy var quickFill = QuickFillController(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var auditLogWindow = AuditLogWindow(log: service.auditLog) { [weak self] in self?.updateReminder.dismiss() }
     lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
         self?.isBusy ?? true
     }
@@ -51,9 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateReminder.start()
     }
 
-    /// Whether an approval request, quick fill, a setup window or another dialog is waiting for the user.
+    /// Whether an approval request, quick fill, a setup window, the call log or another dialog is waiting for the user.
     var isBusy: Bool {
-        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || directoryPanel != nil
+        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || auditLogWindow.isOpen || directoryPanel != nil
             || NSApplication.shared.modalWindow != nil
     }
 
@@ -133,7 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addNote(isInitialized ? status.headline : "NanoKey：\(status.headline)", to: menu)
         menu.addItem(.separator())
 
-        if isInitialized {
+        // `config` variables need no master key.
+        if isInitialized || !config.allVaults.isEmpty {
             addQuickFill(hotKey, to: menu)
             menu.addItem(.separator())
         }
@@ -162,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         addPreferences(config, startsAtLogin: startsAtLogin, to: menu)
         menu.addItem(.separator())
+        add("查看调用日志…", #selector(showAuditLog), to: menu)
         addNote(version, to: menu)
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
     }
@@ -243,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func showQuickFill() { quickFill.show() }
+    @objc private func showAuditLog() { auditLogWindow.show() }
     @objc private func showGenerate() { setupWindow.show(.generate) }
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func showGenerateNamed() { setupWindow.show(.generate, isNamed: true) }

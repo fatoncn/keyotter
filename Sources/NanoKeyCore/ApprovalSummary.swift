@@ -83,7 +83,8 @@ public struct ApprovalSummary {
 
     /// What the system's Touch ID prompt says.
     public var authenticationReason: String {
-        "允许 \(principal) \(request.lowersRisk ? "把资产类密钥降为普通" : "使用保险库密钥")（\(keySource)）"
+        let action = request.storesPlainText ? "把密钥改为明文配置" : request.lowersRisk ? "把资产类密钥降为普通" : "使用保险库密钥"
+        return "允许 \(principal) \(action)（\(keySource)）"
     }
 
     public var command: String {
@@ -126,6 +127,7 @@ public struct ApprovalSummary {
 
     /// Shown in red below the choices.
     public var warning: String? {
+        if request.storesPlainText { return "改为配置后，值以明文存进 .nanokey.json 并随 Git 同步，之后读写都不再确认，请核对后再放行。" }
         if request.lowersRisk { return "降为普通后，免弹授权最长 7 天，锁屏也不清空，请核对后再放行。" }
         return request.risk == .asset ? "这是资产类密钥，锁屏即清空授权，请核对命令后再放行。" : nil
     }
@@ -137,7 +139,7 @@ public struct ApprovalSummary {
         let count = Set(request.vaults.flatMap(\.keys)).count
         let use = "\(request.operation == .write ? "写" : "读")这 \(count) 个变量"
         let duration = duration.title
-        let end = request.risk == .standard && request.operation == .read ? "锁屏与休眠继续有效。" : "锁屏即失效。"
+        let end = request.risk < .asset && request.operation == .read ? "锁屏与休眠继续有效。" : "锁屏即失效。"
         switch scope {
         case .once: return "仅放行这一次命令，执行后立即清内存。"
         case .session: return "\(duration)内当前 \(principal) 会话\(use)免弹窗，\(end)"
@@ -170,7 +172,7 @@ extension AgentStatus.Grant {
     }
 
     /// The level and what it means for this grant.
-    public var lockNote: String { "\(risk.title)，\(risk == .standard && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }
+    public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }
 
     private var timeLeft: String {
         let (hours, minutes) = (secondsLeft / 60).quotientAndRemainder(dividingBy: 60)
