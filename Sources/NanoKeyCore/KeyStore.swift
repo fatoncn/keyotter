@@ -53,14 +53,37 @@ public struct KeyStore: Sendable {
     public func loadConfig() throws -> NanoKeyConfig { try read(NanoKeyConfig.self, from: configPath) ?? NanoKeyConfig() }
 
     /// Changes some preferences and keeps the others. Writes nothing when `change` throws or a value is not allowed.
+    /// The app and the CLI take turns, so that neither undoes what the other just saved.
     @discardableResult
     public func updateConfig(_ change: (inout NanoKeyConfig) throws -> Void) throws -> NanoKeyConfig {
+        try prepareDirectory()
+        let lock = try lockConfig()
+        defer {
+            _ = flock(lock, LOCK_UN)
+            close(lock)
+        }
         var config = try loadConfig()
         try change(&config)
         try config.validate()
-        try prepareDirectory()
         try AtomicFile.write(JSONEncoder().encode(config), to: configPath, mode: 0o600, replacing: true)
         return config
+    }
+
+    /// Waits briefly rather than forever: the app calls this on its main thread, which also has to react
+    /// when the screen is locked. The file stays, because removing it would let two holders in.
+    private func lockConfig() throws -> Int32 {
+        let fd = open(directory + "/.config.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw NanoKeyError.posix("打开设置锁文件") }
+        for _ in 0..<100 {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                defer { close(fd) }
+                throw NanoKeyError.posix("锁定设置")
+            }
+            usleep(20_000)
+        }
+        close(fd)
+        throw NanoKeyError("设置正在被其他程序修改，请稍后重试")
     }
 
     /// The canonical form of a directory, which has to exist.
