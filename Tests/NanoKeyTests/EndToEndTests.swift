@@ -1,0 +1,217 @@
+import XCTest
+@testable import NanoKeyCore
+
+/// Real `sops`, real `age`, the real `nanokey` binary and a real socket; only the Secure Enclave
+/// and the approval window are replaced.
+final class EndToEndTests: TemporaryDirectoryTestCase {
+    private let sealer = InMemoryKeySealer()
+    private let presented = Recorder<ApprovalRequest>()
+    private var service: AgentService!
+    private var masterKey = ""
+
+    private func startService(
+        deciding decision: ApprovalDecision?, sopsPath: String? = nil, helperPath: String? = nil,
+        approvalTimeout: TimeInterval = 20,
+        now: @escaping () -> TimeInterval = monotonicNow
+    ) throws {
+        let cli = try CodeIdentity(binary: Self.cliPath)
+        service = AgentService(
+            store: KeyStore(directory: directory), sealer: sealer,
+            sops: SopsAdapter(
+                helperPath: helperPath ?? Self.cliPath, sopsPath: sopsPath,
+                helperEnvironment: ["NANOKEY_DATA_DIR": directory]
+            ),
+            trust: { cli.matches($0) }, approvalTimeout: approvalTimeout, now: now
+        )
+        service.approvals.onPresent = { [presented, approvals = service.approvals] request in
+            guard let request else { return }
+            presented.append(request)
+            if let decision { approvals.decide(request.id, decision) }
+        }
+        let secret = try SopsAdapter().generateMasterKey()
+        masterKey = try secret.text
+        try service.initialize(with: secret)
+        try service.start()
+    }
+
+    override func tearDownWithError() throws {
+        service?.stop()
+        try super.tearDownWithError()
+    }
+
+    private func vault(_ name: String, _ values: KeyValuePairs<String, String>) throws -> String {
+        let path = directory + "/" + name
+        for (key, value) in values {
+            let output = try cli("set", "--file", path, key, input: value + "\n")
+            XCTAssertEqual(output.status, 0, output.stderr)
+        }
+        return path
+    }
+
+    func testRunInjectsApprovedValuesInEveryFormat() throws {
+        try startService(deciding: .once)
+        for name in ["a.yaml", "a.json", "a.env"] {
+            let path = try vault(name, ["ONE": "first \"q\" $x", "TWO": "second"])
+            let raw = try String(contentsOfFile: path, encoding: .utf8)
+            XCTAssertFalse(raw.contains("second") || raw.contains("first"), name)
+            XCTAssertEqual(try cli("keys", "--file", path).stdout, "ONE\nTWO\n")
+
+            let all = try cli("run", "--file", path, "--", "/bin/sh", "-c", #"printf '%s|%s|%s' "$ONE" "$TWO" "$MARK""#, environment: ["MARK": "m"])
+            XCTAssertEqual(all.stdout, "first \"q\" $x|second|m", all.stderr)
+            XCTAssertEqual(all.stderr, "")
+
+            let one = try cli("run", "--file", path, "--only", "TWO", "--pristine", "--", "/usr/bin/env", environment: ["MARK": "m"])
+            XCTAssertEqual(one.stdout, "TWO=second\n", one.stderr)
+            XCTAssertEqual(presented.values.last?.vaults, [.init(path: path, keys: ["TWO"])])
+        }
+        let last = try XCTUnwrap(presented.values.last)
+        XCTAssertEqual(last.command, ["/usr/bin/env"])
+        XCTAssertEqual(last.chain[0].name, "nanokey")
+        XCTAssertEqual(service.status.state, .locked, "one-time approvals must not leave the key in memory")
+    }
+
+    func testRunFailures() throws {
+        try startService(deciding: .deny)
+        let path = try vault("a.env", ["ONE": "secretvalue"])
+        let denied = try cli("run", "--file", path, "--", "/usr/bin/env")
+        XCTAssertEqual(denied.status, 1)
+        XCTAssertFalse((denied.stdout + denied.stderr).contains("secretvalue"))
+        XCTAssertEqual(sealer.unsealCount, 0)
+        XCTAssertEqual(presented.values.count, 1)
+        XCTAssertEqual(try cli("run", "--file", path, "--only", "NOPE", "--", "true").status, 1)
+        XCTAssertEqual(try cli("run", "--file", path, "true").status, 2)
+        XCTAssertEqual(presented.values.count, 1, "invalid requests must fail before asking")
+    }
+
+    func testUnansweredRunIsRejected() throws {
+        try startService(deciding: nil, approvalTimeout: 0.3)
+        let path = try vault("a.env", ["ONE": "v"])
+        let output = try cli("run", "--file", path, "--", "/usr/bin/env")
+        XCTAssertEqual(output.status, 1)
+        XCTAssertTrue(output.stderr.contains("超时"))
+    }
+
+    func testSetUpdatesExistingVault() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.yaml", ["ONE": "old", "TWO": "keep"])
+        XCTAssertEqual(chmod(path, 0o640), 0)
+        XCTAssertEqual(try cli("set", "--file", path, "ONE", input: "line1\nline2").status, 0)
+        let output = try cli("run", "--file", path, "--", "/bin/sh", "-c", #"printf '%s|%s' "$ONE" "$TWO""#)
+        XCTAssertEqual(output.stdout, "line1\nline2|keep", output.stderr)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int, 0o640)
+        XCTAssertEqual(presented.values.map(\.operation), [.write, .write, .read])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory).filter { $0.hasSuffix(".tmp") }
+        XCTAssertEqual(leftovers, [])
+    }
+
+    func testNearbySopsConfigCannotDisableEncryption() throws {
+        try startService(deciding: .once)
+        try "creation_rules:\n  - encrypted_regex: '^never$'\n".write(toFile: directory + "/.sops.yaml", atomically: true, encoding: .utf8)
+        let path = try vault("a.yaml", ["ONE": "secretvalue"])
+        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("secretvalue"))
+        XCTAssertEqual(try cli("set", "--file", path, "X_unencrypted", input: "v").status, 1)
+    }
+
+    func testSessionGrantLifecycle() throws {
+        nonisolated(unsafe) var offset: TimeInterval = 0
+        try startService(deciding: .session, now: { monotonicNow() + offset })
+        let path = try vault("a.env", ["ONE": "v"])
+        // The grant is bound to this script. `sh script` is not a one-shot wrapper, so it is the anchor.
+        let script = directory + "/worker.sh"
+        try """
+        while read line; do "\(Self.cliPath)" run --file "\(path)" -- /bin/sh -c 'printf "%s\\n" "$ONE"'; done
+        """.write(toFile: script, atomically: true, encoding: .utf8)
+        let first = try start("/bin/sh", [script], input: "1\n2\n3\n")()
+        XCTAssertEqual(first.stdout, "v\nv\nv\n", first.stderr)
+        XCTAssertEqual(presented.values.count, 1)
+        XCTAssertEqual(sealer.unsealCount, 1)
+        XCTAssertEqual(presented.values[0].anchor?.argv, ["/bin/sh", script])
+        XCTAssertEqual(service.status.state, .unlocked)
+
+        // A sibling worker gets its own prompt.
+        XCTAssertEqual(try start("/bin/sh", [script], input: "1\n")().stdout, "v\n")
+        XCTAssertEqual(presented.values.count, 2)
+
+        let listed = try cli("status")
+        XCTAssertTrue(listed.stdout.contains("活动会话授权：2"), listed.stdout)
+        XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
+        XCTAssertEqual(service.status.grants.count, 1)
+        XCTAssertEqual(service.status.state, .unlocked)
+        XCTAssertEqual(try cli("lock").status, 0)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(service.status.state, .locked)
+
+        XCTAssertEqual(try start("/bin/sh", [script], input: "1\n")().stdout, "v\n")
+        XCTAssertEqual(service.status.grants.count, 1)
+        offset = SessionPolicyStore.lifetime
+        XCTAssertEqual(service.status.grants, [])
+    }
+
+    func testLockCancelsWaitingRequest() throws {
+        try startService(deciding: nil)
+        let path = try vault("a.env", ["ONE": "v"])
+        let finish = try start(Self.cliPath, ["run", "--file", path, "--", "/usr/bin/env"])
+        while presented.values.isEmpty { usleep(20_000) }
+        service.lockNow()
+        let output = finish()
+        XCTAssertEqual(output.status, 1)
+        XCTAssertTrue(output.stderr.contains("锁定"), output.stderr)
+    }
+
+    /// Wraps sops so the test can look at the process and misuse the nonce from the wrong place.
+    func testKeyHelperIsBoundToTheSopsProcess() throws {
+        let wrapper = directory + "/sops-wrapper"
+        try """
+        #!/bin/sh
+        D="\(directory)"
+        /usr/bin/env > "$D/env"
+        eval "$SOPS_AGE_KEY_CMD" > "$D/direct1"
+        eval "$SOPS_AGE_KEY_CMD" > "$D/direct2"
+        /bin/sh -c "$SOPS_AGE_KEY_CMD; echo \\$? > '$D/grandchild.status'" > "$D/grandchild" 2>/dev/null
+        exec "\(try SopsAdapter.locate("sops"))" "$@"
+        """.write(toFile: wrapper, atomically: true, encoding: .utf8)
+        // Runs as the helper, so its parent is the real sops binary, whose environment ps can show.
+        let helper = directory + "/helper wrapper"
+        try """
+        #!/bin/sh
+        /bin/ps eww -o command= -p $PPID >> "\(directory)/ps"
+        exec "\(Self.cliPath)" "$@"
+        """.write(toFile: helper, atomically: true, encoding: .utf8)
+        for script in [wrapper, helper] { XCTAssertEqual(chmod(script, 0o755), 0) }
+        try startService(deciding: .once, sopsPath: wrapper, helperPath: helper)
+        let path = try vault("a.env", ["ONE": "v"])
+        let interference = ["SOPS_AGE_KEY": "bogus", "SOPS_AGE_KEY_FILE": "/nonexistent"]
+        let output = try cli("run", "--file", path, "--", "/usr/bin/printenv", "ONE", environment: interference)
+        XCTAssertEqual(output.stdout, "v\n", output.stderr)
+
+        let read = { (name: String) in try String(contentsOfFile: self.directory + "/" + name, encoding: .utf8) }
+        XCTAssertEqual(try read("direct1"), masterKey)
+        XCTAssertEqual(try read("direct2"), masterKey)
+        XCTAssertEqual(try read("grandchild"), "", "only a direct child of sops may fetch the key")
+        XCTAssertEqual(try read("grandchild.status"), "1\n")
+        XCTAssertTrue(try read("ps").contains("--input-type"), "ps must have seen the real sops process")
+        for name in ["ps", "env"] {
+            let text = try read(name)
+            XCTAssertTrue(text.contains("--internal-sops-key"), name)
+            XCTAssertFalse(text.contains("AGE-SECRET-KEY"), name)
+            XCTAssertFalse(text.contains("SOPS_AGE_KEY=") || text.contains("SOPS_AGE_KEY_FILE="), name)
+        }
+        // After sops has exited the nonce is worthless even to the genuine helper.
+        let nonce = try XCTUnwrap(try read("env").split(separator: "\n").first { $0.hasPrefix("SOPS_AGE_KEY_CMD=") }?.split(separator: " ").last)
+        XCTAssertEqual(try cli("--internal-sops-key", String(nonce)).stdout, "")
+    }
+
+    func testForeignClientIsRejected() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "v"])
+        // This test process speaks the protocol correctly but is not the nanokey binary.
+        let client = AgentClient(socketPath: directory + "/agent.sock") { _ in true }
+        for request in [AgentRequest.status, .lock, .run(files: [path], only: nil)] {
+            guard case .failure(let message) = try client.send(request) else { return XCTFail("must be refused") }
+            XCTAssertTrue(message.contains("不是配套版本"), message)
+        }
+        XCTAssertTrue(presented.values.isEmpty)
+        let wary = AgentClient(socketPath: directory + "/agent.sock") { _ in false }
+        XCTAssertThrowsError(try wary.send(.status))
+    }
+}
