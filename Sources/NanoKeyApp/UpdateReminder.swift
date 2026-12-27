@@ -106,7 +106,7 @@ final class UpdatePanel: NSPanel {
         ])
         contentView = stack
         setContentSize(stack.fittingSize)
-        if let screen = NSScreen.main?.visibleFrame {
+        if let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
             setFrameTopLeftPoint(NSPoint(x: screen.maxX - frame.width - 16, y: screen.maxY - 16))
         }
     }

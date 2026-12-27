@@ -271,7 +271,7 @@ Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.
 rm -rf /Applications/NanoKey.app
 rm -f ~/.local/bin/nanokey
 rm -rf ~/Library/Application\ Support/NanoKey
-defaults delete com.fatoncn.nanokey 2>/dev/null
+defaults delete com.fatoncn.nanokey 2>/dev/null || true
 ```
 
 ## License

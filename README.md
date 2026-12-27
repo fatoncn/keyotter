@@ -354,7 +354,7 @@ NanoKey 没有遥测、统计或崩溃上报。唯一的网络请求是检查新
 rm -rf /Applications/NanoKey.app
 rm -f ~/.local/bin/nanokey
 rm -rf ~/Library/Application\ Support/NanoKey
-defaults delete com.fatoncn.nanokey 2>/dev/null
+defaults delete com.fatoncn.nanokey 2>/dev/null || true
 ```
 
 保险库文件不受影响，仍可用恢复码和 `sops` 解密。
