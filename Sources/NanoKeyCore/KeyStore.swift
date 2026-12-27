@@ -144,8 +144,7 @@ public struct KeyStore: Sendable {
     public func key(toCreate path: String, requested: String?) throws -> MasterKey {
         // The directory of a new project does not exist yet.
         let parent = Self.canonicalAncestor(of: (path as NSString).deletingLastPathComponent)
-        let config = try loadConfig()
-        if let binding = config.vault(containing: parent) {
+        if let binding = try loadConfig().vault(containing: parent) {
             guard requested == nil || requested == binding.key else {
                 throw NanoKeyError("密钥库「\(binding.name)」只能使用主密钥「\(binding.key)」，不能用 --key \(DisplayText.plain(requested ?? ""))")
             }
@@ -154,7 +153,7 @@ public struct KeyStore: Sendable {
         if let requested { return try key(named: requested) }
         let keys = try loadKeys()
         guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，请先初始化") }
-        guard keys.map(\.name) == [Self.defaultName], config.allVaults.count <= 1 else {
+        guard keys.map(\.name) == [Self.defaultName], try loadConfig().allVaults.count <= 1 else {
             throw NanoKeyError("本机主密钥有 \(keys.map(\.name).joined(separator: "、"))，而目标不在任何已绑定的密钥库里：请用 --key <名称> 指定主密钥，或用 -v <密钥库> 写入对应的密钥库")
         }
         return keys[0]

@@ -86,12 +86,8 @@ struct Options {
         return (try KeyStore.standard.selectedVault(name), name != nil)
     }
 
-    /// The vault named by `-p <project> -e <environment>`, if given.
-    mutating func projectVault(in directory: VaultBinding?) throws -> String? {
-        try project().map { try KeyStore.standard.vaultPath(project: $0.name, environment: $0.environment, in: directory) }
-    }
-
-    private mutating func project() throws -> (name: String, environment: String)? {
+    /// `-p <project> -e <environment>`, if given.
+    mutating func project() throws -> (name: String, environment: String)? {
         switch (try value("--project", short: "-p"), try value("--env", short: "-e")) {
         case (nil, nil): return nil
         case (let project?, let environment?): return (project, environment)
@@ -101,12 +97,9 @@ struct Options {
 
     /// Exactly one vault: `--file`, or project and environment. Only reads the arguments; `resolve` looks it up.
     mutating func vault() throws -> VaultArgument {
-        let name = try value("--vault", short: "-v")
-        switch (try value("--file"), try project()) {
-        case (let file?, nil): return VaultArgument(vaultName: name, target: .file(file))
-        case (nil, let project?): return VaultArgument(vaultName: name, target: .project(project.name, environment: project.environment))
-        default: throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一")
-        }
+        let vault = try VaultArgument(vaultName: value("--vault", short: "-v"), file: value("--file"), project: project())
+        guard (vault.file == nil) != (vault.project == nil) else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
+        return vault
     }
 
     /// Resolves `--file`. A full path needs no `-v`, but must not contradict it.
@@ -149,26 +142,21 @@ struct Options {
     }
 }
 
-/// A vault as named on the command line. Resolve it after `Options.finish()`, so that a mistake in the arguments,
+/// A vault as named on the command line, with either `file` or `project`. Resolve it after `Options.finish()`, so that a mistake in the arguments,
 /// such as a secret typed among them, is reported as one, whatever the state of the vault directories.
 struct VaultArgument {
-    enum Target { case file(String), project(String, environment: String) }
     let vaultName: String?
-    let target: Target
+    let file: String?
+    let project: (name: String, environment: String)?
 
     /// Reading may fall back to the vault directory around the working directory or the default one; writing may
     /// not, as soon as there is more than one place to write to.
     func resolve(forWriting: Bool = false) throws -> (path: String, isProject: Bool) {
         let store = KeyStore.standard
-        if forWriting, vaultName == nil {
-            if case .file(let file) = target, KeyStore.isFileSystemPath(file) {} else { try store.requireOnlyOneDestination() }
-        }
+        if forWriting, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination() }
         let vault = try store.selectedVault(vaultName)
-        switch target {
-        case .file(let file): return (try Options.path(for: file, in: (vault, vaultName != nil)), false)
-        case .project(let name, let environment):
-            return (try store.vaultPath(project: name, environment: environment, in: vault), true)
-        }
+        if let project { return (try store.vaultPath(project: project.name, environment: project.environment, in: vault), true) }
+        return (try Options.path(for: file ?? "", in: (vault, vaultName != nil)), false)
     }
 }
 
@@ -301,7 +289,8 @@ func setValue(_ options: inout Options) throws {
 func run(_ options: inout Options, command: [String]?) throws {
     let directory = try options.directory()
     let files = try options.values("--file").map { try Options.path(for: $0, in: directory) }
-        + [options.projectVault(in: directory.vault)].compactMap { $0 }
+        + [options.project()].compactMap { $0 }
+        .map { try KeyStore.standard.vaultPath(project: $0.name, environment: $0.environment, in: directory.vault) }
     let hints = try options.hints()
     let only = try options.value("--only")?.split(separator: ",").map(String.init)
     let pristine = options.flag("--pristine")
