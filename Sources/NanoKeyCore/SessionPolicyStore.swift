@@ -56,12 +56,32 @@ public enum SessionAnchor {
     /// and script-based agents run as `node <script>`. The arguments are chosen by the process itself,
     /// but claiming to be an agent can only move the anchor inwards, to a narrower grant.
     static func isAgent(_ node: ProcessNode) -> Bool {
-        var candidates = [node.name] + node.argv.prefix(1)
-        if interpreters.contains(where: node.name.lowercased().hasPrefix) { candidates += node.argv.dropFirst().prefix(1) }
-        return candidates.contains {
-            let name = ($0 as NSString).lastPathComponent.lowercased()
-            return agents.contains(name.hasSuffix(".js") ? String(name.dropLast(3)) : name)
+        ([node.name] + node.argv.prefix(1) + [interpretedProgram(node)].compactMap { $0 }).contains {
+            var name = ($0 as NSString).lastPathComponent.lowercased()
+            for suffix in [".js", ".mjs", ".cjs"] where name.hasSuffix(suffix) { name.removeLast(suffix.count) }
+            return agents.contains(name)
         }
+    }
+
+    /// The script or module an interpreter was started with, skipping the interpreter's own options.
+    private static func interpretedProgram(_ node: ProcessNode) -> String? {
+        let name = node.name.lowercased()
+        guard interpreters.contains(where: name.hasPrefix) else { return nil }
+        let isPython = name.hasPrefix("python")
+        let inlineCode: Set<String> = isPython ? ["-c"] : ["-e", "--eval", "-p", "--print"]
+        let takesValue: Set<String> = isPython
+            ? ["-W", "-X"] : ["-r", "--require", "--import", "--loader", "--experimental-loader"]
+        var arguments = node.argv.dropFirst()
+        while let argument = arguments.popFirst() {
+            if inlineCode.contains(argument) { return nil }
+            if argument == "--" || (isPython && argument == "-m") { return arguments.first }
+            if takesValue.contains(argument) {
+                _ = arguments.popFirst()
+            } else if !argument.hasPrefix("-") {
+                return argument
+            }
+        }
+        return nil
     }
 
     /// The first entry is the verified CLI, which itself lives inside NanoKey.app and is never a host.
@@ -74,10 +94,11 @@ public enum SessionAnchor {
     /// the outermost process below the host, because inner ones such as `npm` or `make` end with the command.
     public static func select(from chain: [ProcessNode]) -> ProcessNode? {
         let session = session(of: chain)
-        if let agent = session.last(where: isAgent) { return agent }
-        if let worker = session.last(where: { !isWrapper($0) }) { return worker }
-        // Only wrappers below the host: bind to the one directly beneath it, never to the client itself.
-        return session.count > 1 && session.count < chain.count ? session.last : nil
+        let candidates = session.dropFirst()  // never the client itself
+        if let agent = candidates.last(where: isAgent) { return agent }
+        if let worker = candidates.last(where: { !isWrapper($0) }) { return worker }
+        // Only wrappers below the host: bind to the one directly beneath it.
+        return session.count < chain.count ? candidates.last : nil
     }
 }
 

@@ -120,6 +120,21 @@ final class SessionPolicyTests: XCTestCase {
             let chain = [client, node(11, 10, "/usr/bin/make"), node(10, 9, "/bin/zsh", inline), agent, node(8, 5, "/bin/zsh", ["-zsh"]), terminal]
             XCTAssertEqual(select(chain), 9, path)
         }
+        let interpreted: [(String, [String], Bool)] = [
+            ("node", ["--max-old-space-size=4096", "/opt/lib/codex.js"], true), ("node", ["--no-warnings", "/opt/bin/gemini"], true),
+            ("node", ["/opt/lib/codex.mjs"], true), ("node", ["-r", "/x/hook.js", "--import", "y", "/opt/lib/codex.cjs"], true),
+            ("python3", ["-m", "aider"], true), ("python3", ["-u", "/opt/bin/aider"], true),
+            ("python3.12", ["-X", "dev", "-W", "ignore", "-m", "aider", "--yes"], true), ("python3", ["--", "/opt/bin/aider"], true),
+            ("node", ["-r", "/x/codex.js", "/x/server.js"], false), ("node", ["-e", "codex"], false),
+            ("node", ["/x/server.js", "codex"], false), ("python3", ["-c", "aider"], false), ("python3", ["-m"], false)
+        ]
+        for (name, arguments, expected) in interpreted {
+            XCTAssertEqual(SessionAnchor.isAgent(node(9, 8, "/opt/bin/" + name, [name] + arguments)), expected, "\(name) \(arguments)")
+        }
+        // The client is never the anchor, whatever it calls itself.
+        let disguised = node(12, 8, "/Applications/NanoKey.app/Contents/Helpers/nanokey", ["claude"])
+        XCTAssertEqual(select([disguised, node(8, 5, "/bin/zsh", ["-zsh"]), terminal]), 8)
+        XCTAssertNil(select([disguised, terminal]))
         // Mentioning an agent in some other argument proves nothing.
         XCTAssertFalse(SessionAnchor.isAgent(node(9, 8, "/bin/cat", ["cat", "claude"])))
     }
