@@ -102,7 +102,7 @@ To put a secret into a web page or any other app without opening a terminal:
 2. An empty search field lists the 5 most recently used secrets. Type a variable or project name, such as `webapp token`, to search all vaults.
 3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID.
 
-Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches the default vault directory only.
+Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches the default vault directory only.
 
 Copied secrets are marked so that clipboard managers following [nspasteboard.org](http://nspasteboard.org) do not record them, and they are not synced to other devices.
 
