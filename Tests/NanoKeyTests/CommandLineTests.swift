@@ -12,7 +12,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(help.status, 0)
         XCTAssertEqual(help.stderr, "")
         let rules = [
-            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list --all", "-v <密钥库>", "一次 run 不能混用两把", "nanokey recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
+            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list --all", "-v <密钥库>", "一次 run 不能混用两把",
+            "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认库也要写 -v default", "nanokey recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
             "默认有效 2 小时", "--grant-ttl <30m|2h|8h>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
@@ -128,6 +129,17 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try cli("keys", "--file", "./work.yaml", in: other).stdout, "IN_CWD\n")
         XCTAssertEqual(try cli("config", "--clear-vault-dir").status, 0)
         XCTAssertEqual(try cli("keys", "--file", "work.yaml", in: other).stdout, "IN_CWD\n")
+    }
+
+    /// With one key and one vault directory there is nothing to choose, so nothing has to be said.
+    func testSetNeedsNoVaultNameWhenThereIsOnlyOne() throws {
+        let vaults = directory + "/vaults"
+        try KeyStore(directory: directory).create(
+            secret: try SopsAdapter().generateMasterKey(), sealer: InMemoryKeySealer(), sops: SopsAdapter(), vaultDirectory: vaults
+        )
+        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--file", "llm.yaml", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("list").stdout, "llm.yaml\nweb/dev.yaml\n")
     }
 
     func testDefaultDirectoryResolution() throws {

@@ -159,7 +159,8 @@ nanokey recipient --key work       # the public key
 ```
 
 - Your existing master key and default directory stay as they are; both are named `default`.
-- Inside `~/work-secrets` you can leave out `-v work`. Elsewhere, commands without `-v` use the default directory.
+- **Writes must say where they go.** With more than one vault directory or master key, `set` needs `-v <directory>`, even `-v default`, or a `--file` path starting with `/`, `~/`, `./` or `../`. Otherwise it fails, lists the directories to choose from and writes nothing.
+- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the default directory.
 - Each directory uses only its own key: new files in `~/work-secrets` are always encrypted to `work`, and files that belong to another key are refused.
 - One `run` uses one master key, and a grant for one side never opens the other.
 - Bind a repository you have already cloned with `nanokey config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
@@ -180,7 +181,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
 - Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
-- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
+- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
 
 ### 4. Choosing a scope
@@ -233,7 +234,7 @@ nanokey init --key work --vault-dir ~/work-secrets             # or import
 nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
 
-- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set` and `run`. Without it, the one around the working directory is used, or else the default one.
+- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set` and `run`. Without it, the one around the working directory is used, or else the default one. With more than one vault directory or master key, `set` does not fall back and needs `-v` or an explicit `--file` path.
 - **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
 - **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
 - **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
