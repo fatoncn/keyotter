@@ -1,4 +1,5 @@
 import CryptoKit
+import LocalAuthentication
 import XCTest
 @testable import NanoKeyCore
 
@@ -34,18 +35,28 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
     }
 
+    /// Creating a user-presence key needs a login password on the machine, which hosted CI runners may lack.
+    private func skipUnlessKeysCanBeSealed() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try XCTSkipUnless(LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil), "No password set on this runner")
+    }
+
+    private func countRecoveryCodes(_ text: String) throws -> Int {
+        try NSRegularExpression(pattern: "AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+").numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
     /// Creating a user-presence key does not prompt; only using it would.
     func testInitShowsRecoveryCodeOnATerminal() throws {
-        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try skipUnlessKeysCanBeSealed()
         let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
-        XCTAssertEqual(output.stdout.components(separatedBy: "AGE-SECRET-KEY-1").count, 2)
+        XCTAssertEqual(try countRecoveryCodes(output.stdout), 1)
         let store = KeyStore(directory: directory)
         XCTAssertNotNil(try store.load())
 
         // A second key with its vault directory, in one step.
         let work = directory + "/work-secrets"
         let named = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init", "--key", "work", "--vault-dir", work])()
-        XCTAssertEqual(named.stdout.components(separatedBy: "AGE-SECRET-KEY-1").count, 2, named.stdout)
+        XCTAssertEqual(try countRecoveryCodes(named.stdout), 1)
         XCTAssertTrue(named.stdout.contains("密钥库 work：\(work) · 主密钥 work"), named.stdout)
         XCTAssertEqual(try store.loadConfig().vaults, [VaultBinding(name: "work", path: work, key: "work")])
         XCTAssertNotEqual(try store.load("work")?.recipient, try store.load()?.recipient)
@@ -56,7 +67,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(rejected.status, 2)
         XCTAssertFalse((rejected.stdout + rejected.stderr).contains(fakeKey))
 
-        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try skipUnlessKeysCanBeSealed()
         let key = try SopsAdapter().generateMasterKey()
         let imported = try cli("import", input: key.text + "\n")
         XCTAssertEqual(imported.status, 0, imported.stderr)

@@ -361,7 +361,7 @@ func showStatus() throws {
     guard case .status(let status) = try ask(.status) else { throw NanoKeyError("响应异常") }
     let config = try KeyStore.standard.loadConfig()
     print("状态：\(status.headline)")
-    for key in status.keys { print("主密钥 \(key.name)：\(key.recipient) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
+    for key in status.keys { print("主密钥 \(key.name)：\(DisplayText.recipient(key.recipient)) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
     for vault in config.allVaults { print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)") }
     print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(productionNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")

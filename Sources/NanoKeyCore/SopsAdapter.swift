@@ -117,12 +117,15 @@ public struct SopsAdapter: Sendable {
         return try Self.masterKey(in: output)
     }
 
+    /// `PQ` marks the post-quantum keys that `age-keygen` creates by default since 1.4.
+    private static let keyPrefixes = ["AGE-SECRET-KEY-1", "AGE-SECRET-KEY-PQ-1"].map { Data($0.utf8) }
+
     /// Accepts a bare key or the contents of an age identity file holding exactly one key.
     public static func masterKey(in data: Data) throws -> SecretBuffer {
         let lines = data.split { $0 == 0x0A || $0 == 0x0D }.filter { $0.first != UInt8(ascii: "#") }
-        guard lines.count == 1, var line = lines.first.map({ Data($0) }), line.starts(with: Data("AGE-SECRET-KEY-1".utf8)),
+        guard lines.count == 1, var line = lines.first.map({ Data($0) }), keyPrefixes.contains(where: line.starts),
               line.allSatisfy({ $0 > 0x20 && $0 < 0x7F })
-        else { throw NanoKeyError("不是有效的恢复码：应为一行 AGE-SECRET-KEY-1…") }
+        else { throw NanoKeyError("不是有效的恢复码：应为一行 AGE-SECRET-KEY-1… 或 AGE-SECRET-KEY-PQ-1…") }
         return SecretBuffer(consuming: &line)
     }
 

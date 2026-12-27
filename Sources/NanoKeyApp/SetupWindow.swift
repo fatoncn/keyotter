@@ -65,9 +65,9 @@ struct SetupView: View {
             } else {
                 Text(mode == .generate
                     ? "将生成新的 age 主密钥，由本机安全隔区封存，解封需要通过 Touch ID 或登录密码。"
-                    : "粘贴 AGE-SECRET-KEY-1… 恢复码，它会由本机安全隔区封存。")
+                    : "粘贴 AGE-SECRET-KEY-1… 或 AGE-SECRET-KEY-PQ-1… 恢复码，它会由本机安全隔区封存。")
                 if isNamed { nameAndDirectory }
-                if mode == .importCode { SecureField("AGE-SECRET-KEY-1…", text: $input) }
+                if mode == .importCode { SecureField("AGE-SECRET-KEY-…", text: $input) }
                 HStack {
                     Spacer()
                     Button(mode == .generate ? "生成" : "导入", action: submit)

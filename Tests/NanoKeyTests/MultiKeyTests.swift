@@ -285,9 +285,9 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         try createVault(work + "/misplaced.yaml", for: defaultKey)
         assertThrows("文件位于密钥库「work」（主密钥 work），但收件人属于主密钥「default」") { _ = try choose(self.work + "/misplaced.yaml") }
         try createVault(work + "/unknown.yaml", for: stranger)
-        assertThrows(stranger) { _ = try choose(self.work + "/unknown.yaml") }
+        assertThrows(String(stranger.prefix(80))) { _ = try choose(self.work + "/unknown.yaml") }
         try createVault(directory + "/outside/unknown.yaml", for: stranger)
-        assertThrows(stranger) { _ = try choose(self.directory + "/outside/unknown.yaml") }
+        assertThrows(String(stranger.prefix(80))) { _ = try choose(self.directory + "/outside/unknown.yaml") }
         try createVault(directory + "/outside/both.yaml", for: defaultKey, workKey)
         assertThrows("多把主密钥（default、work）") { _ = try choose(self.directory + "/outside/both.yaml") }
         // Inside a vault directory there is no doubt.
@@ -543,6 +543,30 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try read("-v", "work", "-p", "web", "-e", "dev").stdout, "v\n")
         XCTAssertEqual(sealer.recipients.values, [recipient])
         XCTAssertEqual(service.status.keys.map(\.name), ["default", "work"])
+    }
+
+    func testPostQuantumKeyWorksEverywhere() throws {
+        let sops = SopsAdapter()
+        try startService(deciding: .once, withBothKeys: false)
+        for (name, path) in [("default", personal), ("work", work)] {
+            try store.create(secret: sops.generatePostQuantumKey(), sealer: sealer, sops: sops, name: name, vaultDirectory: path)
+        }
+        let recipient = try store.key(named: "work").recipient
+        XCTAssertTrue(recipient.hasPrefix("age1pq1"))
+        XCTAssertGreaterThan(recipient.count, 1900)
+        for name in ["a.yaml", "a.json", "a.env"] {
+            for value in ["first", "second"] {
+                XCTAssertEqual(try cli("set", "-v", "work", "--file", name, "ONE", input: value).stderr, "", name)
+                XCTAssertEqual(try recipients(work + "/" + name), [recipient], name)
+                XCTAssertEqual(try read("-v", "work", "--file", name).stdout, value + "\n", name)
+            }
+        }
+        XCTAssertEqual(Set(sealer.recipients.values), [recipient])
+
+        let status = try cli("status").stdout
+        XCTAssertTrue(status.contains("主密钥 work：\(recipient.prefix(20))…\(recipient.suffix(12)) · "), status)
+        XCTAssertFalse(status.contains(recipient))
+        XCTAssertEqual(try cli("recipient", "--key", "work").stdout, recipient + "\n")
     }
 
     func testVaultReformattedByAnotherToolStillOpens() throws {

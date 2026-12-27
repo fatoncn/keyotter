@@ -73,6 +73,22 @@ final class InterfaceTests: XCTestCase {
         XCTAssertEqual(outside.keySource, "密钥库 未绑定 · 主密钥 work")
     }
 
+    /// A post-quantum public key has about 2,000 characters, which once pushed the command out of sight.
+    func testLongPublicKeysAreShortenedInTheDetails() {
+        let classic = "age1" + String(repeating: "q", count: 58)
+        let postQuantum = "age1pq1" + String(repeating: "x", count: 1940) + "abcdefghijkl"
+        XCTAssertEqual(DisplayText.recipient(classic), classic)
+        XCTAssertEqual(DisplayText.recipient(postQuantum), "age1pq1xxxxxxxxxxxxx…abcdefghijkl")
+        let height = { (recipient: String) in
+            let request = ApprovalRequest(
+                operation: .read, vaults: [VaultSummary(path: "/Users/demo/work-secrets/api/dev.yaml", keys: ["A"], vaultName: "work")],
+                tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 8, "/x/nanokey")], keyName: "work", recipient: recipient, home: "/Users/demo"
+            )
+            return self.size(ApprovalDetails(request: request).frame(width: 410)).height
+        }
+        XCTAssertEqual(height(postQuantum), height(classic))
+    }
+
     func testSetupAsksForANameOnlyWhenNeeded() {
         let service = AgentService(
             store: KeyStore(directory: "/nonexistent"), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false }

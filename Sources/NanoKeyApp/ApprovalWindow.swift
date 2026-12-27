@@ -255,7 +255,7 @@ struct ApprovalDetails: View {
             }
             section("主密钥") {
                 code(request.keyName)
-                if let recipient = request.recipient { code(recipient) }
+                if let recipient = request.recipient { code(DisplayText.recipient(recipient)) }
             }
             section("执行程序") {
                 code(DisplayText.plain(request.operation == .read ? request.command.first ?? "" : request.chain.first?.path ?? ""))
