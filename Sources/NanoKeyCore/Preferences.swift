@@ -5,7 +5,8 @@ import Foundation
 public enum GrantDuration: Int, CaseIterable, Sendable {
     case halfHour = 1800, twoHours = 7200, eightHours = 28800, oneDay = 86400, sevenDays = 604800
 
-    public static let standard = GrantDuration.twoHours
+    /// Preselected unless the user prefers another one. Requests it is too long for get `strictLimit`.
+    public static let standard = GrantDuration.sevenDays
     /// The longest a grant for `asset` variables or for writing may last.
     public static let strictLimit = GrantDuration.twoHours
 
@@ -84,9 +85,9 @@ public struct VaultBinding: Codable, Equatable, Sendable {
 
 /// User preferences, kept next to the keystore. Holds no secrets.
 public struct NanoKeyConfig: Codable, Equatable, Sendable {
-    /// Scopes that may be preselected without the caller asking. Wider ones always need a deliberate choice.
-    public static let selectableScopes: [GrantScope] = [.once, .session]
-    public static let standardScope = GrantScope.session
+    /// Scopes the user may have preselected. A request that does not allow the preferred one starts at a narrower one.
+    public static let selectableScopes = GrantScope.allCases
+    public static let standardScope = GrantScope.project
 
     /// The vault directory named "default", which belongs to the master key named "default".
     public var defaultVaultDir: String?
@@ -101,7 +102,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
 
     public init() {}
 
-    /// A preference that is missing, damaged or not on offer falls back to its default instead of making
+    /// A preference that is missing, damaged or unknown falls back to its default instead of making
     /// the whole file unreadable.
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -110,8 +111,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
         vaults = try values.decodeIfPresent([VaultBinding].self, forKey: .vaults)
         grantDurationSeconds = (try? values.decode(Int.self, forKey: .grantDurationSeconds))
             .flatMap(GrantDuration.init(rawValue:))?.rawValue
-        defaultScope = (try? values.decode(GrantScope.self, forKey: .defaultScope))
-            .flatMap { Self.selectableScopes.contains($0) ? $0 : nil }
+        defaultScope = try? values.decode(GrantScope.self, forKey: .defaultScope)
         quickFillHotKeyEnabled = try? values.decode(Bool.self, forKey: .quickFillHotKeyEnabled)
     }
 
@@ -119,9 +119,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
 
     public var grantDuration: GrantDuration { grantDurationSeconds.flatMap(GrantDuration.init(rawValue:)) ?? .standard }
 
-    public var preselectedScope: GrantScope {
-        defaultScope.flatMap { Self.selectableScopes.contains($0) ? $0 : nil } ?? Self.standardScope
-    }
+    public var preselectedScope: GrantScope { defaultScope ?? Self.standardScope }
 
     // MARK: Vault directories
 
@@ -183,9 +181,6 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
         }
         if let grantDurationSeconds, GrantDuration(rawValue: grantDurationSeconds) == nil {
             throw NanoKeyError("默认预选时长只能是 \(GrantDuration.allCases.map(\.title).joined(separator: "、"))")
-        }
-        if let defaultScope, !Self.selectableScopes.contains(defaultScope) {
-            throw NanoKeyError("默认预选范围只能是仅本次或当前会话")
         }
     }
 }

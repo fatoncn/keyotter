@@ -14,12 +14,13 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let rules = [
             "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list --all", "-v <密钥库>", "一次 run 不能混用两把",
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认库也要写 -v default", "nanokey recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
-            "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
+            "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
-            "预选有效 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
+            "普通变量的读取授权最长 7 天", "不能选 host，最长 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | nanokey set -p", "nanokey risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "nanokey log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
+        XCTAssertFalse(help.stdout.contains("--scope session"), "agents copy the example, which would override the user's preference")
         XCTAssertTrue((40...58).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
@@ -257,8 +258,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(old.defaultVaultDir, "/Users/demo/vaults")
         XCTAssertNil(old.grantDurationSeconds)
         XCTAssertNil(old.defaultScope)
-        XCTAssertEqual(old.grantDuration, .twoHours)
-        XCTAssertEqual(old.preselectedScope, .session)
+        XCTAssertEqual(old.grantDuration, .sevenDays)
+        XCTAssertEqual(old.preselectedScope, .project)
         XCTAssertTrue(old.usesQuickFillHotKey)
 
         // Changing one preference keeps the directory, even one that is not mounted right now.
@@ -269,16 +270,16 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
 
     func testUnknownPreferencesFallBackToDefaults() throws {
         for json in [
-            #"{"defaultVaultDir":"/v","grantDurationSeconds":999999,"defaultScope":"host"}"#,
-            #"{"defaultVaultDir":"/v","grantDurationSeconds":-1,"defaultScope":"project"}"#,
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":999999,"defaultScope":""}"#,
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":-1,"defaultScope":"Host"}"#,
             #"{"defaultVaultDir":"/v","grantDurationSeconds":"8h","defaultScope":"forever"}"#,
             #"{"defaultVaultDir":"/v","grantDurationSeconds":null,"defaultScope":7,"quickFillHotKeyEnabled":"no","later":true}"#
         ] {
             try writeConfig(json)
             let config = try KeyStore(directory: directory).loadConfig()
             XCTAssertEqual(config.defaultVaultDir, "/v", json)
-            XCTAssertEqual(config.grantDuration, .twoHours, json)
-            XCTAssertEqual(config.preselectedScope, .session, json)
+            XCTAssertEqual(config.grantDuration, .sevenDays, json)
+            XCTAssertEqual(config.preselectedScope, .project, json)
             XCTAssertTrue(config.usesQuickFillHotKey, json)
         }
     }
@@ -286,19 +287,30 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     func testPreferencesAreValidatedBeforeWriting() throws {
         let store = KeyStore(directory: directory)
         XCTAssertThrowsError(try store.updateConfig { $0.grantDurationSeconds = 3600 })
-        for scope in [GrantScope.project, .host] { XCTAssertThrowsError(try store.updateConfig { $0.defaultScope = scope }) }
         for arguments in [
-            ["--grant-ttl", "1h"], ["--grant-ttl", "7200"], ["--grant-ttl"], ["--default-scope", "project"],
-            ["--default-scope", "host"], ["--default-scope", ""], ["--grant-ttl", "8h", "--default-scope", "host"],
+            ["--grant-ttl", "1h"], ["--grant-ttl", "7200"], ["--grant-ttl"], ["--default-scope", "forever"],
+            ["--default-scope", "Host"], ["--default-scope", ""], ["--default-scope"], ["--grant-ttl", "8h", "--default-scope", "all"],
             ["--grant-ttl", "8h", "extra"]
         ] {
             let output = try start(Self.cliPath, ["config"] + arguments)()
             XCTAssertEqual(output.status, 2, "\(arguments)")
         }
         XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("nanokey: --grant-ttl 只能是 30m、2h、8h、24h、7d\n"))
+        XCTAssertTrue(try cli("config", "--default-scope", "all").stderr.hasPrefix("nanokey: --default-scope 只能是 once、session、project、host\n"))
         // One bad setting stops all of them.
         XCTAssertEqual(try cli("config", "--grant-ttl", "8h", "--vault-dir", directory + "/missing").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
+    }
+
+    func testEveryScopeCanBePreferred() throws {
+        XCTAssertEqual(NanoKeyConfig.selectableScopes, [.once, .session, .project, .host])
+        let store = KeyStore(directory: directory)
+        for scope in NanoKeyConfig.selectableScopes {
+            let output = try cli("config", "--default-scope", scope.rawValue)
+            XCTAssertEqual(output.stdout, "默认预选范围：\(scope.title)，资产类密钥仍预选仅本次\n", output.stderr)
+            XCTAssertEqual(try store.loadConfig().defaultScope, scope)
+            XCTAssertEqual(try store.loadConfig().preselectedScope, scope)
+        }
     }
 
     func testDamagedConfigIsNotOverwritten() throws {
@@ -315,8 +327,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let lost = Recorder<String>()
         DispatchQueue.concurrentPerform(iterations: 2) { writer in
             for round in 0..<40 {
-                let duration = GrantDuration.allCases[round % 3].rawValue
-                let scope = NanoKeyConfig.selectableScopes[round % 2]
+                let duration = GrantDuration.allCases[round % 5].rawValue
+                let scope = NanoKeyConfig.selectableScopes[round % 4]
                 do {
                     try store.updateConfig { if writer == 0 { $0.grantDurationSeconds = duration } else { $0.defaultScope = scope } }
                     let saved = try store.loadConfig()
@@ -350,7 +362,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try service.start()
         defer { service.stop() }
         let initial = try cli("status").stdout
-        XCTAssertTrue(initial.contains("默认预选时长：2 小时（默认）\n默认预选范围：当前会话（默认）\n"), initial)
+        XCTAssertTrue(initial.contains("默认预选时长：7 天（默认）；资产类密钥和写入最长 2 小时\n默认预选范围：当前项目（默认）\n"), initial)
 
         let vaults = directory + "/vaults"
         try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)

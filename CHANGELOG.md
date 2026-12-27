@@ -4,6 +4,24 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.6.1] - 2026-12-27
+
+升级时请同时替换 App 和命令行工具，并重启 App。自己设置过的默认时长和范围保持不变，已有的主密钥和密钥库原样可用。
+
+### 变更
+
+- **默认预选时长改为 7 天**（原为 2 小时），只用于普通变量的读取。资产类密钥和写入仍然最长 2 小时。
+- **默认预选范围改为「当前项目」**（原为「当前会话」），并且四档都可以设为默认，包括「整个应用」：在菜单里选，或执行 `nanokey config --default-scope <once|session|project|host>`。
+  - 当前目录不能当作项目，或找不到所属应用时，自动改选更窄的一档。
+  - 资产类密钥仍然始终预选「仅本次」，且不能选「整个应用」。
+  - 想保持原来的默认值，执行 `nanokey config --grant-ttl 2h --default-scope session`。
+- **菜单按使用频率重排**：
+  - 「快速填密…」和「查看调用日志…」移到最上面。
+  - 免弹授权只直接列出前 2 条，全部授权和「收回全部免弹授权（清内存）」（`⌘L`）收进「授权管理与收回」。
+  - 每条授权改为短摘要：多个变量只显示数量，过长的名称会截断；鼠标停留可看完整内容。
+  - 公钥、密钥库目录和新建、导入主密钥收进「密钥与密钥库」，其余设置收进「偏好设置」。
+- `nanokey --help` 不再建议 AI agent 平时带 `--scope`，避免盖掉你设置的默认范围。已经照旧示例写进项目说明的 `--scope session`，建议删去。
+
 ## [0.6.0] - 2026-12-27
 
 升级时请同时替换 App 和命令行工具，并重启 App。**在多台设备上同步保险库时，请先全部升级再使用「配置」等级**：v0.5.0 不认识新的设置，会停止读写该密钥库。
@@ -173,6 +191,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.6.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.1
 [0.6.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.5.0
 [0.4.2]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.2

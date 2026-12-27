@@ -283,7 +283,8 @@ public struct SessionGrant: Identifiable, Sendable {
 
 /// In-memory approvals. Not thread-safe; `AgentService` serialises access.
 public struct SessionPolicyStore {
-    public static let lifetime = GrantDuration.standard.seconds
+    /// For callers that name no duration: the longest that is allowed for every level and operation.
+    public static let lifetime = GrantDuration.strictLimit.seconds
     private var grants: [SessionGrant] = []
     private let now: () -> TimeInterval
 

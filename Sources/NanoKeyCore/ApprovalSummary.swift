@@ -161,15 +161,36 @@ public struct ApprovalSummary {
     }
 }
 
-/// Short texts about active grants, shared by the menu and `nanokey status`.
+/// Short texts about active grants for `nanokey status`, and shorter ones for the menu.
 extension AgentStatus.Grant {
     public func summary(in bindings: [VaultBinding]) -> String {
-        let vault = ApprovalSummary.label(forVault: vaultPath, in: bindings).name
         let shown = keys.prefix(3).map(DisplayText.plain).joined(separator: ", ")
         let more = keys.count > 3 ? " +\(keys.count - 3)" : ""
-        let action = operation == .write ? "写入 " : ""
-        return "\(label) · \(action)\(vault) [\(shown)\(more)]\(risk == .asset ? " · 资产类" : "") · \(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
+        return "\(label) · \(action)\(vaultLabel(in: bindings)) [\(shown)\(more)]\(riskNote) · \(timeNote) \(timeLeft)"
     }
+
+    /// The longest `compactSummary`, in characters.
+    static let compactLimit = 48
+
+    /// For the menu, whose width follows its longest item: variables are counted, only the largest unit of time is
+    /// shown, and the names share what is left of `compactLimit`.
+    public func compactSummary(in bindings: [VaultBinding]) -> String {
+        var variables = "（\(keys.count) 项）"
+        if keys.count == 1 {
+            let key = DisplayText.plain(keys[0])
+            variables = " [\(key.count > 14 ? key.prefix(12) + "…" : key)]"
+        }
+        let end = "\(variables)\(riskNote) · \(timeNote) \(timeLeft.split(separator: " ").prefix(2).joined(separator: " "))"
+        let vault = vaultLabel(in: bindings)
+        let room = Self.compactLimit - " · \(action)\(end)".count
+        let labelRoom = min(label.count, max(room - vault.count, room * 2 / 5))
+        return "\(DisplayText.shortened(label, to: labelRoom)) · \(action)\(DisplayText.shortened(vault, to: room - labelRoom))\(end)"
+    }
+
+    private func vaultLabel(in bindings: [VaultBinding]) -> String { ApprovalSummary.label(forVault: vaultPath, in: bindings).name }
+    private var action: String { operation == .write ? "写入 " : "" }
+    private var riskNote: String { risk == .asset ? " · 资产类" : "" }
+    private var timeNote: String { hasMixedExpiries ? "最长剩" : "剩" }
 
     /// The level and what it means for this grant.
     public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }
