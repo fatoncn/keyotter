@@ -6,6 +6,8 @@ import SwiftUI
 /// The app that gets the secret, captured before the panel appears.
 @MainActor
 struct FillTarget {
+    /// For the call log.
+    var name: String?
     let isFrontmost: () -> Bool
     let activate: () -> Void
 }
@@ -18,6 +20,7 @@ struct FillEnvironment {
     var target: () -> FillTarget? = {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
         return FillTarget(
+            name: app.localizedName,
             isFrontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier },
             activate: { app.activate() }
         )
@@ -70,11 +73,7 @@ final class QuickFillController: NSObject, NSWindowDelegate {
         let panel = QuickFillPanel(model: model) { [weak self] in self?.perform($0) }
         panel.delegate = self
         self.panel = panel
-        if service.status.state == .uninitialized {
-            model.content = .failure("还没有主密钥，请先在 NanoKey 菜单栏里初始化。")
-        } else {
-            load(into: model)
-        }
+        load(into: model, onlyConfigs: service.status.state == .uninitialized)
         environment.present(panel)
     }
 
@@ -88,11 +87,16 @@ final class QuickFillController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { close() }
 
     /// Reads up to 500 files, so not on the main thread.
-    private func load(into model: QuickFillModel) {
+    /// - Parameter onlyConfigs: without a master key, nothing else can be filled in.
+    private func load(into model: QuickFillModel, onlyConfigs: Bool) {
         DispatchQueue.global(qos: .userInitiated).async { [service] in
             let content: QuickFillModel.Content
             do {
-                content = .index(try service.quickFillIndex(), recent: service.recentKeys)
+                let index = try service.quickFillIndex()
+                let configs = VaultIndex(directory: index.directory, entries: index.entries.filter { $0.risk == .config }, vaultNames: index.vaultNames)
+                content = !onlyConfigs ? .index(index, recent: service.recentKeys)
+                    : configs.entries.isEmpty ? .failure("还没有主密钥，请先在 NanoKey 菜单栏里初始化。")
+                    : .index(configs, recent: service.recentKeys)
             } catch {
                 content = .failure(error.localizedDescription)
             }
@@ -122,11 +126,14 @@ final class QuickFillController: NSObject, NSWindowDelegate {
         let generation = service.currentLockGeneration
         // Waits for Touch ID, so not on the main thread.
         DispatchQueue.global(qos: .userInitiated).async { [service] in
-            let result = Result { try service.decryptKeyForQuickFill(vaultPath: entry.fullPath, key: entry.keyName) }
+            let record = service.quickFillRecord(target: target?.name)
+            let result = Result { try service.decryptKeyForQuickFill(vaultPath: entry.fullPath, key: entry.keyName, record) }
+            if case .failure(let error) = result { record.fail(error) }
             Task { @MainActor in
                 switch result {
                 case .success(let value):
-                    await self.deliver(value, of: entry, to: target, copyOnly: copyOnly, generation: generation)
+                    record.event.result = await self.deliver(value, of: entry, to: target, copyOnly: copyOnly, generation: generation)
+                    record.save()
                 case .failure(let error):
                     if !isAuthenticationCancelled(error) { self.environment.notify(error.localizedDescription, 4) }
                 }
@@ -136,21 +143,28 @@ final class QuickFillController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func deliver(_ value: String, of entry: VaultKeyEntry, to target: FillTarget?, copyOnly: Bool, generation: Int) async {
+    private func deliver(
+        _ value: String, of entry: VaultKeyEntry, to target: FillTarget?, copyOnly: Bool, generation: Int
+    ) async -> AuditResult {
         // `nanokey lock` arrives on another thread and clears the clipboard only a moment later.
-        guard service.currentLockGeneration == generation else { return }
+        guard service.currentLockGeneration == generation else { return .locked }
         if let target, !copyOnly, environment.canPaste() {
             clipboard.copy(value, lifetime: Self.pasteLifetime)
             target.activate()
             let isFrontmost = await waitUntilFrontmost(target)
             // Locked, or something else was copied: the clipboard no longer holds what should be pasted.
-            guard service.currentLockGeneration == generation, clipboard.isOwned else { return }
-            if isFrontmost { return environment.paste() }
+            guard service.currentLockGeneration == generation else { return .locked }
+            guard clipboard.isOwned else { return .aborted }
+            if isFrontmost {
+                environment.paste()
+                return .pasted
+            }
             // Pasting now would type the secret into some other app.
         }
         clipboard.copy(value, lifetime: Self.copyLifetime)
         target?.activate()
         environment.notify("✓ 已复制 \(DisplayText.plain(entry.keyName))（30 秒后自动清空，按 ⌘V 粘贴）", 1.8)
+        return .copied
     }
 
     private func waitUntilFrontmost(_ target: FillTarget) async -> Bool {

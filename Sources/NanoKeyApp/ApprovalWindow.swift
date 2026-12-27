@@ -359,6 +359,7 @@ struct TierBadge: View {
     var body: some View {
         switch tier {
         case _ where risk == .asset: CapsuleLabel(title: tier == .prod ? "PROD · 资产类" : "资产类", text: .white, fill: .red)
+        case _ where risk == .config: CapsuleLabel(title: "配置", text: .secondary, fill: .secondary.opacity(0.15))
         case .prod: CapsuleLabel(title: prodTitle, text: .white, fill: .red)
         case .staging: CapsuleLabel(title: "STAGING", text: .orange, fill: .orange.opacity(0.15))
         case .dev: CapsuleLabel(title: "DEV", text: .teal, fill: .teal.opacity(0.15))

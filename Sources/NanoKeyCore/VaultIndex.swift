@@ -58,7 +58,8 @@ public struct VaultIndex: Sendable {
     }
 
     /// Files that are not readable SOPS vaults are left out, and so are directories that are gone, e.g. on a
-    /// disk that is not connected. Throws when no directory is left, or when risk settings are damaged.
+    /// disk that is not connected. Throws when no directory is left, or when risk settings are damaged or
+    /// contradict a vault.
     public static func build(from store: KeyStore) throws -> VaultIndex {
         let config = try store.loadConfig()
         let bindings = config.allVaults
@@ -72,10 +73,19 @@ public struct VaultIndex: Sendable {
             for relative in paths {
                 guard let vault = try? VaultFile(path: binding.path + "/" + relative) else { continue }
                 let risk = FileRisk(path: vault.path, tier: vault.tier(in: directory), directory: directory, policy: policy)
-                entries += vault.keys.map {
+                try risk.requireNoConflict(with: vault.keys)
+                entries += (vault.keys + risk.configs.keys.sorted()).map {
                     VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),
                         vaultName: binding.name
+                    )
+                }
+            }
+            for relative in policy.configVaults(missingIn: directory) {
+                entries += (policy.configs[relative] ?? [:]).keys.sorted().map {
+                    VaultKeyEntry(
+                        vaultRelativePath: relative, fullPath: directory + "/" + relative, keyName: $0,
+                        tier: EnvironmentTier(vaultPath: relative), risk: .config, vaultName: binding.name
                     )
                 }
             }

@@ -1,14 +1,29 @@
 import Darwin
 import Foundation
 
-/// How carefully a variable is guarded, lowest first. Grants for `asset` variables are short, never reach a whole
+/// How carefully a variable is guarded, lowest first. `config` is not a secret at all: such a variable is stored in
+/// plain text in `.nanokey.json`, and nobody is asked before it is read or written, only the log. Grants for `asset` variables are short, never reach a whole
 /// host and end when the screen locks; approved `standard` reads outlive a lock.
 public enum RiskLevel: String, Codable, Comparable, CaseIterable, Sendable {
-    case standard, asset
+    case config, standard, asset
 
-    public var title: String { self == .asset ? "资产类" : "普通" }
+    public var title: String {
+        switch self {
+        case .config: "配置"
+        case .standard: "普通"
+        case .asset: "资产类"
+        }
+    }
 
-    public static func < (left: Self, right: Self) -> Bool { left == .standard && right == .asset }
+    private var rank: Int {
+        switch self {
+        case .config: 0
+        case .standard: 1
+        case .asset: 2
+        }
+    }
+
+    public static func < (left: Self, right: Self) -> Bool { left.rank < right.rank }
 }
 
 /// Sets the level of one variable, or of the whole file when `key` is nil. A nil `level` removes the setting.
@@ -22,17 +37,20 @@ public struct RiskChange: Codable, Equatable, Sendable {
     }
 }
 
-/// `.nanokey.json` at the top of a vault directory: the levels that differ from the default. Holds no secrets and is
-/// meant to be committed with the vaults.
+/// `.nanokey.json` at the top of a vault directory: the levels that differ from the default, and the
+/// variables of level `config` with their values. Holds no secrets and is meant to be committed with the vaults.
 struct RiskPolicy: Codable, Equatable, Sendable {
     static let fileName = ".nanokey.json"
+    static let maximumSize = 1 << 20
     private static let version = 1
 
     /// By the vault's canonical path relative to the vault directory.
     var files: [String: RiskLevel] = [:]
     var keys: [String: [String: RiskLevel]] = [:]
+    /// Values in plain text. Being in here is what makes a variable `config`; `files` and `keys` never say so.
+    var configs: [String: [String: String]] = [:]
 
-    private enum CodingKeys: String, CodingKey, CaseIterable { case version, files, keys }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case version, files, keys, configs }
 
     init() {}
 
@@ -41,6 +59,16 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         guard try values.decode(Int.self, forKey: .version) == Self.version else { throw NanoKeyError("不支持的版本") }
         files = try values.decodeIfPresent([String: RiskLevel].self, forKey: .files) ?? [:]
         keys = try values.decodeIfPresent([String: [String: RiskLevel]].self, forKey: .keys) ?? [:]
+        configs = try values.decodeIfPresent([String: [String: String]].self, forKey: .configs) ?? [:]
+        guard !files.values.contains(.config), !keys.values.contains(where: { $0.values.contains(.config) }) else {
+            throw NanoKeyError("配置只能写在 configs 里")
+        }
+        for (file, values) in configs {
+            guard (try? VaultFormat(path: file)) != nil else { throw NanoKeyError("configs 里的路径不是保险库文件名：\(DisplayText.plain(file))") }
+            if let key = values.keys.first(where: { keys[file]?[$0] != nil }) {
+                throw NanoKeyError("「\(DisplayText.plain(key))」同时是配置又设置了等级")
+            }
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -48,21 +76,42 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         try values.encode(Self.version, forKey: .version)
         if !files.isEmpty { try values.encode(files, forKey: .files) }
         if !keys.isEmpty { try values.encode(keys, forKey: .keys) }
+        if !configs.isEmpty { try values.encode(configs, forKey: .configs) }
     }
 
+    /// For the levels of encrypted variables, so a variable that was `config` no longer is.
     mutating func apply(_ change: RiskChange, to file: String) {
         guard let key = change.key else { return files[file] = change.level }
+        setConfig(nil, for: key, in: file)
         keys[file, default: [:]][key] = change.level
         if keys[file]?.isEmpty == true { keys[file] = nil }
+    }
+
+    mutating func setConfig(_ value: String?, for key: String, in file: String) {
+        configs[file, default: [:]][key] = value
+        if configs[file]?.isEmpty == true { configs[file] = nil }
+        guard value != nil else { return }
+        keys[file]?[key] = nil
+        if keys[file]?.isEmpty == true { keys[file] = nil }
+    }
+
+    func configVaults(missingIn directory: String) -> [String] {
+        configs.filter { !$0.value.isEmpty && !Self.exists(directory + "/" + $0.key) }.keys.sorted()
+    }
+
+    /// Also true for a link that leads nowhere.
+    static func exists(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
     }
 
     // MARK: File
 
     /// Only a missing file means "no settings". Anything unreadable is an error, because treating it as empty would
     /// silently lower every variable marked `asset`.
-    static func load(from directory: String) throws -> (policy: RiskPolicy, mode: mode_t?) {
+    static func load(from directory: String) throws -> (policy: RiskPolicy, file: RegularFile?) {
         let path = directory + "/" + fileName
-        guard let file = try RegularFile(path: path, maximumSize: 1 << 20) else { return (RiskPolicy(), nil) }
+        guard let file = try RegularFile(path: path, maximumSize: maximumSize) else { return (RiskPolicy(), nil) }
         guard file.owner == geteuid(), file.mode & 0o022 == 0 else {
             throw NanoKeyError("危险等级设置必须归当前用户所有，且其他人不能写入（可执行 chmod go-w）：\(DisplayText.plain(path))")
         }
@@ -71,7 +120,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
             guard Set(object.keys).isSubset(of: CodingKeys.allCases.map(\.rawValue)) else { throw NanoKeyError("有无法识别的字段") }
             let policy = try JSONDecoder().decode(RiskPolicy.self, from: file.data)
             try policy.validatePaths(in: directory)
-            return (policy, file.mode)
+            return (policy, file)
         } catch {
             let reason = (error as? NanoKeyError).map { "（\($0.message)）" } ?? ""
             throw NanoKeyError("危险等级设置损坏，已停止操作，请修复或从 Git 还原\(reason)：\(DisplayText.plain(path))")
@@ -80,7 +129,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
 
     /// A path in another spelling, e.g. typed by hand in the wrong case, would never match and its setting would be lost.
     private func validatePaths(in directory: String) throws {
-        for path in Set(files.keys).union(keys.keys) {
+        for path in Set(files.keys).union(keys.keys).union(configs.keys) {
             let isRelative = !path.isEmpty && !path.split(separator: "/", omittingEmptySubsequences: false).contains { ["", ".", ".."].contains($0) }
             guard isRelative, canonicalPath(directory + "/" + path).map({ $0 == directory + "/" + path }) ?? true else {
                 throw NanoKeyError("路径与磁盘上的写法不一致：\(DisplayText.plain(path))")
@@ -89,25 +138,40 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     }
 
     /// The app and the CLI take turns. Locks the directory itself, so that no lock file ends up in the repository.
-    static func update(in directory: String, _ change: (inout RiskPolicy) throws -> Void) throws {
+    /// - Parameters:
+    ///   - prepare: runs when nothing but writing the file is left to go wrong, also when it would stay the same.
+    ///   - finish: runs while still locked. When it fails, the file is put back as it was.
+    static func update(
+        in directory: String, _ change: (inout RiskPolicy) throws -> Void, prepare: () throws -> Void = {}, finish: () throws -> Void = {}
+    ) throws {
         let fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw NanoKeyError.posix("打开密钥库目录") }
         defer { close(fd) }
-        var attempts = 0
-        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK || errno == EINTR else { throw NanoKeyError.posix("锁定危险等级设置") }
-            attempts += 1
-            guard attempts < 100 else { throw NanoKeyError("危险等级设置正在被其他程序修改，请稍后重试") }
-            usleep(20_000)
-        }
-        var (policy, mode) = try load(from: directory)
+        try FileLock.acquire(fd, "危险等级设置")
+        var (policy, file) = try load(from: directory)
         let before = policy
         try change(&policy)
-        guard policy != before else { return }
+        guard policy != before else { return try prepare() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let (data, path) = (try encoder.encode(policy) + Data("\n".utf8), directory + "/" + fileName)
+        // It could be written, but never be read again.
+        guard data.count <= maximumSize else {
+            throw NanoKeyError("\(fileName) 写入后会超过 \(maximumSize / 1024) KiB，已放弃写入：\(DisplayText.plain(path))")
+        }
+        try prepare()
         // Public like the names in the vaults, and Git checks files out with this mode.
-        try AtomicFile.write(encoder.encode(policy) + Data("\n".utf8), to: directory + "/" + fileName, mode: mode ?? 0o644, replacing: true)
+        try AtomicFile.write(data, to: path, mode: file?.mode ?? 0o644, replacing: true)
+        do { try finish() } catch {
+            do {
+                if let file {
+                    try AtomicFile.write(file.data, to: path, mode: file.mode, replacing: true)
+                } else if unlink(path) != 0 { throw NanoKeyError.posix("删除 \(fileName)") }
+            } catch let failure {
+                throw NanoKeyError("\(error.localizedDescription)；\(fileName) 也没能恢复原状（\(failure.localizedDescription)），请从 Git 还原")
+            }
+            throw error
+        }
     }
 }
 
@@ -157,9 +221,37 @@ public struct FileRisk: Sendable {
     public func level(of key: String?) -> RiskLevel { resolve(key).level }
 
     public func resolve(_ key: String?) -> (level: RiskLevel, source: Source) {
+        if let key, configs[key] != nil { return (.config, .key) }
         if let key, let level = policy.keys[path]?[key] { return (level, .key) }
         if let level = policy.files[path] { return (level, .file) }
         return (defaultLevel, .standard)
+    }
+
+    /// The values of the variables of level `config`.
+    public var configs: [String: String] { policy.configs[path] ?? [:] }
+
+    /// The level that `change` leads to.
+    public func level(after change: RiskChange) -> RiskLevel {
+        guard change.level != .config else { return .config }
+        var after = self
+        after.policy.apply(change, to: path)
+        return after.level(of: change.key)
+    }
+
+    /// One name with two values, e.g. after merging two branches: neither may win silently. Says where in full, because
+    /// several vault directories may hold the same relative path.
+    func requireNoConflict(with keys: [String]) throws {
+        if let key = keys.first(where: { configs[$0] != nil }) {
+            throw NanoKeyError("「\(DisplayText.plain(key))」既在 \(RiskPolicy.fileName) 的 configs 里，又在加密的保险库里，已停止操作，请删掉其中一个：\(DisplayText.plain(directory + "/" + path))")
+        }
+    }
+
+    /// On a case-insensitive volume, `Web/dev.yaml` and `web/dev.yaml` would become one file later on.
+    func requireUsualSpelling() throws {
+        let known = Set(policy.configs.keys).union(policy.files.keys).union(policy.keys.keys)
+        if let other = known.first(where: { $0 != path && $0.lowercased() == path.lowercased() }) {
+            throw NanoKeyError("已经有只差大小写的保险库 \(DisplayText.plain(other))，请使用同一种写法")
+        }
     }
 
     public func requireConfigurable() throws {
@@ -168,9 +260,10 @@ public struct FileRisk: Sendable {
         }
     }
 
-    /// The variables that `change` takes from `asset` to `standard`, or nil when it lowers nothing. Empty when only
-    /// variables added to the file later would be affected.
+    /// The variables that `change` lowers, or nil when there are none. Empty when only variables added to the file
+    /// later would be affected. `keys` are the encrypted ones: nothing is given away by storing a new one as `config`.
     public func lowered(by change: RiskChange, keys: [String]) -> [String]? {
+        if change.level == .config { return change.key.flatMap { keys.contains($0) ? [$0] : nil } }
         var after = self
         after.policy.apply(change, to: path)
         let drops = { (key: String?) in after.level(of: key) < level(of: key) }
@@ -182,14 +275,58 @@ public struct FileRisk: Sendable {
     /// Saves `change`. Refuses to lower anything that is not in `approved`, whatever happened to the files meanwhile.
     public func apply(_ change: RiskChange, approved: [String]? = nil) throws {
         try requireConfigurable()
-        let keys = try VaultFile(path: directory + "/" + path).keys
+        let keys = try encryptedKeys()
         try RiskPolicy.update(in: directory) { policy in
+            guard change.level != .config, change.key.map({ policy.configs[path]?[$0] == nil }) ?? true else { throw Self.changed }
             var current = self
             current.policy = policy
             if let lowered = current.lowered(by: change, keys: keys) {
-                guard let approved, Set(lowered).isSubset(of: approved) else { throw NanoKeyError("危险等级设置或保险库刚刚被修改，请重试") }
+                guard let approved, Set(lowered).isSubset(of: approved) else { throw Self.changed }
             }
             policy.apply(change, to: path)
+        }
+    }
+
+    // MARK: config
+
+    private static let changed = NanoKeyError("危险等级设置或保险库刚刚被修改，请重试")
+
+    private func encryptedKeys() throws -> [String] {
+        let file = directory + "/" + path
+        return RiskPolicy.exists(file) ? try VaultFile(path: file).keys : []
+    }
+
+    /// Stores a variable that is `config` already, or new.
+    /// - Parameter log: puts the write on record once it is sure to be allowed. When that fails, nothing is stored.
+    public func saveConfig(_ key: String, _ value: String, log: () throws -> Void) throws {
+        try requireConfigurable()
+        try RiskPolicy.update(in: directory, { policy in
+            guard try !encryptedKeys().contains(key) else { throw Self.changed }
+            policy.setConfig(value, for: key, in: path)
+        }, prepare: log)
+    }
+
+    /// Turns an encrypted variable into `config`. When `remove` cannot take it out of the vault, nothing has changed.
+    func moveToConfig(_ key: String, _ value: String, remove: () throws -> Void) throws {
+        try requireConfigurable()
+        try RiskPolicy.update(in: directory, { $0.setConfig(value, for: key, in: path) }, finish: remove)
+    }
+
+    /// Gives a `config` variable the level in `change`. Its plain value goes only after `encrypt` has stored it;
+    /// `undo` takes that back when the settings cannot be saved.
+    func moveFromConfig(_ change: RiskChange, encrypt: () throws -> Void, undo: () -> Void) throws {
+        guard let key = change.key, change.level != .config else { throw Self.changed }
+        var isEncrypted = false
+        do {
+            try RiskPolicy.update(in: directory) { policy in
+                guard policy.configs[path]?[key] == configs[key] else { throw Self.changed }
+                try encrypt()
+                isEncrypted = true
+                policy.apply(change, to: path)
+            }
+        } catch {
+            if isEncrypted { undo() }
+            throw error
         }
     }
 }

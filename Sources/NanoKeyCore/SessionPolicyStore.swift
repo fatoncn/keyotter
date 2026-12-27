@@ -271,7 +271,7 @@ public struct SessionGrant: Identifiable, Sendable {
     public var expiresAt: TimeInterval { keyExpiries.values.max() ?? 0 }
     public var hasMixedExpiries: Bool { Set(keyExpiries.values).count > 1 }
     /// Such a grant is served from `cachedValues` and stays valid while the screen is locked.
-    public var outlivesScreenLock: Bool { risk == .standard && operation == .read }
+    public var outlivesScreenLock: Bool { risk < .asset && operation == .read }
 
     fileprivate mutating func drop(_ keys: some Sequence<String>) {
         for key in keys {
@@ -366,6 +366,12 @@ public struct SessionPolicyStore {
             if grant.operation == .read, grant.vaultDigest != vaultDigest { return Array(grant.keyExpiries.keys) }
             return grant.keyExpiries.keys.filter { level($0) > grant.risk }
         }
+    }
+
+    /// Drops every grant for a vault that is gone, writes included: they must not open a new file in its place.
+    @discardableResult
+    mutating func removeAll(of vaultPath: String) -> Bool {
+        drop { $0.vaultPath == vaultPath ? Array($0.keyExpiries.keys) : [] }
     }
 
     private mutating func drop(_ keys: (SessionGrant) -> [String]) -> Bool {

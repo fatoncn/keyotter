@@ -73,7 +73,7 @@ public final class AgentService: @unchecked Sendable {
     public func stop() {
         expiryTimer?.cancel()
         server?.stop()
-        lockNow()
+        lockDown { $0.removeAll() }
     }
 
     // MARK: State
@@ -113,40 +113,68 @@ public final class AgentService: @unchecked Sendable {
         onChange?()
     }
 
+    public var auditLog: AuditLog { store.auditLog }
+
+    /// For what the person at the app does. The caller is the app itself.
+    private func appRecord(_ action: AuditAction) -> AuditRecord {
+        AuditRecord(.app, action, chain: readChain(getpid()), log: store.auditLog)
+    }
+
     /// Drops every grant and every master key, withdraws a pending Touch ID prompt, cancels waiting requests and stops decryptions in progress.
-    public func lockNow() { lockDown { $0.removeAll() } }
+    public func lockNow() {
+        lockDown { $0.removeAll() }
+        appRecord(.lock).save()
+    }
 
     /// For a locked or sleeping screen and a switch to another user: like `lockNow()`, but approved `standard` reads
     /// stay valid. They need no master key, so every one of those is wiped all the same.
-    public func lockForScreenSleep() { lockDown { $0.removeForScreenLock() } }
+    public func lockForScreenSleep() {
+        // One lock of the screen arrives as several events. Only the one that took something away is worth a line.
+        guard lockDown({ $0.removeForScreenLock() }) else { return }
+        let record = appRecord(.lock)
+        record.event.target = "screen_lock"
+        record.save()
+    }
 
-    private func lockDown(_ removeGrants: (inout SessionPolicyStore) -> Void) {
-        let unseals = lock.withLock {
+    /// - Returns: whether there was a grant or a master key to drop.
+    @discardableResult
+    private func lockDown(_ removeGrants: (inout SessionPolicyStore) -> Void) -> Bool {
+        let (unseals, isChanged) = lock.withLock {
             lockGeneration += 1
+            let (grants, hadKeys) = (policy.active.count, !unlockedKeys.isEmpty)
             removeGrants(&policy)
             inFlight.values.forEach { $0.wipe() }
             unlockedKeys.values.forEach { $0.wipe() }
             unlockedKeys.removeAll()
-            return Array(pendingUnseals.values)
+            return (Array(pendingUnseals.values), hadKeys || policy.active.count < grants)
         }
         unseals.forEach { $0.cancel() }
         broker.invalidateAll()
         approvals.cancelAll()
         onLock?()
         onChange?()
+        return isChanged
     }
 
     /// Revokes one grant, or all of them when `id` is nil.
     @discardableResult
-    public func revoke(id: String?) -> Bool {
+    public func revoke(id: String?) -> Bool { revoke(id: id, appRecord(.revoke)) }
+
+    private func revoke(id: String?, _ record: AuditRecord) -> Bool {
+        let config = config
         let found = lock.withLock {
             defer { wipeIfIdle() }
+            if let grant = policy.active.first(where: { $0.id == id }) {
+                (record.event.vault, record.event.keys) = (config.label(ofVault: grant.vaultPath), grant.allowedKeys.sorted())
+                (record.event.risk, record.event.scope) = (grant.risk, grant.target.scope)
+            }
             guard let id else {
                 policy.removeAll()
                 return true
             }
             return policy.revoke(id: id)
         }
+        if found { record.save() } else { record.fail(NanoKeyError("没有这条授权：\(id ?? "")")) }
         onChange?()
         return found
     }
@@ -201,66 +229,56 @@ public final class AgentService: @unchecked Sendable {
             try? key.withBytes { try Frame.send($0, to: fd) }
             return
         }
+        let action: AuditAction
+        switch request {
+        case .status, .sopsKey:
+            try? Frame.send(AgentResponse.status(status), to: fd)
+            return
+        case .run: action = .read
+        case .set: action = .write
+        case .risk: action = .risk
+        case .revoke: action = .revoke
+        case .lock: action = .lock
+        }
+        let record = AuditRecord(.agent, action, chain: readChain(peer.pid), log: store.auditLog)
         do {
-            try Frame.send(try respond(to: request, from: peer, on: fd), to: fd)
+            try Frame.send(try respond(to: request, from: peer, on: fd, record), to: fd)
         } catch {
+            // Also when the answer could not be delivered, as a second line.
+            if action != .revoke { record.fail(error) }
             try? Frame.send(AgentResponse.failure(error.localizedDescription), to: fd)
         }
     }
 
-    private func respond(to request: AgentRequest, from peer: Peer, on fd: Int32) throws -> AgentResponse {
+    private func respond(to request: AgentRequest, from peer: Peer, on fd: Int32, _ record: AuditRecord) throws -> AgentResponse {
         switch request {
-        case .status: return .status(status)
+        case .status, .sopsKey: throw NanoKeyError("内部请求")
         case .lock:
-            lockNow()
-            return .done
+            lockDown { $0.removeAll() }
+            record.save()
         case .revoke(let id):
-            guard revoke(id: id) else { throw NanoKeyError("没有这条授权：\(id ?? "")") }
-            return .done
+            guard revoke(id: id, record) else { throw NanoKeyError("没有这条授权：\(id ?? "")") }
         case .run(let files, let only, let executable, let pristine, let hints):
             return .environment(try run(
-                files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd
+                files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd, record
             ))
         case .set(let file, let key, let value, let risk, let hints):
-            try set(file, key: key, value: value, risk: risk, hints: hints, peer: peer, fd: fd)
-            return .done
+            try set(file, key: key, value: value, risk: risk, hints: hints, peer: peer, fd: fd, record)
         case .risk(let file, let change, let hints):
-            try setRisk(of: file, change, hints: hints, peer: peer, fd: fd)
-            return .done
-        case .sopsKey: throw NanoKeyError("内部请求")
+            try setRisk(of: file, change, hints: hints, peer: peer, fd: fd, record)
         }
+        return .done
     }
 
     private func run(
         _ files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints,
-        peer: Peer, fd: Int32
+        peer: Peer, fd: Int32, _ record: AuditRecord
     ) throws -> [String: String] {
-        guard !files.isEmpty else { throw NanoKeyError("缺少 --file") }
-        // Later files win, so a repeated one keeps its last position.
-        var seen = Set<String>()
-        var vaults = Array(try files.map(VaultFile.init(path:)).reversed().filter { seen.insert($0.path).inserted }.reversed())
+        record.event.vault = files.joined(separator: ", ")
+        record.event.target = (executable.launchPath as NSString).lastPathComponent
         let config = try store.loadConfig()
-        let choices = try vaults.map { try store.key(toOpen: $0, config: config) }
-        guard let key = choices.first?.key else { throw NanoKeyError("缺少 --file") }
-        if let other = choices.first(where: { $0.key.name != key.name }) {
-            throw NanoKeyError("一次 run 只能使用一把主密钥，这些保险库分属「\(key.name)」和「\(other.key.name)」，请按密钥库分开执行")
-        }
-        let vaultNames = Dictionary(uniqueKeysWithValues: zip(vaults, choices).map { ($0.path, $1.vault?.name) })
-        let wanted = only.map(Set.init) ?? Set(vaults.flatMap(\.keys))
-        if let missing = wanted.subtracting(vaults.flatMap(\.keys)).sorted().first {
-            throw NanoKeyError("保险库里没有「\(missing)」")
-        }
-        if let invalid = wanted.first(where: { !SopsAdapter.isEnvironmentName($0) }) {
-            throw NanoKeyError("「\(DisplayText.plain(invalid))」不能用作环境变量名，请用 --only 排除")
-        }
-        // A vault that contributes nothing is neither shown, decrypted nor covered by the approval.
-        vaults.removeAll { wanted.isDisjoint(with: $0.keys) }
-        guard !vaults.isEmpty else { throw NanoKeyError("保险库里没有可注入的键") }
-        let risk = try vaults.flatMap { vault in
-            let levels = try FileRisk(vault, config: config)
-            return vault.keys.filter(wanted.contains).map(levels.level)
-        }.max() ?? .standard
-        let summaries = vaults.map { VaultSummary(path: $0.path, keys: $0.keys.filter(wanted.contains), vaultName: vaultNames[$0.path] ?? nil) }
+        let selection = try VaultSelection(files: files, only: only, config: config)
+        selection.describe(in: &record.event, config: config)
         let chain = try callerChain(peer)
         guard let command = CommandSplit(Array(chain[0].argv.dropFirst())).command, let typed = command.first, !typed.isEmpty
         else { throw NanoKeyError("缺少要执行的命令") }
@@ -268,6 +286,20 @@ public final class AgentService: @unchecked Sendable {
         guard path.hasPrefix("/"), !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
               executable.isCurrent
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
+
+        // Only what is encrypted needs a key and an approval.
+        let encrypted = selection.encrypted
+        let vaults = encrypted.map(\.file)
+        let choices = try vaults.map { try store.key(toOpen: $0, config: config) }
+        guard let key = choices.first?.key else {
+            try record.requireConfigAccess()
+            return selection.values()
+        }
+        if let other = choices.first(where: { $0.key.name != key.name }) {
+            throw NanoKeyError("一次 run 只能使用一把主密钥，这些保险库分属「\(key.name)」和「\(other.key.name)」，请按密钥库分开执行")
+        }
+        let risk = encrypted.flatMap { $0.keys.map($0.levels.level) }.max() ?? .standard
+        let summaries = zip(encrypted, choices).map { VaultSummary(path: $0.file.path, keys: $0.keys, vaultName: $1.vault?.name) }
         let request = ApprovalRequest(
             operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, risk: risk,
             command: [path] + Array(command.dropFirst()),
@@ -276,50 +308,105 @@ public final class AgentService: @unchecked Sendable {
             chain: chain, hints: hints, bindings: config.allVaults, keyName: key.name, recipient: key.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
-        let values = try withApproval(request, of: vaults, sealed: key.sealed, fd: fd) { secret in
+        if selection.hasConfigs { try record.verify() }
+        let values = try withApproval(request, of: vaults, sealed: key.sealed, fd: fd, record, needsLog: selection.hasConfigs) { secret in
             var result: VaultValues = [:]
-            for vault in vaults {
-                let values = try sops.decrypt(vault, secret: secret, broker: broker).filter { wanted.contains($0.key) }
-                guard !values.values.contains(where: { $0.contains("\0") }) else { throw NanoKeyError("密钥值包含 NUL，无法注入") }
+            for (vault, keys, _) in encrypted {
+                let values = try sops.decrypt(vault, secret: secret, broker: broker).filter { keys.contains($0.key) }
+                guard !values.values.contains(where: { $0.contains("\0") }) else { throw VaultSelection.unusable }
                 result[vault.path] = values
             }
             return result
         }
-        return vaults.reduce(into: [:]) { result, vault in result.merge(values[vault.path] ?? [:]) { $1 } }
+        if !selection.hasConfigs { record.save() }
+        return selection.values(decrypted: values)
     }
 
     private func set(
-        _ file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints, peer: Peer, fd: Int32
+        _ file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints, peer: Peer, fd: Int32, _ record: AuditRecord
     ) throws {
+        record.event.vault = file
         try SopsAdapter.validate(key: key, value: value)
-        let vault = try VaultFile(path: file)
-        let path = vault.path
+        record.event.keys = [key]
         let config = try store.loadConfig()
-        let (masterKey, binding) = try store.key(toOpen: vault, config: config)
-        let levels = try FileRisk(vault, config: config)
+        let known = try Vault(path: file, config: config, isNew: true)
+        let (path, levels, isConfig) = (known.path, known.levels, known.configs[key] != nil)
+        record.event.vault = config.label(ofVault: path)
+        record.event.risk = risk ?? levels.level(of: key)
         if risk != nil { try levels.requireConfigurable() }
+        let chain = try callerChain(peer)
+        let storesPlainText = record.event.risk == .config
+        if storesPlainText, known.file?.keys.contains(key) != true {
+            return try levels.saveConfig(key, value, log: record.requireConfigAccess)
+        }
+        guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
+        let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let change = risk.map { RiskChange(key: key, level: $0) }
         let lowered = change.flatMap { levels.lowered(by: $0, keys: vault.keys) }
-        let chain = try callerChain(peer)
         let request = ApprovalRequest(
             operation: .write, vaults: [VaultSummary(path: path, keys: [key], vaultName: binding?.name)], tier: vault.tier,
-            risk: max(levels.level(of: key), risk ?? .standard), lowersRisk: lowered != nil, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            risk: max(levels.level(of: key), risk ?? .standard, .standard), lowersRisk: lowered != nil, storesPlainText: storesPlainText, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
-        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd) { secret in
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+            if storesPlainText {
+                try moveToConfig(key, in: path, levels, masterKey, secret, config) { _ in value }
+                return [:]
+            }
+            if isConfig, let change {
+                try moveFromConfig(change, value, in: path, levels, masterKey, secret, config)
+                return [:]
+            }
             // The value is never stored under a lower level than the user chose, even if one of the two steps fails.
             if let change, lowered == nil { try levels.apply(change) }
-            // Read again under the lock: another write may have finished while this one was waiting.
             try writeLock.withLock {
-                let current = try VaultFile(path: path)
-                guard current.recipients.contains(masterKey.recipient) else { throw NanoKeyError("保险库在等待确认期间换了收件人，请重试") }
-                try sops.update(current, key: key, value: value, secret: secret, broker: broker)
+                let current = try reload(path, config, masterKey)
+                guard current.levels.configs[key] == nil else { throw NanoKeyError("「\(key)」在等待确认期间被改成了配置，请重试") }
+                try sops.update(current.file, key: key, value: value, secret: secret, broker: broker)
             }
             dropOutdatedGrants(for: path, config: config)
             if let change, let lowered { try levels.apply(change, approved: lowered) }
             return [:]
         }
+        record.save()
+    }
+
+    /// Reads a vault again under the write lock: another write may have finished while this one was waiting.
+    private func reload(_ path: String, _ config: NanoKeyConfig, _ masterKey: MasterKey) throws -> (file: VaultFile, levels: FileRisk) {
+        let vault = try Vault(path: path, config: config)
+        guard let file = vault.file else { throw NanoKeyError("找不到保险库：\(path)") }
+        guard file.recipients.contains(masterKey.recipient) else { throw NanoKeyError("保险库在等待确认期间换了收件人，请重试") }
+        return (file, vault.levels)
+    }
+
+    /// Stores an encrypted variable in plain text, then deletes it from the vault.
+    private func moveToConfig(
+        _ key: String, in path: String, _ levels: FileRisk, _ masterKey: MasterKey, _ secret: SecretBuffer, _ config: NanoKeyConfig,
+        value: (VaultFile) throws -> String
+    ) throws {
+        try writeLock.withLock {
+            let current = try reload(path, config, masterKey).file
+            let value = try value(current)
+            try SopsAdapter.validate(key: key, value: value)
+            try levels.moveToConfig(key, value) { try sops.remove(current, key: key, secret: secret, broker: broker) }
+        }
+        dropOutdatedGrants(for: path, config: config)
+    }
+
+    /// Encrypts a `config` variable into its vault, then deletes the plain value.
+    private func moveFromConfig(
+        _ change: RiskChange, _ value: String, in path: String, _ levels: FileRisk, _ masterKey: MasterKey, _ secret: SecretBuffer,
+        _ config: NanoKeyConfig
+    ) throws {
+        guard let key = change.key else { return }
+        try writeLock.withLock {
+            let current = try reload(path, config, masterKey).file
+            try levels.moveFromConfig(change) {
+                try sops.update(current, key: key, value: value, secret: secret, broker: broker)
+            } undo: { try? AtomicFile.write(current.data, to: path, mode: current.mode, replacing: true) }
+        }
+        dropOutdatedGrants(for: path, config: config)
     }
 
     /// Wipes the values that a write has just replaced instead of waiting for the next read. When the vault cannot be
@@ -328,30 +415,74 @@ public final class AgentService: @unchecked Sendable {
         let vault = try? VaultFile(path: path)
         let levels = vault.flatMap { try? FileRisk($0, config: config) }
         let isChanged = lock.withLock {
-            let isOutdated = policy.removeOutdated(vaultPath: path, vaultDigest: vault?.digest ?? Data()) { levels?.level(of: $0) ?? .asset }
+            let isOutdated = if let vault {
+                policy.removeOutdated(vaultPath: path, vaultDigest: vault.digest) { levels?.level(of: $0) ?? .asset }
+            } else {
+                policy.removeAll(of: path)
+            }
             return wipeIfIdle() || isOutdated
         }
         if isChanged { onChange?() }
     }
 
-    private func setRisk(of file: String, _ change: RiskChange, hints: RequestHints, peer: Peer, fd: Int32) throws {
-        let vault = try VaultFile(path: file)
+    private func setRisk(
+        of file: String, _ change: RiskChange, hints: RequestHints, peer: Peer, fd: Int32, _ record: AuditRecord
+    ) throws {
+        record.event.vault = file
         let config = try store.loadConfig()
-        let levels = try FileRisk(vault, config: config)
+        let known = try Vault(path: file, config: config)
+        let levels = known.levels
+        record.event.vault = config.label(ofVault: known.path)
+        record.event.keys = [change.key].compactMap { $0 }
+        record.event.risk = levels.level(after: change)
         try levels.requireConfigurable()
-        guard let lowered = levels.lowered(by: change, keys: vault.keys) else { return try levels.apply(change) }
+        let value = change.key.flatMap { known.configs[$0] }
+        let toConfig = change.level == .config
+        if toConfig {
+            guard let key = change.key else { throw NanoKeyError("不能把整个文件设为配置，请指明键名") }
+            guard value == nil else { return }
+            guard known.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+        }
+        let lowered = levels.lowered(by: change, keys: known.file?.keys ?? [])
+        if value == nil, lowered == nil {
+            try levels.apply(change)
+            return record.save()
+        }
+        guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let chain = try callerChain(peer)
-        let shown = lowered.isEmpty ? vault.keys : lowered
+        if let value {
+            // Changes the vault like any other write.
+            let request = ApprovalRequest(
+                operation: .write, vaults: [VaultSummary(path: vault.path, keys: record.event.keys, vaultName: binding?.name)], tier: vault.tier,
+                risk: levels.level(after: change), command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+                keyName: masterKey.name, recipient: masterKey.recipient,
+                grantDuration: config.grantDuration, defaultScope: config.preselectedScope
+            )
+            _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+                try moveFromConfig(change, value, in: vault.path, levels, masterKey, secret, config)
+                return [:]
+            }
+            return record.save()
+        }
+        let approved = lowered ?? []
+        let shown = approved.isEmpty ? vault.keys : approved
         let request = ApprovalRequest(
             operation: .risk, vaults: [VaultSummary(path: vault.path, keys: shown, vaultName: binding?.name)], tier: vault.tier,
-            risk: .asset, lowersRisk: true, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            risk: toConfig ? shown.map(levels.level).max() : .asset, lowersRisk: true, storesPlainText: toConfig, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient
         )
-        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd) { _ in
-            try levels.apply(change, approved: lowered)
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+            if toConfig, let key = change.key {
+                try moveToConfig(key, in: vault.path, levels, masterKey, secret, config) {
+                    try sops.decryptSingleKey($0, key: key, secret: secret, broker: broker)
+                }
+            } else {
+                try levels.apply(change, approved: approved)
+            }
             return [:]
         }
+        record.save()
     }
 
     private func callerChain(_ peer: Peer) throws -> [ProcessNode] {
@@ -371,13 +502,32 @@ public final class AgentService: @unchecked Sendable {
 
     public var recentKeys: [RecentKeyRecord] { store.loadRecentKeys() }
 
+    /// - Parameter target: the name of the app that will get the value.
+    public func quickFillRecord(target: String?) -> AuditRecord {
+        let record = appRecord(.quickFill)
+        record.event.target = target
+        return record
+    }
+
     /// Decrypts one variable for the person at the keyboard. Blocks on a Touch ID prompt of its own every time:
-    /// it neither uses nor creates grants, and the master key does not outlive the call.
-    public func decryptKeyForQuickFill(vaultPath: String, key: String) throws -> String {
+    /// it neither uses nor creates grants, and the master key does not outlive the call. A `config` variable needs
+    /// neither, but is on record before it is returned. How the fill ends is for the caller to log.
+    public func decryptKeyForQuickFill(vaultPath: String, key: String, _ record: AuditRecord? = nil) throws -> String {
+        let record = record ?? quickFillRecord(target: nil)
         let generation = lock.withLock { lockGeneration }
-        let vault = try VaultFile(path: vaultPath)
-        guard vault.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+        record.event.vault = vaultPath
         let config = try store.loadConfig()
+        let known = try Vault(path: vaultPath, config: config)
+        record.event.vault = config.label(ofVault: known.path)
+        guard known.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+        (record.event.keys, record.event.risk) = ([key], known.levels.level(of: key))
+        if let value = known.configs[key] {
+            try SopsAdapter.validateFill(value, of: key)
+            try record.requireConfigAccess()
+            try? store.recordRecentKey(vaultPath: known.path, key: key)
+            return value
+        }
+        guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(vaultPath)") }
         let masterKey = try store.key(toOpen: vault, config: config).key
         // The same name often exists in several environments and vault directories.
         let label = ApprovalSummary.label(forVault: vault.path, in: config.allVaults)
@@ -385,6 +535,7 @@ public final class AgentService: @unchecked Sendable {
             masterKey.sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name) · 主密钥 \(masterKey.name)）",
             timeout: approvalTimeout, generation: generation
         )
+        record.event.auth = .touchID
         defer {
             secret.wipe()
             lock.withLock { inFlight[ObjectIdentifier(secret)] = nil }
@@ -403,7 +554,7 @@ public final class AgentService: @unchecked Sendable {
 
     // MARK: Approval
 
-    private static let lockedError = NanoKeyError("请求已取消：NanoKey 被锁定")
+    private static let lockedError = NanoKeyError("请求已取消：NanoKey 被锁定", outcome: .locked)
 
     /// Decrypted values by vault path. Empty for operations that read none.
     private typealias VaultValues = [String: [String: String]]
@@ -411,19 +562,31 @@ public final class AgentService: @unchecked Sendable {
     /// Returns what an earlier approval covers, or asks and runs `body` with the master key, which is wiped
     /// afterwards, or earlier by a lock. All of it happens before the next request in the queue gets its turn, so
     /// that one can use the grant.
+    /// - Parameter needsLog: writes `record` itself, and gives neither values nor a grant when that fails.
     private func withApproval(
-        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, fd: Int32, _ body: (SecretBuffer) throws -> VaultValues
+        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, fd: Int32, _ record: AuditRecord, needsLog: Bool = false,
+        _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues {
         let generation = lock.withLock { lockGeneration }
-        return try reuseGrants(for: request, of: vaults, body) ?? approvals.perform(
+        func reuse() throws -> VaultValues? {
+            let values = try reuseGrants(for: request, of: vaults, body)
+            guard let values else { return nil }
+            record.event.auth = .grant
+            if needsLog { try record.require() }
+            return values
+        }
+        return try reuse() ?? approvals.perform(
             request, timeout: approvalTimeout, isAbandoned: { Self.isDisconnected(fd) },
-            shortcut: { try reuseGrants(for: request, of: vaults, body) },
+            shortcut: reuse,
             authorize: { scope, duration, remaining in
                 let reason = ApprovalSummary(request).authenticationReason
                 let secret = try unseal(sealed, reason: reason, timeout: remaining, generation: generation)
                 defer { finish(with: secret) }
+                (record.event.auth, record.event.result) = (.touchID, .granted)
+                (record.event.scope, record.event.duration) = (scope, scope == .once ? nil : duration.shortName)
                 let target = try admit(secret, for: request, scope: scope, duration: duration, generation: generation)
                 let values = try body(secret)
+                if needsLog { try record.require() }
                 if let target {
                     try addGrants(to: target, for: request, of: vaults, values, lasting: duration, secret, generation: generation)
                 }
@@ -446,10 +609,13 @@ public final class AgentService: @unchecked Sendable {
             pendingUnseals[ObjectIdentifier(cancellation)] = cancellation
         }
         defer { lock.withLock { pendingUnseals[ObjectIdentifier(cancellation)] = nil } }
+        let start = monotonicNow()
         do {
             return try sealer.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
         } catch {
-            throw lock.withLock { generation == lockGeneration } ? error : Self.lockedError
+            guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
+            // Otherwise it looks as if the user had cancelled.
+            throw monotonicNow() - start < timeout ? error : NanoKeyError("等待 Touch ID 确认超时，已自动取消", outcome: .timeout)
         }
     }
 
@@ -527,7 +693,7 @@ public final class AgentService: @unchecked Sendable {
         _ secret: SecretBuffer, generation: Int
     ) throws {
         let isRead = request.operation == .read
-        let usesCache = isRead && request.risk == .standard
+        let usesCache = isRead && request.risk < .asset
         try lock.withLock {
             guard generation == lockGeneration else { return }
             for (vault, summary) in zip(vaults, request.vaults) {

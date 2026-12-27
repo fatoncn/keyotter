@@ -4,7 +4,12 @@ import Foundation
 
 public struct NanoKeyError: LocalizedError, Equatable {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    /// How the call log files it.
+    public let outcome: AuditResult
+    public init(_ message: String, outcome: AuditResult = .error) {
+        self.message = message
+        self.outcome = outcome
+    }
     public var errorDescription: String? { message }
 
     static func posix(_ action: String) -> NanoKeyError {
@@ -48,7 +53,7 @@ public final class SecretBuffer: @unchecked Sendable {
     public func withBytes<T>(_ body: (UnsafeRawBufferPointer) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
-        guard !wiped else { throw NanoKeyError("NanoKey 已锁定") }
+        guard !wiped else { throw NanoKeyError("NanoKey 已锁定", outcome: .locked) }
         return try body(UnsafeRawBufferPointer(memory))
     }
 
@@ -246,9 +251,22 @@ struct RegularFile {
     }
 }
 
+enum FileLock {
+    /// Waits about two seconds rather than forever: the app also locks on its main thread, which has to react when
+    /// the screen is locked. Closing `fd` unlocks.
+    static func acquire(_ fd: Int32, _ what: String) throws {
+        for _ in 0..<100 {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
+            guard errno == EWOULDBLOCK || errno == EINTR else { throw NanoKeyError.posix("锁定\(what)") }
+            usleep(20_000)
+        }
+        throw NanoKeyError("\(what)正在被其他程序修改，请稍后重试")
+    }
+}
+
 public enum AtomicFile {
     /// Writes to a temporary sibling, then renames. Without `replacing`, an existing target is an error.
-    /// Callers only ever pass ciphertext or public data here.
+    /// Callers only ever pass ciphertext, public data or `config` values here.
     public static func write(_ data: Data, to path: String, mode: mode_t, replacing: Bool) throws {
         let temporary = temporarySibling(of: path)
         let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)

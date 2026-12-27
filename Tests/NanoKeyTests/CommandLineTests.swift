@@ -17,10 +17,10 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
             "预选有效 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
-            "printf '%s' \"$VAL\" | nanokey set -p", "nanokey risk [-v <密钥库>]", "[--risk <standard|asset>]", "资产类标 [asset]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
+            "printf '%s' \"$VAL\" | nanokey set -p", "nanokey risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "nanokey log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
-        XCTAssertTrue((40...52).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
+        XCTAssertTrue((40...58).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
         let mistake = try cli("run")

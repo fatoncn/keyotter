@@ -210,30 +210,58 @@ public struct SopsAdapter: Sendable {
         guard let value = try decrypt(vault, secret: secret, broker: broker)[key] else {
             throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」")
         }
-        guard !value.isEmpty else { throw NanoKeyError("「\(DisplayText.plain(key))」的值为空，没有可填入的内容") }
-        guard !value.contains("\0") else { throw NanoKeyError("「\(DisplayText.plain(key))」的值包含 NUL，无法填入") }
+        try Self.validateFill(value, of: key)
         return value
     }
 
-    /// Edits a ciphertext copy next to the vault, then renames it into place.
+    static func validateFill(_ value: String, of key: String) throws {
+        guard !value.isEmpty else { throw NanoKeyError("「\(DisplayText.plain(key))」的值为空，没有可填入的内容") }
+        guard !value.contains("\0") else { throw NanoKeyError("「\(DisplayText.plain(key))」的值包含 NUL，无法填入") }
+    }
+
     func update(_ vault: VaultFile, key: String, value: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
         try Self.validate(key: key, value: value)
-        let copy = AtomicFile.temporarySibling(of: vault.path)
-        try AtomicFile.write(vault.data, to: copy, mode: 0o600, replacing: false)
-        defer { unlink(copy) }
         var plain = try JSONEncoder().encode(value)
         let input = SecretBuffer(consuming: &plain)
         defer { input.wipe() }
+        try edit(vault, "set", ["--value-stdin"], key: key, input: input, secret: secret, broker: broker) {
+            try Self.requireEncrypted(key, in: $0, format: vault.format)
+            return true
+        }
+    }
+
+    /// Deletes a variable, and the file along with its last one: an empty vault would only be in the way of a new one.
+    func remove(_ vault: VaultFile, key: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
+        try edit(vault, "unset", [], key: key, input: SecretBuffer(text: ""), secret: secret, broker: broker) {
+            let left = try SopsKeyParser.contents(of: $0, format: vault.format).entries.map(\.name)
+            guard left == vault.keys.filter({ $0 != key }) else { throw NanoKeyError("sops 没有正确删除「\(key)」，已放弃写入") }
+            return !left.isEmpty
+        }
+    }
+
+    /// Edits a ciphertext copy next to the vault, then renames it into place, or deletes the vault when `check`
+    /// returns false.
+    private func edit(
+        _ vault: VaultFile, _ command: String, _ options: [String], key: String, input: SecretBuffer, secret: SecretBuffer,
+        broker: SopsKeyBroker, check: (Data) throws -> Bool
+    ) throws {
+        let copy = AtomicFile.temporarySibling(of: vault.path)
+        try AtomicFile.write(vault.data, to: copy, mode: 0o600, replacing: false)
+        defer { unlink(copy) }
         let type = vault.format.rawValue
         _ = try runWithKey(
-            ["set", "--input-type", type, "--output-type", type, "--value-stdin", copy, "[\"\(key)\"]"],
+            [command, "--input-type", type, "--output-type", type] + options + [copy, "[\"\(key)\"]"],
             input: input, secret: secret, broker: broker
         )
         guard let updated = try RegularFile(path: copy, maximumSize: VaultFile.maximumSize) else {
             throw NanoKeyError("sops 没有生成结果文件")
         }
-        try Self.requireEncrypted(key, in: updated.data, format: vault.format)
+        let isKept = try check(updated.data)
         guard try VaultFile(path: vault.path).data == vault.data else { throw NanoKeyError("保险库在写入期间被其他程序修改，请重试") }
+        guard isKept else {
+            guard unlink(vault.path) == 0 else { throw NanoKeyError.posix("删除已清空的保险库") }
+            return
+        }
         try updated.setMode(vault.mode)
         try AtomicFile.move(copy, to: vault.path, replacing: true)
     }

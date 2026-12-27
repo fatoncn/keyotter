@@ -6,7 +6,7 @@ public enum AgentRequest: Codable, Sendable {
     /// `executable` is what the client will execute once it gets the values.
     case run(files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints)
     case set(file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints)
-    /// Only needed to lower a level; anything else the client saves itself.
+    /// Only needed when the master key is: to lower a level, or to move a `config` variable into an existing vault.
     case risk(file: String, change: RiskChange, hints: RequestHints)
     case revoke(id: String?)
     case lock
@@ -257,6 +257,7 @@ final class SocketServer: @unchecked Sendable {
 }
 
 public struct AgentClient {
+    public static let notRunning = NanoKeyError("NanoKey.app 没有运行，请先启动它（open -a NanoKey）再重试")
     private let socketPath: String
     private let trust: (Peer) -> Bool
 
@@ -277,7 +278,7 @@ public struct AgentClient {
 
     private func exchange<T>(_ request: AgentRequest, _ receive: (Int32) throws -> T) throws -> T {
         guard let fd = try? UnixSocket.connect(socketPath) else {
-            throw NanoKeyError("NanoKey.app 没有运行，请先启动它（open -a NanoKey）再重试")
+            throw Self.notRunning
         }
         defer { close(fd) }
         UnixSocket.setTimeout(300, on: fd)

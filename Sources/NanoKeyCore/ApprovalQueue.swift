@@ -15,8 +15,10 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let tier: EnvironmentTier
     /// The highest level among the requested variables.
     public let risk: RiskLevel
-    /// Approving also takes variables from `asset` to `standard`.
+    /// Approving also lowers the level of the variables.
     public let lowersRisk: Bool
+    /// Approving decrypts the variables for good and stores them as `config`.
+    public let storesPlainText: Bool
     /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
     public let command: [String]
     /// The typed name, when it differs from that path.
@@ -39,7 +41,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let home: String
 
     init(
-        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, command: [String],
+        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
         keyName: String = KeyStore.defaultName, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope,
@@ -51,6 +53,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         let risk = risk ?? (tier == .prod ? .asset : .standard)
         self.risk = risk
         self.lowersRisk = lowersRisk
+        self.storesPlainText = storesPlainText
         self.command = command
         self.typedName = typedName
         self.resolvedTarget = resolvedTarget
@@ -141,13 +144,13 @@ public final class ApprovalQueue: @unchecked Sendable {
             let (isHead, decision, cancelled) = (entries.first === entry, entry.decision, entry.cancelled)
             condition.unlock()
 
-            if cancelled { throw NanoKeyError("请求已取消：NanoKey 被锁定") }
+            if cancelled { throw NanoKeyError("请求已取消：NanoKey 被锁定", outcome: .locked) }
             let remaining = deadline - monotonicNow()
-            if remaining <= 0 { throw NanoKeyError("等待确认超时，已自动拒绝") }
-            if isAbandoned() { throw NanoKeyError("调用方已退出") }
+            if remaining <= 0 { throw NanoKeyError("等待确认超时，已自动拒绝", outcome: .timeout) }
+            if isAbandoned() { throw NanoKeyError("调用方已退出", outcome: .cancelled) }
             if isHead {
                 switch decision {
-                case .deny: throw NanoKeyError("用户拒绝了请求")
+                case .deny: throw NanoKeyError("用户拒绝了请求", outcome: .denied)
                 case .allow(let scope, let duration): return try authorize(scope, duration, remaining)
                 case nil: break
                 }

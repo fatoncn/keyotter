@@ -32,9 +32,9 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         }
     }
 
-    /// Only approved `standard` reads may last longer than `strictLimit`.
+    /// Only approved reads below `asset` may last longer than `strictLimit`.
     public func isAllowed(for risk: RiskLevel, _ operation: VaultOperation) -> Bool {
-        (risk == .standard && operation == .read) || rawValue <= Self.strictLimit.rawValue
+        (risk < .asset && operation == .read) || rawValue <= Self.strictLimit.rawValue
     }
 
     public init?(shortName: String) {
@@ -150,6 +150,14 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
             throw NanoKeyError("密钥库「\(vault.name)」已绑定到 \(DisplayText.plain(existing.path))（主密钥 \(existing.key)），请先解除：nanokey config --unbind-vault \(vault.name)")
         }
         vaults = (vaults ?? []) + [vault]
+    }
+
+    /// `<vault directory>:<relative path>` as in `nanokey list --all`, or the path itself.
+    public func label(ofVault path: String) -> String {
+        for vault in allVaults {
+            if let relative = VaultBinding.relativePath(of: path, below: vault.path) { return vault.name + ":" + relative }
+        }
+        return path
     }
 
     public mutating func unbind(_ name: String) throws {
