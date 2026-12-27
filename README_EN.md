@@ -108,17 +108,21 @@ Copied secrets are marked so that clipboard managers following [nspasteboard.org
 
 ### Preferences
 
-All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
+All of them are in the menu bar menu: the vault directory under 「密钥与密钥库」 (keys and vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
-| 默认密钥库 (default vault directory) | Choose, show in Finder, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
-| 默认预选时长 (preselected duration) | 30 minutes, 2 hours (default), 8 hours, 24 hours, 7 days | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
-| 默认预选范围 (preselected scope) | Once, session (default) | `nanokey config --default-scope <once\|session>` |
+| 默认密钥库 (default vault directory) | Choose, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
+| 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default) | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
+| 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
 
-The menu can also create or import further master keys, show each vault directory in Finder, and copy public keys, which are not secrets and need no Touch ID.
+When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
+
+「密钥与密钥库」 can also create or import further master keys, show each vault directory in Finder, and copy public keys, which are not secrets and need no Touch ID.
+
+While grants are active, the menu lists the first 2. Click one to revoke it, or hover over it for the full variable names and path. All grants and 「收回全部免弹授权（清内存）」 (revoke everything) are under 「授权管理与收回」 (manage and revoke grants), which reads 「更多授权与收回（共 N 条）」 when there are more than 2.
 
 ## Best Practices
 
@@ -176,8 +180,8 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 
 - Look first: `nanokey status`, `nanokey list` and `nanokey keys -p webapp -e dev` neither decrypt nor prompt.
 - Request only the variables you need, and say why:
-  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason 'integration tests' -- pnpm test`
-- Pick the narrowest `--scope` that works: `once` for occasional use, `session` only for repeated use. Use `once` for `asset` variables, which `nanokey keys` marks `[asset]`.
+  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --reason 'integration tests' -- pnpm test`
+- Normally leave out `--scope`, so that the user's preference applies. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `nanokey keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
@@ -233,7 +237,7 @@ printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk conf
 - **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
 - Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.
 - Any change to a vault file, including `git pull` and `nanokey set`, ends its read grants, and the next use asks again.
-- To revoke **everything** at once, press `⌘L` in the menu or run `nanokey lock`.
+- To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（清内存）」), or run `nanokey lock`.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
 ### 6. More devices and other platforms
@@ -313,7 +317,7 @@ Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.
 
 The time of the last update reminder is kept as `NanoKeyLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.nanokey`).
 
-**Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
+**Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off under 「偏好设置」 in the menu first. Quit NanoKey, then run:
 
 ```sh
 rm -rf /Applications/NanoKey.app

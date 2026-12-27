@@ -135,38 +135,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         // `config` variables need no master key.
-        if isInitialized || !config.allVaults.isEmpty {
-            addQuickFill(hotKey, to: menu)
-            menu.addItem(.separator())
-        }
+        if isInitialized || !config.allVaults.isEmpty { addQuickFill(hotKey, to: menu) }
+        add("查看调用日志…", #selector(showAuditLog), to: menu)
+        menu.addItem(.separator())
+
         if !status.grants.isEmpty {
-            for grant in status.grants {
-                let item = add(grant.summary(in: config.allVaults), #selector(revokeGrant), to: menu)
-                item.representedObject = grant.id
-                let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
-            }
-            add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: menu)
+            addGrants(status.grants, in: config.allVaults, to: menu)
             menu.addItem(.separator())
         }
-        if isInitialized {
-            for key in status.keys {
-                let title = status.keys.map(\.name) == [KeyStore.defaultName] ? "复制公钥（age1…）" : "复制公钥：\(key.name)（age1…）"
-                add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
-            }
-            add("新建其他主密钥…", #selector(showGenerateNamed), to: menu)
-            add("导入其他恢复码…", #selector(showImportNamed), to: menu)
-        } else {
+        if !isInitialized {
             add("初始化新密钥…", #selector(showGenerate), to: menu)
             add("导入恢复码…", #selector(showImport), to: menu)
         }
+        addKeysAndVaults(status.keys, config, to: addSubmenu("密钥与密钥库", to: menu))
+        addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
         menu.addItem(.separator())
-
-        addPreferences(config, startsAtLogin: startsAtLogin, to: menu)
-        menu.addItem(.separator())
-        add("查看调用日志…", #selector(showAuditLog), to: menu)
         addNote(version, to: menu)
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    /// The first grants at hand, and all of them one level down. What the titles cut is in the tool tips.
+    private func addGrants(_ grants: [AgentStatus.Grant], in vaults: [VaultBinding], to menu: NSMenu) {
+        let shown = grants.prefix(2)
+        for grant in shown { addGrant(grant, in: vaults, to: menu) }
+        let all = addSubmenu(grants.count > shown.count ? "更多授权与收回（共 \(grants.count) 条）" : "授权管理与收回", to: menu)
+        for grant in grants { addGrant(grant, in: vaults, to: all) }
+        all.addItem(.separator())
+        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: all)
+    }
+
+    private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
+        let item = add(grant.compactSummary(in: vaults), #selector(revokeGrant), to: menu)
+        item.representedObject = grant.id
+        let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
+        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
     }
 
     private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
@@ -182,22 +184,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func addPreferences(_ config: NanoKeyConfig, startsAtLogin: Bool, to menu: NSMenu) {
-        let directory = config.defaultVaultDir
-        let vaults = addSubmenu("默认密钥库：\(directory.map { DisplayText.path($0) } ?? "未设置")", to: menu)
-        add("选择默认密钥库目录…", #selector(chooseVaultDirectory), to: vaults)
-        add("在访达中打开", #selector(revealVaultDirectory), to: vaults).isEnabled = directory != nil
-        add("清除默认目录", #selector(clearVaultDirectory), to: vaults).isEnabled = directory != nil
-        if let named = config.vaults, !named.isEmpty {
-            let others = addSubmenu("其他密钥库", to: menu)
-            for vault in named {
-                let item = add("在访达中打开 \(vault.name)：\(DisplayText.path(vault.path))", #selector(revealVaultDirectory), to: others)
-                item.representedObject = vault.path
-                item.toolTip = "主密钥 \(vault.key)"
-            }
+    /// Without a master key only the vault directories are left: creating the first key is offered one level up.
+    private func addKeysAndVaults(_ keys: [AgentStatus.Key], _ config: NanoKeyConfig, to menu: NSMenu) {
+        for key in keys {
+            let title = keys.map(\.name) == [KeyStore.defaultName] ? "复制公钥（age1…）" : "复制公钥：\(key.name)（age1…）"
+            add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
         }
+        if !keys.isEmpty { menu.addItem(.separator()) }
+        for vault in config.allVaults {
+            let item = add("在访达中打开 \(vault.name)：\(DisplayText.path(vault.path))", #selector(revealVaultDirectory), to: menu)
+            item.representedObject = vault.path
+            item.toolTip = "主密钥 \(vault.key)"
+        }
+        add("选择默认密钥库目录…", #selector(chooseVaultDirectory), to: menu)
+        add("清除默认目录", #selector(clearVaultDirectory), to: menu).isEnabled = config.defaultVaultDir != nil
+        guard !keys.isEmpty else { return }
+        menu.addItem(.separator())
+        add("新建其他主密钥…", #selector(showGenerateNamed), to: menu)
+        add("导入其他恢复码…", #selector(showImportNamed), to: menu)
+    }
 
-        let durations = addSubmenu("默认预选时长", to: menu)
+    private func addPreferences(_ config: NanoKeyConfig, startsAtLogin: Bool, to menu: NSMenu) {
+        let durations = addSubmenu("默认预选时长：\(config.grantDuration.title)", to: menu)
         for duration in GrantDuration.allCases {
             let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
             item.tag = duration.rawValue
@@ -206,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         durations.addItem(.separator())
         addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
 
-        let scopes = addSubmenu("默认预选范围", to: menu)
+        let scopes = addSubmenu("默认预选范围：\(config.preselectedScope.title)", to: menu)
         for scope in NanoKeyConfig.selectableScopes {
             let isStandard = scope == NanoKeyConfig.standardScope
             let item = add(scope.title + (isStandard ? "（默认）" : ""), #selector(setDefaultScope), to: scopes)
@@ -214,8 +222,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = scope == config.preselectedScope ? .on : .off
         }
         scopes.addItem(.separator())
-        addNote("资产类密钥始终预选仅本次", to: scopes)
+        addNote("资产类密钥始终预选仅本次，且不可选整个应用", to: scopes)
 
+        menu.addItem(.separator())
         add("启用全局快捷键（⌥⌘K）", #selector(toggleHotKey), to: menu).state = config.usesQuickFillHotKey ? .on : .off
         add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
     }
@@ -283,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func revealVaultDirectory(_ sender: NSMenuItem) {
-        guard let directory = sender.representedObject as? String ?? service.config.defaultVaultDir else { return }
+        guard let directory = sender.representedObject as? String else { return }
         if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directory) {
             showError("无法打开密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
         }

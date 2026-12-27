@@ -8,7 +8,7 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey status
   nanokey init | import [--key <主密钥>] [--vault-dir <目录>]      新建或导入主密钥，可同时绑定同名密钥库
   nanokey recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session>]
+  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   nanokey list [-v <密钥库> | --all]
   nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>)
@@ -37,13 +37,14 @@ AI agent 调用规范（你组装请求，人只把关）：
      nanokey list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
      nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]，配置标 [config]
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
-     nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --scope session --reason '运行集成测试' -- pnpm test
+     nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
-3. --scope 只是预选，由人决定；选够用的最小范围，后三档预选有效 2 小时，时长由人在弹窗里改，只免弹已批准的变量，读写分开授权：
-     once     偶尔用一次
-     session  本会话要反复用（不写 --scope 时默认预选它）
-     project  同一项目的多个会话都要用
-     host     整个应用的所有会话都要用，极少需要
+3. 平时不写 --scope：弹窗按用户的默认偏好预选（出厂为 project，普通变量的读取为 7 天），由人决定；写了会盖掉用户的偏好。
+   只在明确只需单次（--scope once）或确需更窄范围时才写。各范围只免弹已批准的变量，读写分开授权：
+     once     只放行这一次命令
+     session  只限本会话
+     project  同一应用里，在同一项目目录下的会话；当前目录不能当作项目时，自动收窄为 session
+     host     整个应用的所有会话；不要主动要求，除非用户明说
    默认预选的时长和范围是用户的偏好，见 nanokey status，不要代为修改。普通变量的读取授权最长 7 天，锁屏后仍有效。
    资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
@@ -516,8 +517,8 @@ func configure(_ options: inout Options) throws {
         return duration
     }
     let scope = try options.value("--default-scope").map { name in
-        guard let scope = GrantScope(rawValue: name), NanoKeyConfig.selectableScopes.contains(scope) else {
-            throw UsageError(message: "--default-scope 只能是 once 或 session")
+        guard let scope = GrantScope(rawValue: name) else {
+            throw UsageError(message: "--default-scope 只能是 \(NanoKeyConfig.selectableScopes.map(\.rawValue).joined(separator: "、"))")
         }
         return scope
     }

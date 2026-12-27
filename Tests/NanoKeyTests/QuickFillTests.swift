@@ -379,6 +379,8 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
             XCTAssertNotNil(model.hint)
             XCTAssertNil(model.selectedEntry)
         }
+        model.content = .index(VaultIndex(directory: nil, entries: []), recent: [])
+        XCTAssertEqual(model.hint, "还没有设置默认密钥库目录。\n请在 NanoKey 菜单栏的「密钥与密钥库 → 选择默认密钥库目录…」里选择。", "names the menu item as it is")
         XCTAssertEqual(QuickFillView.vaultName(entries[0], showsVault: false), "web / dev")
         XCTAssertFalse(model.showsVaultNames)
         let other = VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: "/w/web/dev.yaml", keyName: "KEY_1", tier: .dev, vaultName: "work")

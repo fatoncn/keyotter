@@ -162,7 +162,9 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
 
         XCTAssertEqual(try start("/bin/sh", [script], input: "1\n")().stdout, "v\n")
         XCTAssertEqual(service.status.grants.count, 1)
-        offset = SessionPolicyStore.lifetime
+        offset = GrantDuration.sevenDays.seconds - 60
+        XCTAssertEqual(service.status.grants.count, 1, "nobody chose a duration, so it lasts 7 days")
+        offset += 60
         XCTAssertEqual(service.status.grants, [])
     }
 
@@ -252,12 +254,16 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             XCTAssertEqual(try self.worker([["run"] + arguments + ["--", "/usr/bin/true"]]).stderr, "")
             return self.presented.values.last?.initialScope
         }
-        XCTAssertEqual(try preselected(["--file", dev]), .session)
+        XCTAssertEqual(try preselected(["--file", dev]), .project)
+        XCTAssertEqual(presented.values.last?.grantDuration, .sevenDays)
         XCTAssertEqual(try cli("config", "--default-scope", "once").status, 0)
         XCTAssertEqual(try preselected(["--file", dev]), .once)
         XCTAssertEqual(try preselected(["--file", dev, "--scope", "session"]), .session)
-        XCTAssertEqual(try cli("config", "--default-scope", "session").status, 0)
+        XCTAssertEqual(try cli("config", "--default-scope", "host").status, 0)
+        XCTAssertEqual(try preselected(["--file", dev]), .host)
         XCTAssertEqual(try preselected(["--file", prod]), .once)
+        XCTAssertEqual(presented.values.last?.grantDuration, .twoHours)
+        XCTAssertEqual(presented.values.last?.allows(.host), false)
         XCTAssertEqual(try preselected(["--file", prod, "--scope", "session"]), .once)
     }
 

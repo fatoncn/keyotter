@@ -92,7 +92,7 @@ open /Applications/NanoKey.app
    nanokey config --vault-dir ~/vaults
    ```
 
-   也可以在菜单栏的「默认密钥库」里选择。
+   也可以在菜单栏的「密钥与密钥库 → 选择默认密钥库目录…」里选择。
 
 3. 存一个密钥，用起来：
 
@@ -117,17 +117,21 @@ open /Applications/NanoKey.app
 
 ### 偏好设置
 
-都在菜单栏里，修改后对新的请求立即生效，已有授权不受影响。时长和范围只是预选，每次都可以在弹窗里改；资产类密钥和写入最长 2 小时，不受这里的设置影响。
+都在菜单栏里：密钥库在「密钥与密钥库」，其余在「偏好设置」。修改后对新的请求立即生效，已有授权不受影响。时长和范围只是预选，每次都可以在弹窗里改；资产类密钥和写入最长 2 小时，不受这里的设置影响。
 
 | 设置 | 可选值 | 命令行 |
 | --- | --- | --- |
-| 默认密钥库 | 选择目录、在访达中打开、清除 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
-| 默认预选时长 | 30 分钟、2 小时（默认）、8 小时、24 小时、7 天 | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
-| 默认预选范围 | 仅本次、当前会话（默认） | `nanokey config --default-scope <once\|session>` |
+| 默认密钥库 | 选择目录、清除 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
+| 默认预选时长 | 30 分钟、2 小时、8 小时、24 小时、7 天（默认） | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
+| 默认预选范围 | 仅本次、当前会话、当前项目（默认）、整个应用 | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键（⌥⌘K） | 开（默认）、关 | — |
 | 登录时自动启动 | 开、关 | — |
 
-菜单里还可以新建或导入其他主密钥、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。
+默认预选范围用不上时，自动改选更窄的一档：例如在主目录、「下载」或临时目录里执行命令时，「当前项目」改为「当前会话」。资产类密钥始终预选「仅本次」，也不能选「整个应用」。
+
+「密钥与密钥库」里还可以新建或导入其他主密钥、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。
+
+有免弹授权时，菜单直接列出前 2 条，点按即可撤销，鼠标停留可看完整的变量名和路径。全部授权和「收回全部免弹授权（清内存）」在「授权管理与收回」里；超过 2 条时，它显示为「更多授权与收回（共 N 条）」。
 
 ## 最佳实践
 
@@ -204,8 +208,8 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 
 - 先自查：`nanokey status`、`nanokey list`、`nanokey keys -p webapp -e dev` 不解密、不弹窗。
 - 只取需要的变量，并说明用途：
-  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --scope session --reason '跑集成测试' -- pnpm test`
-- `--scope` 选够用的最小范围：偶尔一次用 `once`，本会话反复用才用 `session`。资产类变量（`nanokey keys` 标了 `[asset]`）用 `once`。
+  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --reason '跑集成测试' -- pnpm test`
+- 平时不写 `--scope`，由用户的默认偏好决定；明确只需一次时用 `--scope once`，确需更窄范围时才写其他值。资产类变量（`nanokey keys` 标了 `[asset]`）总是预选 `once`。
 - 不要为了少弹窗降低等级；确需降级时先问用户。`--risk config` 是明文存储，只用于接口地址、区域、开关这类非秘密，拿不准就不要用。
 - 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
 - 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
@@ -261,7 +265,7 @@ printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk conf
 - **资产类密钥**总是预选「仅本次」，且不能放行给整个应用。「当前会话」和「当前项目」仍可手动选择，建议保持「仅本次」。
 - 锁屏、休眠或切换用户时，立即清除内存中的主密钥，并收回资产类和写入授权；普通变量的读取授权继续有效。
 - 保险库文件有任何改动，包括 `git pull` 和 `nanokey set`，它的读取授权都会失效，下次使用时重新弹窗。
-- 要立即收回**全部**授权，在菜单里按 `⌘L` 或执行 `nanokey lock`。
+- 要立即收回**全部**授权，打开菜单按 `⌘L`（即「授权管理与收回 → 收回全部免弹授权（清内存）」），或执行 `nanokey lock`。
 - 没有 Touch ID 或指纹识别失败时，系统会改用登录密码。
 
 ### 6. 多台设备与其他平台
@@ -393,7 +397,7 @@ NanoKey 没有遥测、统计或崩溃上报。唯一的网络请求是检查新
 
 此外，App 的系统偏好（`UserDefaults`，域 `com.fatoncn.nanokey`）里有一项 `NanoKeyLastUpdatePromptAt`，是上次提醒新版本的时间戳。
 
-**卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单里关闭它。然后退出 NanoKey，再执行：
+**卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单的「偏好设置」里关闭它。然后退出 NanoKey，再执行：
 
 ```sh
 rm -rf /Applications/NanoKey.app

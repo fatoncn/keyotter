@@ -120,11 +120,6 @@ final class InterfaceTests: XCTestCase {
 @MainActor
 final class MenuTests: XCTestCase {
     private let menu = NSMenu()
-    private let grant = AgentStatus.Grant(
-        id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: "/Users/demo/vaults/web/dev.yaml",
-        operation: .read, keys: ["A", "B", "C", "D"], secondsLeft: 600
-    )
-
     private func fill(
         _ state: AgentStatus.State = .locked, keys: [String] = ["default"], grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
         hotKey: HotKeyManager.State = .active, startsAtLogin: Bool = false, delegate: AppDelegate? = nil
@@ -143,83 +138,149 @@ final class MenuTests: XCTestCase {
         try XCTUnwrap((menu ?? self.menu).items.first { $0.title.hasPrefix(title) }, title)
     }
 
-    private func submenu(_ title: String) throws -> NSMenu { try XCTUnwrap(item(title).submenu) }
+    private func submenu(_ title: String, in menu: NSMenu? = nil) throws -> NSMenu { try XCTUnwrap(item(title, in: menu).submenu) }
+    private func preferences() throws -> NSMenu { try submenu("偏好设置") }
+    private func vaults() throws -> NSMenu { try submenu("密钥与密钥库") }
 
     private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
 
-    private let preferences = [
-        "默认密钥库：未设置", "默认预选时长", "默认预选范围", "启用全局快捷键（⌥⌘K）", "登录时自动启动", "查看调用日志…", "NanoKey v9.9.9", "退出 NanoKey"
-    ]
-
-    func testStructureInEveryState() throws {
-        fill(.uninitialized)
-        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…"] + preferences)
-        fill(.locked)
-        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "复制公钥（age1…）", "新建其他主密钥…", "导入其他恢复码…"] + preferences)
-
-        var config = NanoKeyConfig()
-        config.defaultVaultDir = "/Users/demo/vaults"
-        fill(.unlocked, grants: [grant], config: config)
-        XCTAssertEqual(Array(titles(menu).prefix(8)), [
-            "免弹授权中（1 条）", "快速填密…", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟", "收回全部免弹授权（清内存）",
-            "复制公钥（age1…）", "新建其他主密钥…", "导入其他恢复码…", "默认密钥库：\(DisplayText.path("/Users/demo/vaults"))"
-        ])
-        XCTAssertEqual(try item("收回").keyEquivalent, "l")
-        XCTAssertEqual(try item("退出").keyEquivalent, "q")
-        XCTAssertFalse(try item("NanoKey v").isEnabled)
+    private func assertIsTidy(_ menu: NSMenu, line: UInt = #line) {
+        XCTAssertFalse(menu.items.first?.isSeparatorItem ?? true, line: line)
+        XCTAssertFalse(menu.items.last?.isSeparatorItem ?? true, line: line)
         for (previous, next) in zip(menu.items, menu.items.dropFirst()) {
-            XCTAssertFalse(previous.isSeparatorItem && next.isSeparatorItem, "no doubled separators")
+            XCTAssertFalse(previous.isSeparatorItem && next.isSeparatorItem, "no doubled separators", line: line)
+        }
+        for case let submenu? in menu.items.map(\.submenu) {
+            XCTAssertFalse(submenu.autoenablesItems, "AppKit would enable every item again", line: line)
+            assertIsTidy(submenu, line: line)
         }
     }
 
-    func testEveryKeyAndDirectoryHasAnItem() throws {
+    private func grants(_ count: Int) -> [AgentStatus.Grant] {
+        (0..<count).map {
+            .init(
+                id: "\($0)", scope: .host, label: "整个 Orca", ownerPID: 7, keyName: "default", vaultName: "default",
+                vaultPath: "/Users/demo/vaults/app\($0)/staging.yaml", operation: .read, keys: ["A", "B", "C"], secondsLeft: 604799
+            )
+        }
+    }
+
+    private let demoConfig = {
         var config = NanoKeyConfig()
         config.defaultVaultDir = "/Users/demo/vaults"
+        return config
+    }()
+    private let bottom = ["密钥与密钥库", "偏好设置", "NanoKey v9.9.9", "退出 NanoKey"]
+
+    func testStructureInEveryState() throws {
+        fill(.uninitialized)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
+        XCTAssertEqual(titles(try vaults()), ["选择默认密钥库目录…", "清除默认目录"])
+        assertIsTidy(menu)
+        // `config` variables can be filled without a master key.
+        fill(.uninitialized, config: demoConfig)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
+        XCTAssertEqual(titles(try vaults()), ["在访达中打开 default：/Users/demo/vaults", "选择默认密钥库目录…", "清除默认目录"])
+        assertIsTidy(menu)
+
+        fill(.locked)
+        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "查看调用日志…"] + bottom)
+        XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false, false, true, false, false, true, false, false])
+        XCTAssertEqual(try item("退出").keyEquivalent, "q")
+        XCTAssertFalse(try item("NanoKey v").isEnabled)
+        assertIsTidy(menu)
+    }
+
+    func testTheFirstLevelShowsTwoGrantsAtMost() throws {
+        for (count, submenuTitle) in [(1, "授权管理与收回"), (2, "授权管理与收回"), (4, "更多授权与收回（共 4 条）")] {
+            fill(.unlocked, grants: grants(count), config: demoConfig)
+            let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
+            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…", "查看调用日志…"] + rows.prefix(2) + [submenuTitle] + bottom)
+            let all = try submenu(submenuTitle)
+            XCTAssertEqual(titles(all), rows + ["收回全部免弹授权（清内存）"])
+            XCTAssertEqual(all.items.prefix(count).map { $0.representedObject as? String }, (0..<count).map { "\($0)" })
+            XCTAssertEqual(try item("收回全部", in: all).keyEquivalent, "l")
+            XCTAssertEqual(try item("收回全部", in: all).keyEquivalentModifierMask, .command)
+            assertIsTidy(menu)
+        }
+    }
+
+    /// The longest item sets the width of a menu, so nothing a caller chooses may stretch it.
+    func testLongNamesDoNotStretchTheMenu() throws {
+        let long = String(repeating: "很长LONG_", count: 40)
+        let grants = (0..<4).map {
+            AgentStatus.Grant(
+                id: "\($0)", scope: .project, label: "项目 \(long)（Orca）", ownerPID: 7, keyName: "default", vaultName: nil,
+                vaultPath: "/Users/demo/\(long)/\(long)/dev\($0).yaml", operation: .write, keys: $0 == 0 ? [long] : (0..<30).map { "\(long)\($0)" },
+                secondsLeft: 7199, hasMixedExpiries: $0 > 0, risk: .asset
+            )
+        }
+        fill(.unlocked, grants: grants, config: demoConfig)
+        let all = try submenu("更多授权与收回")
+        let rows = (menu.items + all.items).filter { $0.representedObject is String }
+        XCTAssertEqual(rows.count, 6)
+        for row in rows {
+            XCTAssertLessThanOrEqual(row.title.count, 48, row.title)
+            let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
+            for detail in [grant.label, grant.vaultPath, grant.keys.joined(separator: ", "), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
+                XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")
+            }
+        }
+    }
+
+    func testKeysAndVaults() throws {
+        fill(config: demoConfig)
+        XCTAssertEqual(titles(try vaults()), [
+            "复制公钥（age1…）", "在访达中打开 default：/Users/demo/vaults", "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"
+        ])
+        XCTAssertTrue(try item("清除", in: vaults()).isEnabled)
+
+        var config = demoConfig
         try config.bind(VaultBinding(name: "work", path: "/Users/demo/work-secrets", key: "work"))
         fill(keys: ["default", "work"], config: config)
-        XCTAssertEqual(try item("复制公钥：work").representedObject as? String, "age1work")
-        XCTAssertEqual(try item("复制公钥：default").representedObject as? String, "age1demo")
-        let others = try submenu("其他密钥库")
-        XCTAssertEqual(others.items.map { $0.representedObject as? String }, ["/Users/demo/work-secrets"])
-        XCTAssertTrue(others.items[0].title.hasPrefix("在访达中打开 work："))
+        XCTAssertEqual(titles(try vaults()), [
+            "复制公钥：default（age1…）", "复制公钥：work（age1…）", "在访达中打开 default：/Users/demo/vaults", "在访达中打开 work：/Users/demo/work-secrets",
+            "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"
+        ])
+        XCTAssertEqual(try vaults().items.compactMap { $0.representedObject as? String }, ["age1demo", "age1work", "/Users/demo/vaults", "/Users/demo/work-secrets"])
+        XCTAssertEqual(try item("在访达中打开 work", in: vaults()).toolTip, "主密钥 work")
+        assertIsTidy(menu)
+
+        fill()
+        XCTAssertEqual(titles(try vaults()), ["复制公钥（age1…）", "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"])
+        XCTAssertFalse(try item("清除", in: vaults()).isEnabled)
     }
 
-    func testVaultDirectoryItems() throws {
+    func testPreferences() throws {
         fill()
-        var vaults = try submenu("默认密钥库")
-        XCTAssertEqual(titles(vaults), ["选择默认密钥库目录…", "在访达中打开", "清除默认目录"])
-        XCTAssertFalse(vaults.autoenablesItems, "AppKit would enable every item again")
-        XCTAssertEqual(vaults.items.map(\.isEnabled), [true, false, false])
-        var config = NanoKeyConfig()
-        config.defaultVaultDir = "/Users/demo/vaults"
-        fill(config: config)
-        vaults = try submenu("默认密钥库")
-        XCTAssertEqual(vaults.items.map(\.isEnabled), [true, true, true])
-    }
-
-    func testCheckmarks() throws {
-        fill()
-        XCTAssertEqual(titles(try submenu("默认预选时长")), ["30 分钟", "2 小时（默认）", "8 小时", "24 小时", "7 天", "资产类密钥和写入最长 2 小时"])
-        XCTAssertFalse(try item("资产类", in: submenu("默认预选时长")).isEnabled)
-        XCTAssertEqual(checked(try submenu("默认预选时长")), ["2 小时（默认）"])
-        XCTAssertEqual(titles(try submenu("默认预选范围")), ["仅本次", "当前会话（默认）", "资产类密钥始终预选仅本次"])
-        XCTAssertEqual(checked(try submenu("默认预选范围")), ["当前会话（默认）"])
-        XCTAssertFalse(try item("资产类", in: submenu("默认预选范围")).isEnabled)
-        XCTAssertEqual(try item("登录时自动启动").state, .off)
+        XCTAssertEqual(titles(try preferences()), ["默认预选时长：7 天", "默认预选范围：当前项目", "启用全局快捷键（⌥⌘K）", "登录时自动启动"])
+        XCTAssertEqual(try preferences().items.map(\.isSeparatorItem), [false, false, true, false, false])
+        var durations = try submenu("默认预选时长", in: preferences())
+        XCTAssertEqual(titles(durations), ["30 分钟", "2 小时", "8 小时", "24 小时", "7 天（默认）", "资产类密钥和写入最长 2 小时"])
+        XCTAssertEqual(checked(durations), ["7 天（默认）"])
+        XCTAssertFalse(try item("资产类", in: durations).isEnabled)
+        var scopes = try submenu("默认预选范围", in: preferences())
+        XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "资产类密钥始终预选仅本次，且不可选整个应用"])
+        XCTAssertEqual(checked(scopes), ["当前项目（默认）"])
+        XCTAssertFalse(try item("资产类", in: scopes).isEnabled)
+        XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）"])
 
         var config = NanoKeyConfig()
-        (config.grantDurationSeconds, config.defaultScope) = (28800, .once)
+        (config.grantDurationSeconds, config.defaultScope) = (28800, .host)
         fill(config: config, startsAtLogin: true)
-        XCTAssertEqual(checked(try submenu("默认预选时长")), ["8 小时"])
-        XCTAssertEqual(checked(try submenu("默认预选范围")), ["仅本次"])
-        XCTAssertEqual(try item("登录时自动启动").state, .on)
+        XCTAssertEqual(titles(try preferences()).prefix(2), ["默认预选时长：8 小时", "默认预选范围：整个应用"])
+        durations = try submenu("默认预选时长", in: preferences())
+        scopes = try submenu("默认预选范围", in: preferences())
+        XCTAssertEqual(checked(durations), ["8 小时"])
+        XCTAssertEqual(checked(scopes), ["整个应用"])
+        XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）", "登录时自动启动"])
     }
 
     func testQuickFillItemShowsTheStateOfTheHotKey() throws {
         fill()
         XCTAssertEqual(try item("快速填密…").keyEquivalent, "k")
         XCTAssertEqual(try item("快速填密…").keyEquivalentModifierMask, [.option, .command])
-        XCTAssertEqual(try item("启用全局快捷键").state, .on)
+        XCTAssertEqual(try item("启用全局快捷键", in: preferences()).state, .on)
 
         fill(hotKey: .conflict)
         XCTAssertEqual(try item("快速填密…").title, "快速填密…（快捷键被占用）")
@@ -231,7 +292,7 @@ final class MenuTests: XCTestCase {
         fill(config: config, hotKey: .off)
         XCTAssertEqual(try item("快速填密…").title, "快速填密…")
         XCTAssertEqual(try item("快速填密…").keyEquivalent, "")
-        XCTAssertEqual(try item("启用全局快捷键").state, .off)
+        XCTAssertEqual(try item("启用全局快捷键", in: preferences()).state, .off)
     }
 
     func testItemsDoWhatTheySay() throws {
@@ -252,22 +313,25 @@ final class MenuTests: XCTestCase {
         }
         fill(config: service.config, delegate: delegate)
 
-        try perform(item("复制公钥"))
+        try perform(item("复制公钥", in: vaults()))
         XCTAssertEqual(pasteboard.string(forType: .string), "age1demo")
 
-        try perform(item("30 分钟", in: submenu("默认预选时长")))
+        try perform(item("30 分钟", in: submenu("默认预选时长", in: preferences())))
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
-        XCTAssertEqual(checked(try submenu("默认预选时长")), ["30 分钟"])
-        try perform(item("仅本次", in: submenu("默认预选范围")))
+        XCTAssertEqual(checked(try submenu("默认预选时长", in: preferences())), ["30 分钟"])
+        try perform(item("仅本次", in: submenu("默认预选范围", in: preferences())))
         XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
+        try perform(item("整个应用", in: submenu("默认预选范围", in: preferences())))
+        XCTAssertEqual(try store.loadConfig().preselectedScope, .host)
+        XCTAssertEqual(checked(try submenu("默认预选范围", in: preferences())), ["整个应用"])
         XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory, "other preferences stay")
-        try perform(item("启用全局快捷键"))
+        try perform(item("启用全局快捷键", in: preferences()))
         XCTAssertFalse(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertEqual(hotKey.state, .off)
-        try perform(item("启用全局快捷键"))
+        try perform(item("启用全局快捷键", in: preferences()))
         XCTAssertTrue(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertNotEqual(hotKey.state, .off, "takes effect without a restart")
-        try perform(item("清除", in: submenu("默认密钥库")))
+        try perform(item("清除", in: vaults()))
         XCTAssertNil(try store.loadConfig().defaultVaultDir)
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
     }

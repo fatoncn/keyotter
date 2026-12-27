@@ -166,7 +166,7 @@ final class RiskWindowTests: XCTestCase {
         XCTAssertEqual(allowed(read).scopes, GrantScope.allCases)
         XCTAssertEqual(allowed(read).durations, GrantDuration.allCases)
         XCTAssertEqual(read.grantDuration, .sevenDays)
-        XCTAssertEqual(read.initialScope, .session)
+        XCTAssertEqual(read.initialScope, .project)
         XCTAssertNil(ApprovalSummary(read).warning)
         XCTAssertEqual(ApprovalSummary(read).confirmation(for: .session, lasting: .sevenDays), "Touch ID 放行 (7d)")
 
@@ -353,9 +353,45 @@ final class RiskEndToEndTests: MultiKeyTestCase {
             }
             let menu = NSMenu()
             delegate.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
-            let item = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("收回全部") })
+            let grants = try XCTUnwrap(menu.items.first { $0.title == "授权管理与收回" }?.submenu)
+            let item = try XCTUnwrap(grants.items.first { $0.title.hasPrefix("收回全部") })
             _ = delegate.perform(try XCTUnwrap(item.action), with: item)
             XCTAssertEqual(service.status.grants.count, 0)
+        }
+    }
+
+    func testGrantsAreRevokedFromBothLevelsOfTheMenu() throws {
+        try startService(deciding: .allow(.host, .sevenDays))
+        let names = ["a", "b", "c", "d"]
+        for name in names {
+            try createVault(personal + "/\(name).yaml", for: store.key(named: "default").recipient)
+            XCTAssertEqual(try read("\(name).yaml").stdout, "v\n")
+        }
+        try MainActor.assumeIsolated {
+            _ = NSApplication.shared  // dispatches key equivalents
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+            let menu = NSMenu()
+            let fill = { delegate.fill(menu, for: self.service.status, config: self.service.config, hotKey: .off, startsAtLogin: false, version: "") }
+            let remaining = { self.service.status.grants.map { (($0.vaultPath as NSString).lastPathComponent as NSString).deletingPathExtension } }
+            let submenu = { (title: String) in try XCTUnwrap(menu.items.first { $0.title == title }?.submenu, title) }
+            let click = { (item: NSMenuItem) in _ = delegate.perform(try XCTUnwrap(item.action), with: item) }
+            fill()
+            try click(XCTUnwrap(menu.items.first { $0.title.contains("· b [ONE]") }))
+            XCTAssertEqual(remaining(), ["a", "c", "d"])
+            fill()
+            try click(XCTUnwrap(submenu("更多授权与收回（共 3 条）").items.first { $0.title.contains("· d [ONE]") }))
+            XCTAssertEqual(remaining(), ["a", "c"])
+            fill()
+            XCTAssertNoThrow(try submenu("授权管理与收回"))
+            // Built here and handed to the menu directly: nothing is typed.
+            let commandL = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
+                characters: "l", charactersIgnoringModifiers: "l", isARepeat: false, keyCode: 37
+            ))
+            XCTAssertTrue(menu.performKeyEquivalent(with: commandL), "⌘L reaches the submenu")
+            XCTAssertEqual(remaining(), [])
         }
     }
 

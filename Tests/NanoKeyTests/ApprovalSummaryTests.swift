@@ -8,7 +8,7 @@ final class ApprovalSummaryTests: XCTestCase {
         _ command: [String] = ["/opt/homebrew/bin/pnpm", "test"], target: String? = nil, operation: VaultOperation = .read,
         vaults: [VaultSummary] = [.init(path: "/Users/demo/vaults/web/dev.yaml", keys: ["A", "B"])],
         tier: EnvironmentTier = .dev, cwd: String? = "/Users/demo/web", hasHost: Bool = true, hints: RequestHints = RequestHints(),
-        duration: GrantDuration = .standard, defaultScope: GrantScope = .session
+        duration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope
     ) -> ApprovalRequest {
         let chain = [
             processNode(30, 20, "/Applications/NanoKey.app/Contents/Helpers/nanokey", cwd: cwd),
@@ -162,7 +162,7 @@ final class ApprovalSummaryTests: XCTestCase {
     }
 
     func testPreferredScopeIsUsedUnlessTheCallerAsks() {
-        for preferred in [GrantScope.once, .session] {
+        for preferred in GrantScope.allCases {
             for tier in [EnvironmentTier.general, .dev, .staging] {
                 XCTAssertEqual(request(tier: tier, defaultScope: preferred).initialScope, preferred)
                 for asked in GrantScope.allCases {
@@ -185,7 +185,7 @@ final class ApprovalSummaryTests: XCTestCase {
             self.request(tier: tier, cwd: cwd, hasHost: hasHost, hints: RequestHints(scope: scope)).initialScope
         }
         let web = "/Users/demo/web"
-        XCTAssertEqual(initial(nil, .dev, web, true), .session)
+        XCTAssertEqual(initial(nil, .dev, web, true), .project)
         for scope in GrantScope.allCases {
             XCTAssertEqual(initial(scope, .staging, web, true), scope)
             XCTAssertEqual(initial(scope, .prod, web, true), .once)
@@ -195,6 +195,96 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(initial(.project, .dev, "/", true), .session)
         XCTAssertFalse(request(tier: .prod).allows(.host))
         XCTAssertTrue(request(tier: .prod).allows(.project))
+    }
+
+    /// A preference may not fit a request. The window then starts at the widest narrower scope, never at a wider one.
+    func testPreferredScopeFallsBackToANarrowerOne() {
+        let initial = { (preferred: GrantScope, risk: EnvironmentTier, cwd: String, hasHost: Bool) in
+            self.request(tier: risk, cwd: cwd, hasHost: hasHost, defaultScope: preferred).initialScope
+        }
+        for cwd in ["/Users/demo", "/Users/demo/Downloads", "/Users/demo/Downloads/x", "/private/tmp", "/tmp", "/"] {
+            for hasHost in [true, false] { XCTAssertEqual(initial(.project, .dev, cwd, hasHost), .session, cwd) }
+            XCTAssertEqual(initial(.host, .dev, cwd, true), .host, cwd)
+            XCTAssertEqual(initial(.host, .dev, cwd, false), .session, cwd)
+        }
+        XCTAssertEqual(initial(.project, .dev, "/Users/demo/web", false), .project, "bound to the session instead of the host")
+        XCTAssertEqual(initial(.host, .dev, "/Users/demo/web", false), .project)
+        for preferred in GrantScope.allCases {
+            XCTAssertEqual(initial(preferred, .prod, "/Users/demo/web", true), .once)
+            // Only the client itself is left: there is no session, project owner or host to bind a grant to.
+            let lone = ApprovalRequest(
+                operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/nanokey", cwd: "/Users/demo/web")],
+                defaultScope: preferred, home: home
+            )
+            XCTAssertEqual(lone.initialScope, .once)
+        }
+    }
+
+    func testStandardDurationIsSevenDaysButNotForAssetsAndWrites() {
+        XCTAssertEqual(GrantDuration.standard, .sevenDays)
+        XCTAssertEqual(GrantDuration.strictLimit, .twoHours)
+        XCTAssertEqual(SessionPolicyStore.lifetime, 7200, "a grant without a stated duration stays within every limit")
+        XCTAssertEqual(request().grantDuration, .sevenDays)
+        XCTAssertEqual(request(tier: .prod).grantDuration, .twoHours)
+        XCTAssertEqual(request(operation: .write).grantDuration, .twoHours)
+        XCTAssertEqual(request(operation: .write, tier: .prod).grantDuration, .twoHours)
+    }
+
+    private func grant(
+        _ keys: [String], label: String = "整个 Orca", path: String = "/v/api/staging.yaml", operation: VaultOperation = .read,
+        secondsLeft: Int = 604799, isMixed: Bool = false, risk: RiskLevel = .standard
+    ) -> AgentStatus.Grant {
+        .init(
+            id: "1", scope: .host, label: label, ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: path, operation: operation,
+            keys: keys, secondsLeft: secondsLeft, hasMixedExpiries: isMixed, risk: risk
+        )
+    }
+
+    func testCompactSummary() {
+        let text = { (grant: AgentStatus.Grant) in grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")]) }
+        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "整个 Orca · api / staging（7 项） · 剩 6 天")
+        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "整个 Orca · api / staging（2 项） · 最长剩 1 小时")
+        XCTAssertEqual(text(grant(["A"], operation: .write, secondsLeft: 600, risk: .asset)), "整个 Orca · 写入 api / staging [A] · 资产类 · 剩 10 分钟")
+        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMN"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKLMN] · 剩 6 天")
+        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMNO"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKL…] · 剩 6 天")
+        XCTAssertEqual(text(grant(["a\u{202E}b"], path: "/v/a.yaml")), "整个 Orca · a [a\\u{202e}b] · 剩 6 天")
+        // Both ends of a cut name stay, so that staging and dev can be told apart.
+        let cut = text(grant(["A", "B"], label: "项目 a-project-with-a-long-name（Orca）", path: "/v/a-project-with-a-long-name/staging.yaml"))
+        XCTAssertEqual(cut.count, 48)
+        XCTAssertTrue(cut.contains("…") && cut.contains("staging（2 项） · 剩 6 天"), cut)
+    }
+
+    func testCompactSummaryNeverExceedsItsLimit() {
+        let long = String(repeating: "很长LONG_", count: 40)
+        for keys in [["A"], [long], (0..<999).map { "\(long)\($0)" }] {
+            for path in ["/v/a.yaml", "/v/\(long)/\(long).yaml", "/elsewhere/\(long)/\(long)/dev.yaml"] {
+                for label in ["Orca", long] {
+                    for operation in [VaultOperation.read, .write] {
+                        for risk in [RiskLevel.standard, .asset] {
+                            for seconds in [0, 3599, 86399, 604800] {
+                                let grant = grant(
+                                    keys, label: label, path: path, operation: operation, secondsLeft: seconds, isMixed: keys.count > 1, risk: risk
+                                )
+                                let text = grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")])
+                                XCTAssertLessThanOrEqual(text.count, 48, text)
+                                XCTAssertTrue(text.contains(keys.count > 1 ? "（999 项）" : keys == ["A"] ? "[A]" : "[\(long.prefix(12))…]"), text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testShorteningToAlmostNothingIsSafe() {
+        for limit in [Int.min, -1, 0] { XCTAssertEqual(DisplayText.shortened("hello", to: limit), "") }
+        XCTAssertEqual(DisplayText.shortened("", to: 0), "")
+        for (limit, expected) in [(1, "…"), (2, "h…"), (3, "h…o"), (4, "he…o"), (5, "hello")] {
+            XCTAssertEqual(DisplayText.shortened("hello", to: limit), expected)
+        }
+        // No room is left for the names: they go, and the rest stays readable.
+        let endless = grant([String(repeating: "K", count: 20)], operation: .write, secondsLeft: .max, isMixed: true, risk: .asset)
+        XCTAssertEqual(endless.compactSummary(in: []), " · 写入  [KKKKKKKKKKKK…] · 资产类 · 最长剩 \(Int.max / 86400) 天")
     }
 
     func testReasonIsSanitised() throws {
