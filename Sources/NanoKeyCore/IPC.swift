@@ -4,12 +4,36 @@ import Foundation
 public enum AgentRequest: Codable, Sendable {
     case status
     /// `executable` is what the client will execute once it gets the values.
-    case run(files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool)
-    case set(file: String, key: String, value: String)
+    case run(files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints)
+    case set(file: String, key: String, value: String, hints: RequestHints)
     case revoke(id: String?)
     case lock
     /// Answered with a raw frame holding the key, or by closing the connection.
     case sopsKey(nonce: String)
+}
+
+/// What the caller would like the approval window to say. The user decides; nothing here is trusted.
+public struct RequestHints: Codable, Equatable, Sendable {
+    public static let maximumReasonLength = 120
+    /// The scope to preselect.
+    public let scope: GrantScope?
+    /// One line, safe to display.
+    public let reason: String?
+
+    public init(scope: GrantScope? = nil, reason: String? = nil) {
+        self.scope = scope
+        let text = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maximumReasonLength)
+        self.reason = text.isEmpty ? nil : DisplayText.plain(String(text))
+    }
+
+    /// Decoding goes through the same clean-up.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            scope: try values.decodeIfPresent(GrantScope.self, forKey: .scope),
+            reason: try values.decodeIfPresent(String.self, forKey: .reason)
+        )
+    }
 }
 
 public enum AgentResponse: Codable, Sendable {
@@ -23,10 +47,13 @@ public struct AgentStatus: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable { case uninitialized, locked, unlocked }
     public struct Grant: Codable, Equatable, Sendable, Identifiable {
         public let id: String
-        public let anchorName: String
-        public let anchorPID: Int32
+        public let scope: GrantScope
+        /// Who is covered, ready to display.
+        public let label: String
+        public let ownerPID: Int32
         public let vaultPath: String
         public let operation: VaultOperation
+        public let keys: [String]
         public let secondsLeft: Int
     }
     public let state: State

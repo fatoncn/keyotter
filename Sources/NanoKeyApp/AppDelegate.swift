@@ -7,7 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var approvalWindow: ApprovalWindow!
     private let clipboard = RecoveryClipboard()
     private lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard)
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
+    private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -68,14 +69,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func refreshIcon() { showIcon(for: service.status.state) }
+    private func refreshIcon() { showIcon(for: service.status) }
 
-    private func showIcon(for state: AgentStatus.State) {
-        let (symbol, label) = switch state {
-        case .uninitialized: ("key", "NanoKey：未初始化")
-        case .locked: ("lock.fill", "NanoKey：已锁定")
-        case .unlocked: ("lock.open.fill", "NanoKey：已解锁")
-        }
+    private func showIcon(for status: AgentStatus) {
+        let symbol = status.state == .uninitialized ? "key" : status.grants.isEmpty ? "lock.fill" : "lock.open.fill"
+        let label = "NanoKey：\(status.headline)"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         statusItem.button?.toolTip = label
     }
@@ -84,38 +82,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let status = service.status
-        showIcon(for: status.state)
+        showIcon(for: status)
+        fill(menu, for: status, defaultDirectory: service.defaultVaultDirectory)
+    }
+
+    func fill(_ menu: NSMenu, for status: AgentStatus, defaultDirectory: String?) {
         menu.removeAllItems()
-        let title = switch status.state {
-        case .uninitialized: "未初始化"
-        case .locked: "已锁定"
-        case .unlocked: "已解锁 · \(status.grants.count) 条活动会话授权"
-        }
+        let title = status.state == .uninitialized ? "NanoKey：\(status.headline)" : status.headline
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        if status.state != .uninitialized, let defaultDirectory {
+            let path = DisplayText.path(defaultDirectory)
+            menu.addItem(withTitle: "默认密钥库：\(path)", action: nil, keyEquivalent: "").isEnabled = false
+        }
         menu.addItem(.separator())
 
         if status.state == .uninitialized {
             add("初始化新密钥…", #selector(showGenerate), to: menu)
             add("导入恢复码…", #selector(showImport), to: menu)
-        } else {
+            menu.addItem(.separator())
+        } else if !status.grants.isEmpty {
             for grant in status.grants {
-                let vault = DisplayText.plain((grant.vaultPath as NSString).lastPathComponent)
-                let operation = grant.operation == .read ? "读取" : "写入"
-                let name = "\(DisplayText.plain(grant.anchorName))(\(grant.anchorPID)) \(operation) \(vault)"
-                let item = add("撤销 \(name) · 剩 \(grant.secondsLeft / 60) 分钟", #selector(revokeGrant), to: menu)
+                let item = add(grant.summary(defaultDirectory: defaultDirectory), #selector(revokeGrant), to: menu)
                 item.representedObject = grant.id
-                item.toolTip = DisplayText.plain(grant.vaultPath)
+                let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
+                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n\(keys)\nPID \(grant.ownerPID)"
             }
-            if !status.grants.isEmpty { add("全部撤销", #selector(revokeAll), to: menu) }
-            add("立即锁定", #selector(lockNow), to: menu)
+            menu.addItem(.separator())
+            add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: menu)
+            menu.addItem(.separator())
         }
-        menu.addItem(.separator())
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
     }
 
     @discardableResult
-    private func add(_ title: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
-        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+    private func add(_ title: String, _ action: Selector, key: String = "", to menu: NSMenu) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
         item.target = self
         return item
     }
@@ -123,7 +124,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showGenerate() { setupWindow.show(.generate) }
     @objc private func showImport() { setupWindow.show(.importCode) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
-    @objc private func revokeAll() { service.revoke(id: nil) }
     @objc private func lockNow() { service.lockNow() }
 
     /// Never visible for a menu-bar app, but without it ⌘V does nothing in text fields.

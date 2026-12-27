@@ -72,6 +72,18 @@ public func monotonicNow() -> TimeInterval {
     TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
 }
 
+/// From the password database rather than `$HOME`, so a caller's environment cannot redirect it.
+public func userHomeDirectory() -> String {
+    getpwuid(geteuid()).map { String(cString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+}
+
+/// The canonical form of an existing path.
+func canonicalPath(_ path: String) -> String? {
+    guard let resolved = realpath(path, nil) else { return nil }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}
+
 public enum DisplayText {
     static let commandLimit = 800
 
@@ -104,6 +116,24 @@ public enum DisplayText {
 
     public static func command(_ arguments: [String]) -> String {
         arguments.map(argument).joined(separator: " ")
+    }
+
+    /// Whether `path` is `directory` or lies below it. Both must be canonical.
+    static func isPath(_ path: String, inside directory: String) -> Bool {
+        path == directory || path.hasPrefix(directory == "/" ? "/" : directory + "/")
+    }
+
+    /// Short enough for one line: `~` for the home directory, and an ellipsis for the middle of a deep path.
+    public static func path(_ path: String, home: String = userHomeDirectory()) -> String {
+        var parts = path.split(separator: "/").map(String.init)
+        var root = "/"
+        if isPath(path, inside: home) {
+            if path == home { return "~" }
+            root = "~/"
+            parts.removeFirst(home.split(separator: "/").count)
+        }
+        if parts.count > 4 { parts.replaceSubrange(1..<(parts.count - 2), with: ["…"]) }
+        return plain(root + parts.joined(separator: "/"))
     }
 
     /// Keeps both ends of an overlong command and says how much is missing in between.
@@ -178,16 +208,10 @@ public enum ExecutableResolver {
     private static func locate(_ path: String) -> ResolvedExecutable? {
         guard isExecutableFile(path), let separator = path.lastIndex(of: "/") else { return nil }
         let name = path[path.index(after: separator)...]
-        guard !name.isEmpty, name != ".", name != "..", let parent = canonical(String(path[...separator])) else { return nil }
+        guard !name.isEmpty, name != ".", name != "..", let parent = canonicalPath(String(path[...separator])) else { return nil }
         let launchPath = (parent == "/" ? "" : parent) + "/" + name
-        guard let target = canonical(launchPath), isExecutableFile(target) else { return nil }
+        guard let target = canonicalPath(launchPath), isExecutableFile(target) else { return nil }
         return ResolvedExecutable(launchPath: launchPath, realTarget: target)
-    }
-
-    private static func canonical(_ path: String) -> String? {
-        guard let resolved = realpath(path, nil) else { return nil }
-        defer { free(resolved) }
-        return String(cString: resolved)
     }
 }
 

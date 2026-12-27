@@ -53,71 +53,168 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
     }
 }
 
+/// The first screen answers who, what and where in a few words. Everything it shortens is in the details,
+/// which open by themselves when something about the request is out of the ordinary.
 struct ApprovalView: View {
+    private static let visibleVaults = 3
+    private static let visibleKeys = 6
+
     let request: ApprovalRequest
     let decide: (ApprovalDecision) -> Void
+    private let summary: ApprovalSummary
+    @State private var scope: GrantScope
+    @State private var showsDetails: Bool
     @State private var decided = false
-    @State private var showsFullCommand = false
 
-    private var isWrite: Bool { request.operation == .write }
+    init(
+        request: ApprovalRequest, scope: GrantScope? = nil, showsDetails: Bool? = nil,
+        decide: @escaping (ApprovalDecision) -> Void
+    ) {
+        self.request = request
+        self.decide = decide
+        summary = ApprovalSummary(request)
+        _scope = State(initialValue: scope ?? request.initialScope)
+        let isUnusual = summary.hasUnusualProgram || request.vaults.count > Self.visibleVaults
+        _showsDetails = State(initialValue: showsDetails ?? isUnusual)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(isWrite ? "请求写入保险库" : "请求读取密钥", systemImage: "key.fill").font(.title3.bold())
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    section(isWrite ? "保险库与将写入的键" : "保险库与将注入的变量") {
-                        ForEach(Array(request.vaults.enumerated()), id: \.offset) { _, vault in
-                            code(DisplayText.plain(vault.path))
-                            Text(vault.keys.map(DisplayText.plain).joined(separator: "、")).font(.callout.bold())
-                        }
-                    }
-                    section("将执行的命令") { command }
-                    section("工作目录") { code(request.cwd.map(DisplayText.plain) ?? "无法读取") }
-                    section("调用进程链（由内向外）") {
-                        ForEach(Array(request.chain.enumerated()), id: \.offset) { _, node in process(node) }
-                    }
+        VStack(alignment: .leading, spacing: 16) {
+            header
+            card
+            details
+            VStack(alignment: .leading, spacing: 8) {
+                scopePicker
+                Text(summary.note(for: scope)).font(.caption)
+                    .foregroundStyle(scope == .host ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if request.tier == .prod {
+                    Text("这是生产环境的密钥，请核对命令后再放行。").font(.caption.bold()).foregroundStyle(.red)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 470)
-            Text(sessionNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("拒绝", role: .cancel) { choose(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("仅允许本次（Touch ID）") { choose(.once) }
-                Button("本会话允许 · 2 小时（Touch ID）") { choose(.session) }.disabled(request.anchor == nil)
+                Button { choose(.allow(scope)) } label: {
+                    Label(summary.confirmation(for: scope), systemImage: "touchid")
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .disabled(decided)
+            .controlSize(.large)
         }
-        .padding(18)
-        .frame(width: 580)
+        .disabled(decided)
+        .padding(20)
+        .frame(width: 470)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var sessionNote: String {
-        guard let anchor = request.anchor else { return "没有找到可以安全绑定的会话进程，只能单次允许。" }
-        let action = isWrite ? "写入上述保险库的任意键" : "读取上述保险库的全部变量并执行任意命令"
-        return "选择「本会话允许」后，\(anchor.label) 及其子进程 2 小时内可以\(action)，不再询问；锁屏即失效。"
+    // MARK: First screen
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill").foregroundStyle(.secondary)
+                Text(verbatim: summary.title).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                badge
+            }
+            if let reason = request.hints.reason {
+                Text(verbatim: "“\(reason)”").font(.callout).foregroundStyle(.secondary).lineLimit(1).help(reason)
+            }
+        }
     }
 
-    @ViewBuilder private var command: some View {
-        let full = DisplayText.command(request.command)
-        let short = DisplayText.shortened(full)
-        code(showsFullCommand ? full : short)
-        if full != short {
-            Button(showsFullCommand ? "收起" : "命令过长，显示全文") { showsFullCommand.toggle() }.buttonStyle(.link)
+    @ViewBuilder private var badge: some View {
+        switch request.tier {
+        case .prod: capsule("PROD · 生产", text: .white, fill: .red)
+        case .staging: capsule("STAGING", text: .orange, fill: .orange.opacity(0.15))
+        case .dev: capsule("DEV", text: .teal, fill: .teal.opacity(0.15))
+        case .general: EmptyView()
         }
-        if let target = request.resolvedTarget {
-            Text(verbatim: "实际执行文件：\(DisplayText.plain(target))").font(.callout.bold()).foregroundStyle(.orange)
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func capsule(_ title: String, text: Color, fill: Color) -> some View {
+        Text(title).font(.caption.bold()).foregroundStyle(text).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: .capsule)
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row("密钥") {
+                ForEach(Array(request.vaults.prefix(Self.visibleVaults).enumerated()), id: \.offset) { vault($1) }
+                if request.vaults.count > Self.visibleVaults {
+                    Text("另有 \(request.vaults.count - Self.visibleVaults) 个保险库，见下方详情").font(.caption).foregroundStyle(.orange)
+                }
+            }
+            Divider()
+            row("执行") {
+                Text(verbatim: summary.command).font(.system(.callout, design: .monospaced)).lineLimit(2)
+                if summary.hasUnusualProgram {
+                    Text("⚠️ 非常规程序路径").font(.caption.bold()).foregroundStyle(.orange)
+                }
+            }
+            Divider()
+            row("来源") { Text(verbatim: summary.source).font(.callout).lineLimit(1).truncationMode(.middle) }
         }
-        if let typedName = request.typedName {
-            Text(verbatim: "输入的命令名：\(DisplayText.argument(typedName))").font(.caption)
+        .padding(.horizontal, 14)
+        .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08)))
+    }
+
+    private func row(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.callout).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+            VStack(alignment: .leading, spacing: 7, content: content).frame(maxWidth: .infinity, alignment: .leading)
         }
-        if request.operation == .read {
-            Text(request.pristine ? "纯净环境 (--pristine)" : "继承调用方环境（已剥离注入类环境变量）")
-                .font(.caption).foregroundStyle(.secondary)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder private func vault(_ vault: VaultSummary) -> some View {
+        let label = summary.label(for: vault)
+        HStack(spacing: 6) {
+            Text(verbatim: label.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
+            if label.isExternal { capsule("外部文件", text: .orange, fill: .orange.opacity(0.12)) }
         }
+        FlowLayout(spacing: 6) {
+            ForEach(Array(vault.keys.prefix(Self.visibleKeys).enumerated()), id: \.offset) { chip(DisplayText.plain($1)) }
+            if vault.keys.count > Self.visibleKeys { chip("+\(vault.keys.count - Self.visibleKeys) 项") }
+        }
+    }
+
+    private func chip(_ text: String) -> some View {
+        Text(verbatim: text).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            // With several vaults, long names share a line so that the window stays on the screen.
+            .frame(maxWidth: request.vaults.count > 1 ? 172 : nil)
+            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5))
+    }
+
+    // MARK: Scope
+
+    /// A segmented `Picker` cannot disable single segments, so this draws its own.
+    private var scopePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(GrantScope.allCases, id: \.self) { option in
+                let (isSelected, isAvailable) = (option == scope, request.allows(option))
+                Button { scope = option } label: {
+                    Text(verbatim: summary.title(of: option)).font(.callout.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(isAvailable ? 0.85 : 0.25))
+                        .background(
+                            isSelected ? (option == .host ? Color.orange : Color.accentColor) : .clear,
+                            in: .rect(cornerRadius: 6)
+                        )
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(!isAvailable)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
     }
 
     private func choose(_ decision: ApprovalDecision) {
@@ -125,32 +222,115 @@ struct ApprovalView: View {
         decide(decision)
     }
 
+    // MARK: Details
+
+    private var details: some View {
+        DisclosureGroup(isExpanded: $showsDetails) {
+            ScrollView {
+                ApprovalDetails(request: request).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
+            .frame(maxHeight: 200)
+            .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: 8))
+            .padding(.top, 8)
+        } label: {
+            // The label itself does not toggle the group on macOS.
+            Text("查看完整路径与进程链").font(.callout).foregroundStyle(.secondary)
+                .contentShape(.rect).onTapGesture { showsDetails.toggle() }
+        }
+    }
+}
+
+/// Every fact behind the first screen, unabridged and selectable.
+struct ApprovalDetails: View {
+    let request: ApprovalRequest
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            section("保险库") {
+                ForEach(Array(request.vaults.enumerated()), id: \.offset) { _, vault in
+                    code(DisplayText.plain(vault.path))
+                    code(vault.keys.map(DisplayText.plain).joined(separator: ", "))
+                }
+            }
+            section("执行程序") {
+                code(DisplayText.plain(request.operation == .read ? request.command.first ?? "" : request.chain.first?.path ?? ""))
+                if let target = request.resolvedTarget { code("链接指向 → " + DisplayText.plain(target)) }
+                if let typedName = request.typedName { code("输入的命令名：" + DisplayText.argument(typedName)) }
+            }
+            section("完整命令") { code(DisplayText.command(request.command)) }
+            if request.operation == .read {
+                section("环境变量") {
+                    Text(request.pristine ? "纯净环境（--pristine），不继承任何变量" : "继承调用方环境，已去除注入类变量").font(.caption)
+                }
+            }
+            section("工作目录") { code(request.caller.cwd.map(DisplayText.plain) ?? "无法读取") }
+            section("进程链（由内向外）") {
+                ForEach(Array(request.chain.enumerated()), id: \.offset) { _, node in process(node) }
+            }
+        }
+    }
+
+    private func process(_ node: ProcessNode) -> some View {
+        let role: String? = switch node.identity {
+        case request.caller.anchor?.identity: "当前会话"
+        case request.caller.host?.identity: "宿主"
+        default: nil
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(verbatim: node.label).font(.caption.bold()).textSelection(.enabled)
+                if let role { Text(role).font(.caption2.bold()).foregroundStyle(.orange) }
+            }
+            code(node.path.isEmpty ? "无法读取路径" : DisplayText.plain(node.path))
+            if !node.argv.isEmpty { code(DisplayText.command(node.argv)) }
+        }
+        .padding(.bottom, 4)
+    }
+
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
             content()
         }
     }
 
     private func code(_ text: String) -> some View {
-        Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+        Text(verbatim: text).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Lays out views left to right and wraps like text.
+struct FlowLayout: Layout {
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity).size
     }
 
-    private func process(_ node: ProcessNode) -> some View {
-        let isAnchor = node.identity == request.anchor?.identity
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(verbatim: node.label).font(.callout.bold())
-                if isAnchor { Text("会话锚点").font(.caption.bold()).foregroundStyle(.orange) }
-            }
-            Text(DisplayText.plain(node.path)).font(.caption.monospaced()).foregroundStyle(.secondary)
-            if !node.argv.isEmpty {
-                Text(DisplayText.shortened(DisplayText.command(node.argv))).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
-            }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, arrange(subviews, width: bounds.width).frames) {
+            view.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size)
+            )
         }
-        .padding(6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isAnchor ? Color.orange.opacity(0.15) : Color.primary.opacity(0.04), in: .rect(cornerRadius: 6))
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (frames: [CGRect], size: CGSize) {
+        var frames: [CGRect] = []
+        var (x, y, lineHeight, usedWidth) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+        for view in subviews {
+            var size = view.sizeThatFits(.unspecified)
+            if size.width > width { size = view.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
+            if x > 0, x + size.width > width {
+                x = 0
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            usedWidth = max(usedWidth, x + size.width)
+            lineHeight = max(lineHeight, size.height)
+            x += size.width + spacing
+        }
+        return (frames, CGSize(width: usedWidth, height: y + lineHeight))
     }
 }
