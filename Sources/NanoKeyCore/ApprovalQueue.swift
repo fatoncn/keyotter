@@ -1,0 +1,114 @@
+import Foundation
+
+public struct VaultSummary: Equatable, Sendable {
+    public let path: String
+    public let keys: [String]
+}
+
+/// What the user is asked to verify. Everything except `vaults` comes from the kernel.
+public struct ApprovalRequest: Identifiable, Sendable {
+    public let id = UUID()
+    public let operation: VaultOperation
+    public let vaults: [VaultSummary]
+    public let command: [String]
+    public let cwd: String?
+    public let chain: [ProcessNode]
+    public let anchor: ProcessNode?
+}
+
+public enum ApprovalDecision: Sendable {
+    case deny, once, session
+}
+
+/// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
+/// has finished. Callers block on their own thread and always return by the deadline.
+public final class ApprovalQueue: @unchecked Sendable {
+    /// Called off the main thread with the request to present, or nil when the current one is done.
+    public var onPresent: (@Sendable (ApprovalRequest?) -> Void)?
+
+    private final class Entry {
+        let id: UUID
+        var decision: ApprovalDecision?
+        var cancelled = false
+        init(id: UUID) { self.id = id }
+    }
+
+    private static let capacity = 16
+    private let condition = NSCondition()
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    /// - Parameters:
+    ///   - shortcut: returns a result without asking, e.g. when an earlier approval now covers this request.
+    ///   - authorize: runs after the user allowed the request; receives the time left.
+    func perform<T>(
+        _ request: ApprovalRequest, timeout: TimeInterval, isAbandoned: () -> Bool,
+        shortcut: () -> T?, authorize: (ApprovalDecision, TimeInterval) throws -> T
+    ) throws -> T {
+        let deadline = monotonicNow() + timeout
+        let entry = Entry(id: request.id)
+        var presented = false
+
+        condition.lock()
+        guard entries.count < Self.capacity else {
+            condition.unlock()
+            throw NanoKeyError("等待确认的请求过多，请稍后再试")
+        }
+        entries.append(entry)
+        condition.unlock()
+
+        defer {
+            // Dismiss before leaving the queue, so the next request cannot be presented first.
+            if presented { onPresent?(nil) }
+            condition.lock()
+            entries.removeAll { $0 === entry }
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        while true {
+            condition.lock()
+            let (isHead, decision, cancelled) = (entries.first === entry, entry.decision, entry.cancelled)
+            condition.unlock()
+
+            if cancelled { throw NanoKeyError("请求已取消：NanoKey 被锁定") }
+            let remaining = deadline - monotonicNow()
+            if remaining <= 0 { throw NanoKeyError("等待确认超时，已自动拒绝") }
+            if isAbandoned() { throw NanoKeyError("调用方已退出") }
+            if isHead {
+                switch decision {
+                case .deny: throw NanoKeyError("用户拒绝了请求")
+                case .once, .session: return try authorize(decision!, remaining)
+                case nil: break
+                }
+                if !presented {
+                    if let result = shortcut() { return result }
+                    presented = true
+                    onPresent?(request)
+                }
+            }
+
+            condition.lock()
+            let isReady = entry.cancelled || (entries.first === entry && (entry.decision != nil || !presented))
+            if !isReady { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, remaining))) }
+            condition.unlock()
+        }
+    }
+
+    /// Only the first decision for the request at the head counts.
+    public func decide(_ id: UUID, _ decision: ApprovalDecision) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let head = entries.first, head.id == id, head.decision == nil else { return }
+        head.decision = decision
+        condition.broadcast()
+    }
+
+    func cancelAll() {
+        condition.lock()
+        entries.forEach { $0.cancelled = true }
+        condition.broadcast()
+        condition.unlock()
+    }
+}
