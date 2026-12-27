@@ -78,6 +78,13 @@ extension SecretBuffer {
     var text: String { get throws { try withBytes { String(decoding: $0, as: UTF8.self) } } }
 }
 
+extension SopsAdapter {
+    /// `age-keygen` creates these by default since 1.4, and on request before.
+    func generatePostQuantumKey() throws -> SecretBuffer {
+        try Self.masterKey(in: Subprocess(Self.locate("age-keygen"), ["-pq"], environment: [:]).run())
+    }
+}
+
 final class Recorder<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [Value] = []

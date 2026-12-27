@@ -51,6 +51,9 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         /// Who is covered, ready to display.
         public let label: String
         public let ownerPID: Int32
+        public let keyName: String
+        /// nil for a vault outside every bound directory.
+        public let vaultName: String?
         public let vaultPath: String
         public let operation: VaultOperation
         public let keys: [String]
@@ -59,8 +62,15 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         /// Some keys expire earlier than that.
         public var hasMixedExpiries = false
     }
+    public struct Key: Codable, Equatable, Sendable {
+        public let name: String
+        public let recipient: String
+        /// Held in memory for the active grants.
+        public let isUnlocked: Bool
+    }
     public let state: State
-    public let recipient: String?
+    /// Every master key, the default one first.
+    public let keys: [Key]
     public let grants: [Grant]
 }
 

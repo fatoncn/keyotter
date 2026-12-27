@@ -112,6 +112,11 @@ public enum DisplayText {
         return result
     }
 
+    /// The start and end of a post-quantum public key, which has about 2,000 characters. Others are shown in full.
+    public static func recipient(_ recipient: String) -> String {
+        recipient.count > 72 ? "\(recipient.prefix(20))…\(recipient.suffix(12))" : recipient
+    }
+
     public static func command(_ arguments: [String]) -> String {
         arguments.map(argument).joined(separator: " ")
     }

@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// The agent behind `NanoKey.app`: answers CLI requests, asks for approval, and holds the unlocked
-/// master key only while at least one grant is active.
+/// The agent behind `NanoKey.app`: answers CLI requests, asks for approval, and holds an unlocked
+/// master key only while at least one grant for that very key is active.
 public final class AgentService: @unchecked Sendable {
     public let approvals = ApprovalQueue()
     /// Called off the main thread whenever `status` may have changed.
@@ -21,8 +21,10 @@ public final class AgentService: @unchecked Sendable {
 
     private let lock = NSLock()
     private var policy: SessionPolicyStore
-    private var sealed: SealedKey?
-    private var unlockedKey: SecretBuffer?
+    /// The master keys seen last, by name, to notice when that changes.
+    private var knownKeys: [String: String] = [:]
+    /// By the name of the master key.
+    private var unlockedKeys: [String: SecretBuffer] = [:]
     private var inFlight: [ObjectIdentifier: SecretBuffer] = [:]
     private var lockGeneration = 0
     /// More than one when a quick fill and an approval ask at the same time.
@@ -74,18 +76,21 @@ public final class AgentService: @unchecked Sendable {
     // MARK: State
 
     public var status: AgentStatus {
-        let sealed = try? sealedKey()
+        let keys = masterKeys()
         return lock.withLock {
             let now = monotonicNow()
             let grants = policy.active.map {
                 AgentStatus.Grant(
-                    id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: $0.target.owner.pid, vaultPath: $0.vaultPath,
-                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now)),
-                    hasMixedExpiries: $0.hasMixedExpiries
+                    id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: $0.target.owner.pid,
+                    keyName: $0.keyName, vaultName: $0.vaultName, vaultPath: $0.vaultPath, operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now)), hasMixedExpiries: $0.hasMixedExpiries
                 )
             }
-            let state: AgentStatus.State = sealed == nil ? .uninitialized : (unlockedKey == nil ? .locked : .unlocked)
-            return AgentStatus(state: state, recipient: sealed?.recipient, grants: grants)
+            let state: AgentStatus.State = keys.isEmpty ? .uninitialized : (unlockedKeys.isEmpty ? .locked : .unlocked)
+            return AgentStatus(
+                state: state,
+                keys: keys.map { .init(name: $0.name, recipient: $0.recipient, isUnlocked: unlockedKeys[$0.name] != nil) },
+                grants: grants
+            )
         }
     }
 
@@ -97,12 +102,15 @@ public final class AgentService: @unchecked Sendable {
         onChange?()
     }
 
-    public func initialize(with secret: SecretBuffer) throws {
-        try store.create(secret: secret, sealer: sealer, sops: sops)
+    /// Seals a new master key and, with `vaultDirectory`, binds that directory to it.
+    public func initialize(
+        with secret: SecretBuffer, name: String = KeyStore.defaultName, vaultDirectory: String? = nil
+    ) throws {
+        try store.create(secret: secret, sealer: sealer, sops: sops, name: name, vaultDirectory: vaultDirectory)
         onChange?()
     }
 
-    /// Drops every grant and key, withdraws a pending Touch ID prompt, cancels waiting requests and stops decryptions in progress.
+    /// Drops every grant and every master key, withdraws a pending Touch ID prompt, cancels waiting requests and stops decryptions in progress.
     public func lockNow() {
         let unseals = lock.withLock {
             lockGeneration += 1
@@ -135,30 +143,34 @@ public final class AgentService: @unchecked Sendable {
 
     /// Runs periodically: drops expired grants, and notices a master key created by the CLI.
     func refresh() {
-        _ = try? sealedKey()
+        _ = masterKeys()
         let wasUnlocked = lock.withLock {
             policy.removeExpired()
             defer { wipeIfIdle() }
-            return unlockedKey != nil
+            return !unlockedKeys.isEmpty
         }
         if wasUnlocked { onChange?() }
     }
 
-    /// Call with `lock` held.
+    /// Wipes each master key that no grant needs any more. Call with `lock` held.
     private func wipeIfIdle() {
-        guard policy.active.isEmpty else { return }
-        unlockedKey?.wipe()
-        unlockedKey = nil
+        let needed = Set(policy.active.map(\.keyName))
+        for (name, secret) in unlockedKeys where !needed.contains(name) {
+            secret.wipe()
+            unlockedKeys[name] = nil
+        }
     }
 
-    private func sealedKey() throws -> SealedKey? {
-        let (key, isNew) = try lock.withLock {
-            if let sealed { return (Optional(sealed), false) }
-            sealed = try store.load()
-            return (sealed, sealed != nil)
+    /// Read afresh every time, because the CLI adds keys without telling the agent.
+    private func masterKeys() -> [MasterKey] {
+        let keys = (try? store.loadKeys(skippingUnreadable: true)) ?? []
+        let found = Dictionary(uniqueKeysWithValues: keys.map { ($0.name, $0.recipient) })
+        let isNew = lock.withLock {
+            defer { knownKeys = found }
+            return found != knownKeys
         }
         if isNew { onChange?() }
-        return key
+        return keys
     }
 
     // MARK: Requests
@@ -211,6 +223,13 @@ public final class AgentService: @unchecked Sendable {
         // Later files win, so a repeated one keeps its last position.
         var seen = Set<String>()
         var vaults = Array(try files.map(VaultFile.init(path:)).reversed().filter { seen.insert($0.path).inserted }.reversed())
+        let config = try store.loadConfig()
+        let choices = try vaults.map { try store.key(toOpen: $0, config: config) }
+        guard let key = choices.first?.key else { throw NanoKeyError("缺少 --file") }
+        if let other = choices.first(where: { $0.key.name != key.name }) {
+            throw NanoKeyError("一次 run 只能使用一把主密钥，这些保险库分属「\(key.name)」和「\(other.key.name)」，请按密钥库分开执行")
+        }
+        let vaultNames = Dictionary(uniqueKeysWithValues: zip(vaults, choices).map { ($0.path, $1.vault?.name) })
         let wanted = only.map(Set.init) ?? Set(vaults.flatMap(\.keys))
         if let missing = wanted.subtracting(vaults.flatMap(\.keys)).sorted().first {
             throw NanoKeyError("保险库里没有「\(missing)」")
@@ -221,7 +240,7 @@ public final class AgentService: @unchecked Sendable {
         // A vault that contributes nothing is neither shown, decrypted nor covered by the approval.
         vaults.removeAll { wanted.isDisjoint(with: $0.keys) }
         guard !vaults.isEmpty else { throw NanoKeyError("保险库里没有可注入的键") }
-        let summaries = vaults.map { VaultSummary(path: $0.path, keys: $0.keys.filter(wanted.contains)) }
+        let summaries = vaults.map { VaultSummary(path: $0.path, keys: $0.keys.filter(wanted.contains), vaultName: vaultNames[$0.path] ?? nil) }
         let chain = try callerChain(peer)
         guard let command = CommandSplit(Array(chain[0].argv.dropFirst())).command, let typed = command.first, !typed.isEmpty
         else { throw NanoKeyError("缺少要执行的命令") }
@@ -229,15 +248,14 @@ public final class AgentService: @unchecked Sendable {
         guard path.hasPrefix("/"), !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
               executable.isCurrent
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
-        let config = config
         let request = ApprovalRequest(
             operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + Array(command.dropFirst()),
             typedName: typed == path ? nil : typed,
             resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
-            chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
+            chain: chain, hints: hints, bindings: config.allVaults, keyName: key.name, recipient: key.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
-        return try withApprovedKey(request, fd: fd) { secret in
+        return try withApprovedKey(request, sealed: key.sealed, fd: fd) { secret in
             var result: [String: String] = [:]
             for vault in vaults {
                 let values = try sops.decrypt(vault, secret: secret, broker: broker).filter { wanted.contains($0.key) }
@@ -252,17 +270,21 @@ public final class AgentService: @unchecked Sendable {
         try SopsAdapter.validate(key: key, value: value)
         let vault = try VaultFile(path: file)
         let path = vault.path
+        let config = try store.loadConfig()
+        let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let chain = try callerChain(peer)
-        let config = config
         let request = ApprovalRequest(
-            operation: .write, vaults: [VaultSummary(path: path, keys: [key])], tier: vault.tier, command: chain[0].argv,
-            chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
+            operation: .write, vaults: [VaultSummary(path: path, keys: [key], vaultName: binding?.name)], tier: vault.tier,
+            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            keyName: masterKey.name, recipient: masterKey.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
-        try withApprovedKey(request, fd: fd) { secret in
+        try withApprovedKey(request, sealed: masterKey.sealed, fd: fd) { secret in
             // Read again under the lock: another write may have finished while this one was waiting.
             try writeLock.withLock {
-                try sops.update(VaultFile(path: path), key: key, value: value, secret: secret, broker: broker)
+                let current = try VaultFile(path: path)
+                guard current.recipients.contains(masterKey.recipient) else { throw NanoKeyError("保险库在等待确认期间换了收件人，请重试") }
+                try sops.update(current, key: key, value: value, secret: secret, broker: broker)
             }
         }
     }
@@ -288,13 +310,15 @@ public final class AgentService: @unchecked Sendable {
     /// it neither uses nor creates grants, and the master key does not outlive the call.
     public func decryptKeyForQuickFill(vaultPath: String, key: String) throws -> String {
         let generation = lock.withLock { lockGeneration }
-        guard let sealed = try sealedKey() else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
         let vault = try VaultFile(path: vaultPath)
         guard vault.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
-        // The same name often exists in several environments.
-        let label = ApprovalSummary.label(forVault: vault.path, defaultDirectory: config.defaultVaultDir)
+        let config = try store.loadConfig()
+        let masterKey = try store.key(toOpen: vault, config: config).key
+        // The same name often exists in several environments and vault directories.
+        let label = ApprovalSummary.label(forVault: vault.path, in: config.allVaults)
         let secret = try unseal(
-            sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name)）", timeout: approvalTimeout, generation: generation
+            masterKey.sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name) · 主密钥 \(masterKey.name)）",
+            timeout: approvalTimeout, generation: generation
         )
         defer {
             secret.wipe()
@@ -317,14 +341,15 @@ public final class AgentService: @unchecked Sendable {
     private static let lockedError = NanoKeyError("请求已取消：NanoKey 被锁定")
 
     /// Runs `body` with a private copy of the master key that is wiped afterwards, or earlier by `lockNow()`.
-    private func withApprovedKey<T>(_ request: ApprovalRequest, fd: Int32, _ body: (SecretBuffer) throws -> T) throws -> T {
-        guard let sealed = try sealedKey() else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
+    private func withApprovedKey<T>(
+        _ request: ApprovalRequest, sealed: SealedKey, fd: Int32, _ body: (SecretBuffer) throws -> T
+    ) throws -> T {
         let generation = lock.withLock { lockGeneration }
         let secret = try approvedByGrant(request) ?? approvals.perform(
             request, timeout: approvalTimeout, isAbandoned: { Self.isDisconnected(fd) },
             shortcut: { approvedByGrant(request) },
             authorize: { scope, remaining in
-                let reason = "允许 \(ApprovalSummary(request).principal) 使用保险库密钥"
+                let reason = ApprovalSummary(request).authenticationReason
                 let secret = try unseal(sealed, reason: reason, timeout: remaining, generation: generation)
                 try admit(secret, for: request, scope: scope, generation: generation)
                 return secret
@@ -360,9 +385,11 @@ public final class AgentService: @unchecked Sendable {
         let caller = CallerContext(chain: chain, home: request.home)
         return lock.withLock {
             guard request.vaults.allSatisfy({
-                      policy.allows(caller, vaultPath: $0.path, operation: request.operation, keys: Set($0.keys))
+                      policy.allows(
+                          caller, keyName: request.keyName, vaultPath: $0.path, operation: request.operation, keys: Set($0.keys)
+                      )
                   }),
-                  let secret = try? unlockedKey?.copy()
+                  let secret = try? unlockedKeys[request.keyName]?.copy()
             else { return nil }
             inFlight[ObjectIdentifier(secret)] = secret
             return secret
@@ -386,11 +413,12 @@ public final class AgentService: @unchecked Sendable {
                 }
                 for vault in request.vaults {
                     policy.add(
-                        target, label: request.caller.label(for: target), vaultPath: vault.path,
-                        operation: request.operation, keys: Set(vault.keys), lifetime: request.grantDuration.seconds
+                        target, label: request.caller.label(for: target), keyName: request.keyName, vaultName: vault.vaultName,
+                        vaultPath: vault.path, operation: request.operation, keys: Set(vault.keys),
+                        lifetime: request.grantDuration.seconds
                     )
                 }
-                if unlockedKey == nil { unlockedKey = try secret.copy() }
+                if unlockedKeys[request.keyName] == nil { unlockedKeys[request.keyName] = try secret.copy() }
             }
             inFlight[ObjectIdentifier(secret)] = secret
         }

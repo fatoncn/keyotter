@@ -111,7 +111,7 @@ open /Applications/NanoKey.app
 2. 搜索框为空时列出最近使用的 5 条；输入变量名或项目名可跨保险库搜索，例如 `webapp token`。
 3. 用 `↑` `↓` 选择，按 `↵` 填入，按 `⌥↵` 仅复制，按 `Esc` 关闭。每次都要验证 Touch ID。
 
-自动填入需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许 NanoKey；安装包没有开发者签名，升级后需要重新允许一次。没有授权也能用：密钥会复制到剪贴板，由你按 `⌘V` 粘贴，30 秒后自动清空。面板只搜索默认密钥库目录。
+自动填入需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许 NanoKey；安装包没有开发者签名，升级后需要重新允许一次。没有授权也能用：密钥会复制到剪贴板，由你按 `⌘V` 粘贴，30 秒后自动清空。面板搜索所有密钥库，有多个时会标出每一条属于哪个。
 
 复制的内容带有防历史标记，遵守 [nspasteboard.org](http://nspasteboard.org) 约定的剪贴板管理器不会记录，也不会同步到其他设备。
 
@@ -127,7 +127,7 @@ open /Applications/NanoKey.app
 | 启用全局快捷键（⌥⌘K） | 开（默认）、关 | — |
 | 登录时自动启动 | 开、关 | — |
 
-菜单里还可以复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。
+菜单里还可以新建或导入其他主密钥、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。
 
 ## 最佳实践
 
@@ -167,7 +167,32 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 
 仓库必须私有：SOPS 只加密值，**文件名和变量名都是明文**。环境名请如实写，`prod` 护栏靠它识别。
 
-### 2. 给 AI agent 的接入规则
+### 2. 个人和工作分开：两把主密钥，两个仓库
+
+工作密钥放进工作的私有仓库，用另一把主密钥加密。两边的恢复码互相独立，交出或泄露一边不影响另一边。
+
+```sh
+# 新建名为 work 的主密钥，同时把 ~/work-secrets 绑定为同名密钥库
+nanokey init --key work --vault-dir ~/work-secrets
+# 或者导入已有的恢复码
+nanokey import --key work --vault-dir ~/work-secrets
+```
+
+恢复码同样只显示一次，请与个人的分开保存。原来的主密钥和默认目录不受影响，它们的名称都是 `default`。
+
+```sh
+nanokey set -v work -p api -e dev API_TOKEN
+nanokey run -v work -p api -e dev -- pnpm dev
+nanokey list --all                 # default:webapp/dev.yaml、work:api/dev.yaml …
+nanokey recipient --key work       # 公钥，发给同事用来加密文件
+```
+
+- 在 `~/work-secrets` 里执行命令时可以省略 `-v work`；在其他目录不写 `-v` 时，使用默认密钥库。
+- 每个密钥库只用自己的主密钥：在 `~/work-secrets` 里新建的文件一定加密给 `work`，混进来的个人文件会被拒绝。
+- 一次 `run` 只能用一把主密钥。批准一边的授权，不会放行另一边。
+- 已经克隆好的仓库，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
+
+### 3. 给 AI agent 的接入规则
 
 把下面这段贴进项目的 `AGENTS.md` 或 `CLAUDE.md`，按实际情况改掉 `webapp`：
 
@@ -186,7 +211,7 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 - 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
 ```
 
-### 3. 四档授权范围怎么选
+### 4. 四档授权范围怎么选
 
 | 范围 | 适合 | 有效期 | 风险边界 |
 | --- | --- | --- | --- |
@@ -201,9 +226,9 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 - 锁屏、休眠、在菜单里按 `⌘L` 或执行 `nanokey lock`，会立即收回全部授权并清除内存中的主密钥。
 - 没有 Touch ID 或指纹识别失败时，系统会改用登录密码。
 
-### 4. 多台设备与其他平台
+### 5. 多台设备与其他平台
 
-**第二台 Mac**：安装 NanoKey，选「导入恢复码…」，克隆私有仓库，再执行 `nanokey config --vault-dir`。两台机器用同一把主密钥，各自由本机的安全隔区封存。
+**第二台 Mac**：安装 NanoKey，选「导入恢复码…」，克隆私有仓库，再执行 `nanokey config --vault-dir`。两台机器用同一把主密钥，各自由本机的安全隔区封存。其他主密钥用 `nanokey import --key <名称> --vault-dir <目录>` 逐把导入。
 
 **Linux 服务器和 GitHub Actions**：不需要 NanoKey，配置 `SOPS_AGE_KEY` 后用原生 `sops` 解密同一批文件：
 
@@ -215,7 +240,7 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
   run: sops exec-env webapp/staging.yaml './scripts/deploy.sh'
 ```
 
-恢复码能解开全部保险库，不建议直接放进 CI。更稳妥的做法是用 `age-keygen` 给 CI 单独生成一把密钥，只加到它需要的文件上：
+恢复码能解开用这把主密钥加密的全部保险库，不建议直接放进 CI。更稳妥的做法是用 `age-keygen` 给 CI 单独生成一把密钥，只加到它需要的文件上：
 
 ```sh
 # 在自己的 Mac 上执行一次（zsh），按提示粘贴恢复码
@@ -230,22 +255,26 @@ unset SOPS_AGE_KEY
 
 | 命令 | 作用 | 弹窗 |
 | --- | --- | :---: |
-| `nanokey status` | 运行状态、默认目录、现有授权 | 否 |
-| `nanokey list` | 列出所有保险库 | 否 |
+| `nanokey status` | 运行状态、主密钥、密钥库、现有授权 | 否 |
+| `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
+| `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
 | `nanokey keys -p webapp -e dev` | 列出变量名，不解密 | 否 |
 | `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建 | 更新已有文件时 |
 | `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时 |
 | `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
 | `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
 | `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除默认保险库目录 | 否 |
+| `nanokey init --key work --vault-dir <目录>`，或 `import` | 新建或导入另一把主密钥，并绑定同名密钥库 | 否 |
+| `nanokey config --bind-vault <名称> --vault-dir <目录> [--key <主密钥>]` | 把目录绑定到已有的主密钥，`--key` 缺省与密钥库同名；用 `--unbind-vault <名称>` 解除 | 否 |
 | `nanokey config --grant-ttl 30m --default-scope once` | 设置免弹授权时长和默认预选范围，可与上一条合用 | 否 |
 
 `run` 的常用选项：
 
 | 选项 | 说明 |
 | --- | --- |
-| `-p <项目> -e <环境>` | 默认目录里的 `<项目>/<环境>.yaml`，没有时依次找 `.yml`、`.json`、`.env`。与 `--file` 同用时排在最后，同名变量以它为准 |
-| `--file <保险库>` | 可重复。在默认目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有设置默认目录时，按普通路径处理 |
+| `-v <密钥库>` | 在这个密钥库里找，`list`、`keys`、`set` 也支持。不写时用当前目录所在的密钥库，否则用默认的 |
+| `-p <项目> -e <环境>` | 密钥库目录里的 `<项目>/<环境>.yaml`，没有时依次找 `.yml`、`.json`、`.env`。与 `--file` 同用时排在最后，同名变量以它为准 |
+| `--file <保险库>` | 可重复。在密钥库目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有密钥库时，按普通路径处理 |
 | `--only K1,K2` | 只取这几个变量 |
 | `--scope <范围>` | 预选 `once`、`session`、`project` 或 `host`，不写时使用你设置的默认预选范围，最终由你决定 |
 | `--reason <用途>` | 显示在弹窗里，最长 120 字符 |
@@ -299,7 +328,7 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 - **已放行的命令本身。** 放行后，命令可以读取并输出它拿到的变量，同一用户的其他进程也可能看到它的环境变量。放行前请看清命令；选择「仅本次」以外的范围，意味着范围内的进程可以用任意命令读取已批准的变量。
 - **较大的范围。** 「当前项目」依据的是调用方的工作目录，而同一应用里的任何进程都可以切换到该目录；「整个应用」则不区分会话。只在信任其中所有会话时使用。
 - **命令再去调用的程序。** 弹窗核实的是直接执行的那个程序。脚本内部调用的其他命令仍按继承来的 `PATH` 查找，去掉注入变量的名单也无法穷尽所有工具。对来源不可信的调用方，请要求 `--pristine`。
-- **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `NanoKey.app` 会拿到密钥；被替换的 `keystore.json` 会让新建的保险库加密给别人。
+- **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `NanoKey.app` 会拿到密钥；被替换的 `keystore.json`、`keys/` 或 `config.json` 会让新建的保险库加密给别人。
 - **剪贴板。** 快速填密会短暂经过剪贴板：自动填入 2 秒，仅复制 30 秒。这段时间里，同一用户的其他程序可以读到它；不遵守防历史标记的剪贴板管理器也可能记录下来。
 - **内存残留。** 主密钥缓冲会主动清零，但系统框架内部的副本无法保证。
 
@@ -310,12 +339,13 @@ NanoKey 没有遥测、统计或崩溃上报，自身不发起任何网络请求
 本地数据都在 `~/Library/Application Support/NanoKey/`：
 
 - `keystore.json`：由本机安全隔区封存的主密钥，拷到别的机器上无法解开。
-- `config.json`：默认保险库目录等偏好设置，不含密钥。
-- `.config.lock`：防止 App 与命令行同时改设置的空文件。
+- `keys/<名称>.json`：其他主密钥，封存方式相同。
+- `config.json`：密钥库目录及其绑定的主密钥、偏好设置，不含密钥。
+- `.config.lock`：防止 App 与命令行同时写入的空文件。
 - `recent.json`：最近填入的 5 个变量的保险库路径、变量名和时间，不含密钥值。
 - `agent.sock`：App 与命令行通信的套接字。
 
-**卸载前，先确认恢复码已经离线备份。** 删除 `keystore.json` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单里关闭它。然后退出 NanoKey，再执行：
+**卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单里关闭它。然后退出 NanoKey，再执行：
 
 ```sh
 rm -rf /Applications/NanoKey.app

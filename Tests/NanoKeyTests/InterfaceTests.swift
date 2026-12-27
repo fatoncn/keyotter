@@ -22,7 +22,7 @@ final class InterfaceTests: XCTestCase {
                 processNode(812, 1, "/Applications/Orca.app/Contents/MacOS/Orca", ["Orca"], cwd: "/"),
                 processNode(1, 0, "/sbin/launchd", ["/sbin/launchd"])
             ],
-            hints: RequestHints(scope: scope, reason: reason), defaultVaultDirectory: "/Users/demo/vaults", home: "/Users/demo"
+            hints: RequestHints(scope: scope, reason: reason), bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")], home: "/Users/demo"
         )
     }
 
@@ -50,6 +50,57 @@ final class InterfaceTests: XCTestCase {
         XCTAssertGreaterThan(size(ApprovalView(request: unusual) { _ in }).height, collapsed.height + 100)
     }
 
+    func testVaultAndKeyAreNamedOnTheFirstScreen() {
+        let bindings = [
+            VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default"),
+            VaultBinding(name: "work", path: "/Users/demo/work-secrets", key: "work")
+        ]
+        let summary = { (path: String, vaultName: String?) in
+            let vault = VaultSummary(path: path, keys: ["A"], vaultName: vaultName)
+            let request = ApprovalRequest(
+                operation: .read, vaults: [vault], tier: EnvironmentTier(vaultPath: path), command: ["/usr/bin/true"],
+                chain: [processNode(9, 8, "/x/nanokey"), processNode(8, 1, "/x/claude", ["claude"])], bindings: bindings,
+                keyName: "work", recipient: "age1work", home: "/Users/demo"
+            )
+            return (ApprovalSummary(request).label(for: vault), ApprovalSummary(request))
+        }
+        let (dev, inside) = summary("/Users/demo/work-secrets/api/dev.yaml", "work")
+        XCTAssertEqual(dev, .init(name: "work · api / dev", isExternal: false))
+        XCTAssertEqual(inside.keySource, "密钥库 work · 主密钥 work")
+        XCTAssertEqual(inside.authenticationReason, "允许 Claude 使用保险库密钥（密钥库 work · 主密钥 work）")
+        let (file, outside) = summary("/Users/demo/x/dev.yaml", nil)
+        XCTAssertTrue(file.isExternal)
+        XCTAssertEqual(outside.keySource, "密钥库 未绑定 · 主密钥 work")
+    }
+
+    /// A post-quantum public key has about 2,000 characters, which once pushed the command out of sight.
+    func testLongPublicKeysAreShortenedInTheDetails() {
+        let classic = "age1" + String(repeating: "q", count: 58)
+        let postQuantum = "age1pq1" + String(repeating: "x", count: 1940) + "abcdefghijkl"
+        XCTAssertEqual(DisplayText.recipient(classic), classic)
+        XCTAssertEqual(DisplayText.recipient(postQuantum), "age1pq1xxxxxxxxxxxxx…abcdefghijkl")
+        let height = { (recipient: String) in
+            let request = ApprovalRequest(
+                operation: .read, vaults: [VaultSummary(path: "/Users/demo/work-secrets/api/dev.yaml", keys: ["A"], vaultName: "work")],
+                tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 8, "/x/nanokey")], keyName: "work", recipient: recipient, home: "/Users/demo"
+            )
+            return self.size(ApprovalDetails(request: request).frame(width: 410)).height
+        }
+        XCTAssertEqual(height(postQuantum), height(classic))
+    }
+
+    func testSetupAsksForANameOnlyWhenNeeded() {
+        let service = AgentService(
+            store: KeyStore(directory: "/nonexistent"), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false }
+        )
+        let height = { (isNamed: Bool) in
+            self.size(SetupView(
+                mode: .generate, isNamed: isNamed, service: service, clipboard: SecureClipboard(pasteboard: .withUniqueName()), close: {}
+            )).height
+        }
+        XCTAssertGreaterThan(height(true), height(false) + 50)
+    }
+
     /// Long and numerous values must not push the buttons off the screen.
     func testHostileRequestKeepsTheWindowSmall() {
         let long = String(repeating: "很长LONG_", count: 60)
@@ -70,15 +121,17 @@ final class InterfaceTests: XCTestCase {
 final class MenuTests: XCTestCase {
     private let menu = NSMenu()
     private let grant = AgentStatus.Grant(
-        id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, vaultPath: "/Users/demo/vaults/web/dev.yaml",
+        id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: "/Users/demo/vaults/web/dev.yaml",
         operation: .read, keys: ["A", "B", "C", "D"], secondsLeft: 600
     )
 
     private func fill(
-        _ state: AgentStatus.State = .locked, grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
+        _ state: AgentStatus.State = .locked, keys: [String] = ["default"], grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
         hotKey: HotKeyManager.State = .active, startsAtLogin: Bool = false, delegate: AppDelegate? = nil
     ) {
-        let status = AgentStatus(state: state, recipient: state == .uninitialized ? nil : "age1demo", grants: grants)
+        let status = AgentStatus(state: state, keys: state == .uninitialized ? [] : keys.map {
+            .init(name: $0, recipient: $0 == "default" ? "age1demo" : "age1\($0)", isUnlocked: false)
+        }, grants: grants)
         (delegate ?? AppDelegate()).fill(
             menu, for: status, config: config, hotKey: hotKey, startsAtLogin: startsAtLogin, version: "NanoKey v9.9.9"
         )
@@ -102,14 +155,14 @@ final class MenuTests: XCTestCase {
         fill(.uninitialized)
         XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…"] + preferences)
         fill(.locked)
-        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "复制公钥（age1…）"] + preferences)
+        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "复制公钥（age1…）", "新建其他主密钥…", "导入其他恢复码…"] + preferences)
 
         var config = NanoKeyConfig()
         config.defaultVaultDir = "/Users/demo/vaults"
         fill(.unlocked, grants: [grant], config: config)
-        XCTAssertEqual(Array(titles(menu).prefix(6)), [
+        XCTAssertEqual(Array(titles(menu).prefix(8)), [
             "免弹授权中（1 条）", "快速填密…", "Claude 会话 · web / dev [A, B, C +1] · 剩 10 分钟", "收回全部免弹授权（清内存）",
-            "复制公钥（age1…）", "默认密钥库：\(DisplayText.path("/Users/demo/vaults"))"
+            "复制公钥（age1…）", "新建其他主密钥…", "导入其他恢复码…", "默认密钥库：\(DisplayText.path("/Users/demo/vaults"))"
         ])
         XCTAssertEqual(try item("收回").keyEquivalent, "l")
         XCTAssertEqual(try item("退出").keyEquivalent, "q")
@@ -117,6 +170,18 @@ final class MenuTests: XCTestCase {
         for (previous, next) in zip(menu.items, menu.items.dropFirst()) {
             XCTAssertFalse(previous.isSeparatorItem && next.isSeparatorItem, "no doubled separators")
         }
+    }
+
+    func testEveryKeyAndDirectoryHasAnItem() throws {
+        var config = NanoKeyConfig()
+        config.defaultVaultDir = "/Users/demo/vaults"
+        try config.bind(VaultBinding(name: "work", path: "/Users/demo/work-secrets", key: "work"))
+        fill(keys: ["default", "work"], config: config)
+        XCTAssertEqual(try item("复制公钥：work").representedObject as? String, "age1work")
+        XCTAssertEqual(try item("复制公钥：default").representedObject as? String, "age1demo")
+        let others = try submenu("其他密钥库")
+        XCTAssertEqual(others.items.map { $0.representedObject as? String }, ["/Users/demo/work-secrets"])
+        XCTAssertTrue(others.items[0].title.hasPrefix("在访达中打开 work："))
     }
 
     func testVaultDirectoryItems() throws {

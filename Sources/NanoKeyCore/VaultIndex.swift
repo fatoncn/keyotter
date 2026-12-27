@@ -1,14 +1,19 @@
 import Foundation
 
-/// One variable in one vault of the default directory. Names only; nothing is decrypted to learn it.
+/// One variable in one vault of a bound directory. Names only; nothing is decrypted to learn it.
 public struct VaultKeyEntry: Equatable, Hashable, Sendable {
     public let vaultRelativePath: String
     /// Canonical.
     public let fullPath: String
     public let keyName: String
     public let tier: EnvironmentTier
+    /// The bound directory that `vaultRelativePath` starts from.
+    public let vaultName: String
 
-    public init(vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier) {
+    public init(
+        vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, vaultName: String = KeyStore.defaultName
+    ) {
+        self.vaultName = vaultName
         self.vaultRelativePath = vaultRelativePath
         self.fullPath = fullPath
         self.keyName = keyName
@@ -19,38 +24,56 @@ public struct VaultKeyEntry: Equatable, Hashable, Sendable {
 /// A variable that was filled in before. Never holds its value.
 public struct RecentKeyRecord: Codable, Equatable, Sendable {
     public static let maximumCount = 5
-    /// Relative to the default vault directory, or canonical when the vault lies elsewhere.
+    /// Relative to the default vault directory, or canonical when the vault lies elsewhere, so that equal
+    /// paths in two vault directories stay apart.
     public let vaultPath: String
     public let key: String
     public let usedAt: Date
 }
 
-/// Every variable name in the default vault directory. Building it needs neither the master key nor Touch ID.
+/// Every variable name in the bound vault directories. Building it needs neither the master key nor Touch ID.
 public struct VaultIndex: Sendable {
-    /// Canonical; nil when no default directory is set.
+    /// The default directory in canonical form; nil when none is set.
     public let directory: String?
+    /// The names of all bound directories.
+    public let vaultNames: [String]
     public let entries: [VaultKeyEntry]
     private let searchable: [(key: String, path: String)]
 
-    public init(directory: String?, entries: [VaultKeyEntry]) {
+    /// Whether an entry has to say which directory it is from.
+    public var showsVaultNames: Bool { vaultNames.contains { $0 != KeyStore.defaultName } }
+
+    public init(directory: String?, entries: [VaultKeyEntry], vaultNames: [String]? = nil) {
         self.directory = directory
         self.entries = entries
-        searchable = entries.map { (Self.folded($0.keyName), Self.folded($0.vaultRelativePath)) }
+        let vaultNames = vaultNames ?? (directory == nil ? [] : [KeyStore.defaultName])
+        self.vaultNames = vaultNames
+        let showsVaultNames = vaultNames.contains { $0 != KeyStore.defaultName }
+        searchable = entries.map {
+            (Self.folded($0.keyName), Self.folded((showsVaultNames ? $0.vaultName + "/" : "") + $0.vaultRelativePath))
+        }
     }
 
-    /// Files that are not readable SOPS vaults are left out. Throws when the default directory is gone.
+    /// Files that are not readable SOPS vaults are left out, and so are directories that are gone, e.g. on a
+    /// disk that is not connected. Throws when no directory is left.
     public static func build(from store: KeyStore) throws -> VaultIndex {
-        // Without a default, `listVaults` would list the app's working directory.
-        guard let configured = try store.loadConfig().defaultVaultDir else { return VaultIndex(directory: nil, entries: []) }
-        let vaults = try store.listVaults()
-        guard let root = canonicalPath(configured) else { throw NanoKeyError("默认保险库目录不存在：\(configured)") }
-        let entries = vaults.flatMap { relative -> [VaultKeyEntry] in
-            guard let vault = try? VaultFile(path: root + "/" + relative) else { return [] }
-            return vault.keys.map {
-                VaultKeyEntry(vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier)
+        let config = try store.loadConfig()
+        let bindings = config.allVaults
+        let lists = bindings.map { binding in Result { try store.listVaults(in: binding) } }
+        if let first = lists.first, !lists.contains(where: { (try? $0.get()) != nil }) { _ = try first.get() }
+        var entries: [VaultKeyEntry] = []
+        for (binding, list) in zip(bindings, lists) {
+            for relative in (try? list.get()) ?? [] {
+                guard let vault = try? VaultFile(path: binding.path + "/" + relative) else { continue }
+                entries += vault.keys.map {
+                    VaultKeyEntry(
+                        vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, vaultName: binding.name
+                    )
+                }
             }
         }
-        return VaultIndex(directory: root, entries: entries)
+        let directory = config.defaultVaultDir.map { canonicalPath($0) ?? $0 }
+        return VaultIndex(directory: directory, entries: entries, vaultNames: bindings.map(\.name))
     }
 
     /// The recorded variables that still exist, in the order of the records.
@@ -59,7 +82,9 @@ public struct VaultIndex: Sendable {
         for record in records {
             let path = record.vaultPath.hasPrefix("/") ? record.vaultPath : (directory ?? "") + "/" + record.vaultPath
             // Links inside the directory give one vault several names, so the recorded one goes first.
-            guard let entry = entries.first(where: { $0.vaultRelativePath == record.vaultPath && $0.keyName == record.key })
+            guard let entry = entries.first(where: {
+                          $0.vaultName == KeyStore.defaultName && $0.vaultRelativePath == record.vaultPath && $0.keyName == record.key
+                      })
                       ?? entries.first(where: { $0.fullPath == path && $0.keyName == record.key }),
                   !result.contains(entry) else { continue }
             result.append(entry)

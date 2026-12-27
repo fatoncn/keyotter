@@ -99,7 +99,7 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
     func testDerivingTheRecipientLeavesTheKeyUsable() throws {
         let key = try SopsAdapter().generateMasterKey()
         XCTAssertEqual(try SopsAdapter().recipient(for: key), try SopsAdapter().recipient(for: key))
-        XCTAssertTrue(try key.text.hasPrefix("AGE-SECRET-KEY-1"))
+        XCTAssertNoThrow(try SopsAdapter.masterKey(in: Data(key.text.utf8)))
     }
 
     func testWipedBufferCannotBeRead() throws {
@@ -112,7 +112,8 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
 
     func testMasterKeyParsing() throws {
         XCTAssertEqual(try SopsAdapter.masterKey(in: Data("# note\nAGE-SECRET-KEY-1ABC\n".utf8)).text, "AGE-SECRET-KEY-1ABC")
-        for bad in ["", "hello", "AGE-SECRET-KEY-1A\nAGE-SECRET-KEY-1B", "AGE-SECRET-KEY-1A B"] {
+        XCTAssertEqual(try SopsAdapter.masterKey(in: Data("# note\nAGE-SECRET-KEY-PQ-1ABC\n".utf8)).text, "AGE-SECRET-KEY-PQ-1ABC")
+        for bad in ["", "hello", "AGE-SECRET-KEY-", "AGE-SECRET-KEY-PQ-", "AGE-SECRET-KEY-PQ1A", "AGE-SECRET-KEY-2A", "AGE-SECRET-KEY-1A\nAGE-SECRET-KEY-PQ-1B", "AGE-SECRET-KEY-1A\nAGE-SECRET-KEY-1B", "AGE-SECRET-KEY-1A B"] {
             XCTAssertThrowsError(try SopsAdapter.masterKey(in: Data(bad.utf8)), bad)
         }
     }

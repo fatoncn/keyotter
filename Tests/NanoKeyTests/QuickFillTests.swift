@@ -151,7 +151,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         for name in ["web/dev.yaml", "web/prod.yaml"] {
             _ = try service.decryptKeyForQuickFill(vaultPath: vault(name, #"{"ONE": "v"}"#).fullPath, key: "ONE")
         }
-        XCTAssertEqual(sealer.reasons.values, ["填入密钥 ONE（web / dev）", "填入密钥 ONE（web / prod）"])
+        XCTAssertEqual(sealer.reasons.values, ["填入密钥 ONE（web / dev · 主密钥 default）", "填入密钥 ONE（web / prod · 主密钥 default）"])
     }
 
     func testCancellationIsRecognizedInsideOtherErrors() {
@@ -379,7 +379,14 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
             XCTAssertNotNil(model.hint)
             XCTAssertNil(model.selectedEntry)
         }
-        XCTAssertEqual(QuickFillView.vaultName(entries[0]), "web / dev")
+        XCTAssertEqual(QuickFillView.vaultName(entries[0], showsVault: false), "web / dev")
+        XCTAssertFalse(model.showsVaultNames)
+        let other = VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: "/w/web/dev.yaml", keyName: "KEY_1", tier: .dev, vaultName: "work")
+        model.query = ""
+        model.content = .index(VaultIndex(directory: nil, entries: [other], vaultNames: ["work"]), recent: [])
+        XCTAssertTrue(model.showsVaultNames)
+        XCTAssertEqual(model.entries, [other], "a default directory is not required")
+        XCTAssertEqual(QuickFillView.vaultName(other, showsVault: true), "work · web / dev")
     }
 
     @MainActor

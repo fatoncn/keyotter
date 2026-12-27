@@ -3,14 +3,14 @@ import XCTest
 
 final class SessionPolicyTests: XCTestCase {
     private func add(_ anchor: ProcessNode, to store: inout SessionPolicyStore, _ path: String, keys: Set<String> = ["K"]) {
-        store.add(.session(anchor.identity), label: "", vaultPath: path, operation: .read, keys: keys)
+        store.add(.session(anchor.identity), label: "", keyName: "default", vaultPath: path, operation: .read, keys: keys)
     }
 
     private func allows(
         _ store: SessionPolicyStore, _ chain: [ProcessNode], _ path: String, _ operation: VaultOperation = .read,
         keys: Set<String> = ["K"]
     ) -> Bool {
-        store.allows(CallerContext(chain: chain, home: "/Users/demo"), vaultPath: path, operation: operation, keys: keys)
+        store.allows(CallerContext(chain: chain, home: "/Users/demo"), keyName: "default", vaultPath: path, operation: operation, keys: keys)
     }
 
     /// launchd → Orca → worker → zsh -c → nanokey, nearest first.
@@ -74,8 +74,8 @@ final class SessionPolicyTests: XCTestCase {
             var store = SessionPolicyStore(now: { now })
             let chain = workerChain(100)
             let target = GrantTarget.session(chain[2].identity)
-            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["A"], lifetime: first.seconds)
-            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["B"], lifetime: second.seconds)
+            store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["A"], lifetime: first.seconds)
+            store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["B"], lifetime: second.seconds)
             XCTAssertTrue(allows(store, chain, "/v", keys: ["A", "B"]))
             XCTAssertEqual(store.active.map(\.hasMixedExpiries), [true])
             XCTAssertEqual(store.active.map(\.expiresAt), [GrantDuration.eightHours.seconds])
@@ -98,7 +98,7 @@ final class SessionPolicyTests: XCTestCase {
         var store = SessionPolicyStore(now: { now })
         let target = GrantTarget.session(workerChain(100)[2].identity)
         for (lifetime, expected) in [(28800.0, 28800.0), (1800, 1810), (7200, 7220)] {
-            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
+            store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
             XCTAssertEqual(store.active.map(\.expiresAt), [expected])
             now += 10
         }
@@ -119,7 +119,7 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertEqual(store.active[0].keyExpiries, ["K1": SessionPolicyStore.lifetime, "K2": 100 + SessionPolicyStore.lifetime])
 
         // Grants of different scopes add up.
-        store.add(.host(chain[3].identity), label: "", vaultPath: "/v", operation: .read, keys: ["K3"])
+        store.add(.host(chain[3].identity), label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K3"])
         XCTAssertTrue(allows(store, chain, "/v", keys: ["K1", "K2", "K3"]))
         XCTAssertFalse(allows(store, workerChain(200), "/v", keys: ["K1", "K3"]))
 
@@ -143,7 +143,7 @@ final class SessionPolicyTests: XCTestCase {
         let target = try XCTUnwrap(CallerContext(chain: chain(host: orca, cwd: project), home: "/Users/demo").target(for: .project))
         XCTAssertEqual(target, .project(owner: orca.identity, directory: project))
         var store = SessionPolicyStore()
-        store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["K"])
+        store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["K"])
         XCTAssertTrue(allows(store, chain(host: orca, cwd: project, session: 200), "/v"))
         XCTAssertTrue(allows(store, chain(host: orca, cwd: project + "/src", session: 200), "/v"))
         for cwd in ["/Users/demo/web2", "/Users/demo", "/", nil] {

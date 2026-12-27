@@ -1,4 +1,5 @@
 import CryptoKit
+import LocalAuthentication
 import XCTest
 @testable import NanoKeyCore
 
@@ -11,14 +12,14 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(help.status, 0)
         XCTAssertEqual(help.stderr, "")
         let rules = [
-            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list", "-p <项目> -e <dev|staging|prod>",
+            "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list --all", "-v <密钥库>", "一次 run 不能混用两把", "nanokey recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
             "默认有效 2 小时", "--grant-ttl <30m|2h|8h>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | nanokey set -p", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
-        XCTAssertTrue((36...44).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
+        XCTAssertTrue((40...52).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
         let mistake = try cli("run")
@@ -34,12 +35,31 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
     }
 
+    /// Creating a user-presence key needs a login password on the machine, which hosted CI runners may lack.
+    private func skipUnlessKeysCanBeSealed() throws {
+        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try XCTSkipUnless(LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil), "No password set on this runner")
+    }
+
+    private func countRecoveryCodes(_ text: String) throws -> Int {
+        try NSRegularExpression(pattern: "AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+").numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
     /// Creating a user-presence key does not prompt; only using it would.
     func testInitShowsRecoveryCodeOnATerminal() throws {
-        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try skipUnlessKeysCanBeSealed()
         let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
-        XCTAssertEqual(output.stdout.components(separatedBy: "AGE-SECRET-KEY-1").count, 2)
-        XCTAssertNotNil(try KeyStore(directory: directory).load())
+        XCTAssertEqual(try countRecoveryCodes(output.stdout), 1)
+        let store = KeyStore(directory: directory)
+        XCTAssertNotNil(try store.load())
+
+        // A second key with its vault directory, in one step.
+        let work = directory + "/work-secrets"
+        let named = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init", "--key", "work", "--vault-dir", work])()
+        XCTAssertEqual(try countRecoveryCodes(named.stdout), 1)
+        XCTAssertTrue(named.stdout.contains("密钥库 work：\(work) · 主密钥 work"), named.stdout)
+        XCTAssertEqual(try store.loadConfig().vaults, [VaultBinding(name: "work", path: work, key: "work")])
+        XCTAssertNotEqual(try store.load("work")?.recipient, try store.load()?.recipient)
     }
 
     func testImportReadsStandardInputOnly() throws {
@@ -47,12 +67,20 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(rejected.status, 2)
         XCTAssertFalse((rejected.stdout + rejected.stderr).contains(fakeKey))
 
-        try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
+        try skipUnlessKeysCanBeSealed()
         let key = try SopsAdapter().generateMasterKey()
         let imported = try cli("import", input: key.text + "\n")
         XCTAssertEqual(imported.status, 0, imported.stderr)
         XCTAssertFalse((imported.stdout + imported.stderr).contains("AGE-SECRET-KEY"))
         XCTAssertEqual(try KeyStore(directory: directory).load()?.recipient, try SopsAdapter().recipient(for: key))
+
+        let again = try cli("import", "--key", "work", input: key.text)
+        XCTAssertEqual(again.status, 1)
+        XCTAssertTrue(again.stderr.contains("已经以「default」的名称保存"), again.stderr)
+        let work = directory + "/work-secrets"
+        let named = try cli("import", "--key", "work", "--vault-dir", work, input: SopsAdapter().generateMasterKey().text)
+        XCTAssertEqual(named.status, 0, named.stderr)
+        XCTAssertEqual(try KeyStore(directory: directory).loadConfig().vault(named: "work").path, work)
     }
 
     func testSetRejectsValueInArguments() throws {
@@ -64,7 +92,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
 
     func testKeystoreLocationCannotBeChosen() throws {
         for command in ["init", "import"] {
-            XCTAssertEqual(try cli(command, "--vault-dir", directory).status, 2, command)
+            XCTAssertEqual(try cli(command, "--keystore", directory).status, 2, command)
+            XCTAssertEqual(try cli(command, "--key", "../x", input: fakeKey).status, 1, command)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
     }
@@ -81,14 +110,14 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try service.start()
         defer { service.stop() }
         XCTAssertTrue(try cli("status").stdout.contains("受保护中 · 无活动免弹授权"))
-        XCTAssertFalse(try cli("status").stdout.contains("默认保险库目录"))
+        XCTAssertFalse(try cli("status").stdout.contains("密钥库 default"))
 
         let (vaults, other) = (directory + "/vaults", directory + "/other")
         for path in [vaults, other] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false) }
         XCTAssertEqual(symlink(vaults, directory + "/alias"), 0)
         let configured = try cli("config", "--vault-dir", "../alias", in: other)
         XCTAssertEqual(configured.stdout, "默认保险库目录：\(vaults)\n", configured.stderr)
-        XCTAssertTrue(try cli("status").stdout.contains("默认保险库目录：\(vaults)\n"))
+        XCTAssertTrue(try cli("status").stdout.contains("密钥库 default：\(vaults) · 主密钥 default\n"))
         let mode = try FileManager.default.attributesOfItem(atPath: directory + "/config.json")[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
 
@@ -108,28 +137,28 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try "x".write(toFile: directory + "/outside/x.yaml", atomically: true, encoding: .utf8)
         XCTAssertEqual(symlink(directory + "/outside", vaults + "/link"), 0)
         let store = KeyStore(directory: directory)
-        XCTAssertThrowsError(try store.vaultPath(project: "web", environment: "dev"))
+        XCTAssertThrowsError(try store.vaultPath(project: "web", environment: "dev", in: store.selectedVault(nil)))
         try store.updateConfig { $0.defaultVaultDir = vaults }
 
         for inside in ["work.yaml", "web/dev.yaml", "web/../work.yaml", "new/dev.yaml"] {
-            XCTAssertEqual(try store.vaultPath(for: inside), vaults + "/" + inside)
+            XCTAssertEqual(try store.vaultPath(for: inside, in: store.selectedVault(nil)), vaults + "/" + inside)
         }
         for outside in ["web/../../outside/x.yaml", "link/x.yaml", "link/new.yaml", "..", "new/../../outside/x.yaml"] {
-            XCTAssertThrowsError(try store.vaultPath(for: outside), outside)
+            XCTAssertThrowsError(try store.vaultPath(for: outside, in: store.selectedVault(nil)), outside)
         }
-        XCTAssertThrowsError(try store.vaultPath(project: "link", environment: "x"))
-        XCTAssertEqual(try store.vaultPath(for: directory + "/a.yaml"), directory + "/a.yaml")
-        XCTAssertEqual(try store.vaultPath(for: "./web/dev.yaml"), FileManager.default.currentDirectoryPath + "/web/dev.yaml")
-        XCTAssertEqual(try store.vaultPath(for: "~/a.yaml"), userHomeDirectory() + "/a.yaml")
+        XCTAssertThrowsError(try store.vaultPath(project: "link", environment: "x", in: store.selectedVault(nil)))
+        XCTAssertEqual(try store.vaultPath(for: directory + "/a.yaml", in: store.selectedVault(nil)), directory + "/a.yaml")
+        XCTAssertEqual(try store.vaultPath(for: "./web/dev.yaml", in: store.selectedVault(nil)), FileManager.default.currentDirectoryPath + "/web/dev.yaml")
+        XCTAssertEqual(try store.vaultPath(for: "~/a.yaml", in: store.selectedVault(nil)), userHomeDirectory() + "/a.yaml")
 
-        XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev"), vaults + "/web/dev.yaml")
+        XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev", in: store.selectedVault(nil)), vaults + "/web/dev.yaml")
         for name in ["", "..", "a/b", "a.b", "-e", "a b", "wеb"] {
-            XCTAssertThrowsError(try store.vaultPath(project: name, environment: "dev"), name)
-            XCTAssertThrowsError(try store.vaultPath(project: "web", environment: name), name)
+            XCTAssertThrowsError(try store.vaultPath(project: name, environment: "dev", in: store.selectedVault(nil)), name)
+            XCTAssertThrowsError(try store.vaultPath(project: "web", environment: name, in: store.selectedVault(nil)), name)
         }
         for (existing, others) in [("env", ["yaml", "yml", "json"]), ("json", ["yaml", "yml"]), ("yml", ["yaml"])] {
             try "x".write(toFile: vaults + "/web/dev." + existing, atomically: true, encoding: .utf8)
-            XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev"), vaults + "/web/dev." + existing, "\(others)")
+            XCTAssertEqual(try store.vaultPath(project: "web", environment: "dev", in: store.selectedVault(nil)), vaults + "/web/dev." + existing, "\(others)")
         }
     }
 
@@ -161,10 +190,10 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             try "x".write(toFile: vaults + "/" + path, atomically: true, encoding: .utf8)
         }
         try store.updateConfig { $0.defaultVaultDir = vaults }
-        XCTAssertEqual(try store.listVaults(), [atLimit])
+        XCTAssertEqual(try store.listVaults(in: store.selectedVault(nil)), [atLimit])
 
         for index in 0..<510 { XCTAssertTrue(FileManager.default.createFile(atPath: vaults + "/v\(index).yaml", contents: nil)) }
-        XCTAssertEqual(try store.listVaults().count, 500)
+        XCTAssertEqual(try store.listVaults(in: store.selectedVault(nil)).count, 500)
         let output = try cli("list")
         XCTAssertEqual(output.stdout.split(separator: "\n").count, 500)
         XCTAssertTrue(output.stderr.contains("最多列出 500 个"), output.stderr)
@@ -323,7 +352,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
         let changed = try cli("status").stdout
-        XCTAssertTrue(changed.contains("默认保险库目录：\(vaults)\n免弹授权时长：30 分钟\n默认预选范围：仅本次\n"), changed)
+        XCTAssertTrue(changed.contains("密钥库 default：\(vaults) · 主密钥 default\n免弹授权时长：30 分钟\n默认预选范围：仅本次\n"), changed)
 
         XCTAssertEqual(try cli("config", "--clear-vault-dir", "--default-scope", "session").status, 0)
         XCTAssertNil(service.config.defaultVaultDir)

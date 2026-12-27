@@ -102,7 +102,7 @@ To put a secret into a web page or any other app without opening a terminal:
 2. An empty search field lists the 5 most recently used secrets. Type a variable or project name, such as `webapp token`, to search all vaults.
 3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID.
 
-Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches the default vault directory only.
+Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches every vault directory and, when there are several, shows which one each entry is from.
 
 Copied secrets are marked so that clipboard managers following [nspasteboard.org](http://nspasteboard.org) do not record them, and they are not synced to other devices.
 
@@ -118,7 +118,7 @@ All of them are in the menu bar menu. Changes apply to new requests at once and 
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
 
-The menu can also copy the public key, which is not a secret and needs no Touch ID.
+The menu can also create or import further master keys, show each vault directory in Finder, and copy public keys, which are not secrets and need no Touch ID.
 
 ## Best Practices
 
@@ -142,7 +142,29 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 
 Keep the repository private: SOPS encrypts values only, so **file names and variable names stay readable**.
 
-### 2. Rules for AI agents
+### 2. Keep personal and work secrets apart: two keys, two repositories
+
+Put work secrets into a private repository at work, encrypted to a master key of its own. Each key has its own recovery code, so handing over or losing one does not affect the other.
+
+```sh
+# Create a master key named "work" and bind ~/work-secrets to it
+nanokey init --key work --vault-dir ~/work-secrets
+# Or import an existing recovery code
+nanokey import --key work --vault-dir ~/work-secrets
+
+nanokey set -v work -p api -e dev API_TOKEN
+nanokey run -v work -p api -e dev -- pnpm dev
+nanokey list --all                 # default:webapp/dev.yaml, work:api/dev.yaml …
+nanokey recipient --key work       # the public key
+```
+
+- Your existing master key and default directory stay as they are; both are named `default`.
+- Inside `~/work-secrets` you can leave out `-v work`. Elsewhere, commands without `-v` use the default directory.
+- Each directory uses only its own key: new files in `~/work-secrets` are always encrypted to `work`, and files that belong to another key are refused.
+- One `run` uses one master key, and a grant for one side never opens the other.
+- Bind a repository you have already cloned with `nanokey config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
+
+### 3. Rules for AI agents
 
 Paste this into your project's `AGENTS.md` or `CLAUDE.md` and replace `webapp`:
 
@@ -161,7 +183,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
 ```
 
-### 3. Choosing a scope
+### 4. Choosing a scope
 
 | Scope | Good for | Lasts | Who can use the approved variables |
 | --- | --- | --- | --- |
@@ -175,9 +197,9 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Locking the screen, sleeping, pressing `⌘L` in the menu or running `nanokey lock` revokes every grant and wipes the master key from memory.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
-### 4. More devices and other platforms
+### 5. More devices and other platforms
 
-**A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`.
+**A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`. Import further keys with `nanokey import --key <name> --vault-dir <dir>`.
 
 **Linux servers and GitHub Actions**: NanoKey is not needed. Set `SOPS_AGE_KEY` and use plain `sops` on the same files:
 
@@ -185,7 +207,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 sops exec-env webapp/staging.yaml './scripts/deploy.sh'
 ```
 
-The recovery code opens every vault, so avoid putting it into CI. Generate a separate key with `age-keygen` and add it only to the files CI needs:
+A recovery code opens every vault encrypted to its key, so avoid putting it into CI. Generate a separate key with `age-keygen` and add it only to the files CI needs:
 
 ```sh
 # Run once on your own Mac (zsh) and paste the recovery code when asked
@@ -197,8 +219,9 @@ unset SOPS_AGE_KEY
 ## Command Reference
 
 ```sh
-nanokey status                                  # state, default directory, active grants
-nanokey list                                    # all vaults
+nanokey status                                  # state, master keys, vault directories, active grants
+nanokey list                                    # or -v <directory>, or --all
+nanokey recipient                               # public key; or --key <key>, or -v <directory>
 nanokey keys -p webapp -e dev                   # variable names, without decrypting
 nanokey set -p webapp -e dev API_TOKEN          # hidden prompt, or read from a pipe
 nanokey run -p webapp -e dev -- <command>       # inject and run
@@ -206,8 +229,11 @@ nanokey revoke --all                            # or --id <grant>
 nanokey lock                                    # revoke everything and wipe the key
 nanokey config --vault-dir ~/vaults             # or --clear-vault-dir
 nanokey config --grant-ttl 30m --default-scope once
+nanokey init --key work --vault-dir ~/work-secrets             # or import
+nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
 
+- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set` and `run`. Without it, the one around the working directory is used, or else the default one.
 - **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
 - **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
 - **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
@@ -228,7 +254,7 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 - **The approved command itself.** It can read and print what it receives, and other processes of the same user may see its environment. Any scope wider than `once` lets processes in that scope read the approved variables with any command.
 - **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
-- **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json` so that new vaults are encrypted to someone else.
+- **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json`, `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.
 - **Memory remnants.** Master key buffers are wiped, but copies inside system frameworks cannot be guaranteed.
 
@@ -236,7 +262,7 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
 
-**Confirm that your recovery code is backed up offline before uninstalling.** Without it, deleting `keystore.json` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
+**Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
 
 ```sh
 rm -rf /Applications/NanoKey.app

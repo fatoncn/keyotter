@@ -6,23 +6,27 @@ let usage = """
 nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 
   nanokey status
-  nanokey init | import
+  nanokey init | import [--key <主密钥>] [--vault-dir <目录>]      新建或导入主密钥，可同时绑定同名密钥库
+  nanokey recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
   nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h>] [--default-scope <once|session>]
-  nanokey list
-  nanokey keys (--file <保险库> | -p <项目> -e <环境>)
-  nanokey set  (--file <保险库> | -p <项目> -e <环境>) [--scope <范围>] [--reason <用途>] <键名>
-  nanokey run  [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
+  nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
+  nanokey list [-v <密钥库> | --all]
+  nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>)
+  nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--scope <范围>] [--reason <用途>] <键名>
+  nanokey run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
   nanokey revoke (--all | --id <授权编号>)
   nanokey lock                          收回全部授权并清除内存中的主密钥
 
--p <项目> -e <dev|staging|prod> 即默认保险库目录里的 <项目>/<环境>.yaml。
---file 在默认保险库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或未设置默认目录时，按普通路径处理。
+-p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
+--file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
+密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
+否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
 
 AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
-     nanokey status                      守护端是否就绪、默认保险库目录、现有授权；报错说没有运行时，请用户启动 NanoKey.app
-     nanokey list                        有哪些保险库
+     nanokey status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 NanoKey.app
+     nanokey list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
      nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>）
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
      nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --scope session --reason '运行集成测试' -- pnpm test
@@ -74,22 +78,38 @@ struct Options {
         return all.first
     }
 
+    /// The vault directory to look in: `-v`, else the one around the working directory, else the default one.
+    mutating func directory() throws -> (vault: VaultBinding?, isExplicit: Bool) {
+        let name = try value("--vault", short: "-v")
+        return (try KeyStore.standard.selectedVault(name), name != nil)
+    }
+
     /// The vault named by `-p <project> -e <environment>`, if given.
-    mutating func projectVault() throws -> String? {
+    mutating func projectVault(in directory: VaultBinding?) throws -> String? {
         switch (try value("--project", short: "-p"), try value("--env", short: "-e")) {
         case (nil, nil): return nil
         case (let project?, let environment?):
-            return try KeyStore.standard.vaultPath(project: project, environment: environment)
+            return try KeyStore.standard.vaultPath(project: project, environment: environment, in: directory)
         default: throw UsageError(message: "-p <项目> 和 -e <环境> 需要同时给出")
         }
     }
 
     /// Exactly one vault: `--file`, or project and environment.
     mutating func vault() throws -> (path: String, isProject: Bool) {
-        let (file, project) = (try value("--file"), try projectVault())
-        if let file, project == nil { return (try KeyStore.standard.vaultPath(for: file), false) }
+        let directory = try directory()
+        let (file, project) = (try value("--file"), try projectVault(in: directory.vault))
+        if let file, project == nil { return (try Self.path(for: file, in: directory), false) }
         guard let project, file == nil else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
         return (project, true)
+    }
+
+    /// Resolves `--file`. A full path needs no `-v`, but must not contradict it.
+    static func path(for file: String, in directory: (vault: VaultBinding?, isExplicit: Bool)) throws -> String {
+        let path = try KeyStore.standard.vaultPath(for: file, in: directory.vault)
+        guard !directory.isExplicit || directory.vault?.contains(path) == true else {
+            throw NanoKeyError("--file 不在 -v 指定的密钥库里：\(DisplayText.plain(path))。使用完整路径时不需要 -v")
+        }
+        return path
     }
 
     mutating func hints() throws -> RequestHints {
@@ -159,40 +179,77 @@ func readSecret(prompt: String) throws -> Data {
     return buffer.withUnsafeBytes { Data($0.prefix(length)) }
 }
 
-func initialize(_ options: inout Options) throws {
+/// The options of `init` and `import`.
+func newKey(_ options: inout Options) throws -> (name: String, directory: String?) {
+    let (name, directory) = (try options.value("--key"), try options.value("--vault-dir"))
     try options.finish()
+    return (name ?? KeyStore.defaultName, directory)
+}
+
+func describeBinding(of name: String) throws {
+    guard let vault = try KeyStore.standard.loadConfig().allVaults.first(where: { $0.name == name }) else { return }
+    print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
+}
+
+func initialize(_ options: inout Options) throws {
+    let (name, directory) = try newKey(&options)
     guard isatty(STDOUT_FILENO) != 0 else {
         throw NanoKeyError("当前不是交互终端，不会输出恢复码。请从 NanoKey 菜单栏图标里选择「初始化」")
     }
     let sops = SopsAdapter()
     let secret = try sops.generateMasterKey()
-    let sealed = try KeyStore.standard.create(secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: sops)
-    print("主密钥已由安全隔区封存。公钥：\(sealed.recipient)\n")
-    print("恢复码只显示这一次，请离线抄存；换机或重置后只能靠它解密：\n")
+    let sealed = try KeyStore.standard.create(
+        secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: sops, name: name, vaultDirectory: directory
+    )
+    // The recovery code comes first: nothing that could fail may stand in its way.
+    print("主密钥 \(name) 已由安全隔区封存。公钥：\(sealed.recipient)\n")
+    print("恢复码只显示这一次，只对应主密钥 \(name)，请离线抄存；换机或重置后只能靠它解密：\n")
     fflush(stdout)
     try secret.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
     print("\n")
+    if directory != nil { try describeBinding(of: name) }
 }
 
 func importKey(_ options: inout Options) throws {
-    try options.finish()
+    let (name, directory) = try newKey(&options)
     var input = try readSecret(prompt: "恢复码（不回显）：")
     defer { input.wipe() }
     let secret = try SopsAdapter.masterKey(in: input)
     let sealed = try KeyStore.standard.create(
-        secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
+        secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter(),
+        name: name, vaultDirectory: directory
     )
-    print("主密钥已导入并由安全隔区封存。公钥：\(sealed.recipient)")
+    print("主密钥 \(name) 已导入并由安全隔区封存。公钥：\(sealed.recipient)")
+    if directory != nil { try describeBinding(of: name) }
+}
+
+/// Public, so neither the agent nor an approval is involved.
+func showRecipient(_ options: inout Options) throws {
+    let (key, vault) = (try options.value("--key"), try options.value("--vault", short: "-v"))
+    try options.finish()
+    guard key == nil || vault == nil else { throw UsageError(message: "--key 和 -v 不能同时使用") }
+    let name = try key ?? KeyStore.standard.selectedVault(vault)?.key ?? KeyStore.defaultName
+    print(try KeyStore.standard.key(named: name).recipient)
 }
 
 func setValue(_ options: inout Options) throws {
     let (file, isProject) = try options.vault()
     let hints = try options.hints()
+    let requested = try options.value("--key")
     let key = try options.positional("键名")
     try options.finish()
     let directory = (file as NSString).deletingLastPathComponent
     if !isProject, access(directory, F_OK) != 0 {
         throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
+    }
+    // Decided before asking for the value: a refusal must not cost the user a secret typed for nothing.
+    let store = KeyStore.standard
+    let exists = access(file, F_OK) == 0
+    let masterKey = exists
+        ? try requested.map { _ in try store.key(toOpen: VaultFile(path: file), config: store.loadConfig()).key }
+        : try store.key(toCreate: file, requested: requested)
+    if let requested, let masterKey, masterKey.name != requested {
+        throw NanoKeyError("这个保险库属于主密钥「\(masterKey.name)」，不能用 --key \(DisplayText.plain(requested))")
     }
     var input = try readSecret(prompt: "\(key) 的值（不回显）：")
     defer { input.wipe() }
@@ -200,20 +257,21 @@ func setValue(_ options: inout Options) throws {
         throw NanoKeyError("密钥值必须是 UTF-8 文本")
     }
     try SopsAdapter.validate(key: key, value: value)
-    if access(file, F_OK) == 0 {
+    if exists {
         _ = try ask(.set(file: file, key: key, value: value, hints: hints))
-    } else {
-        guard let sealed = try KeyStore.standard.load() else { throw NanoKeyError("还没有主密钥，请先初始化") }
+    } else if let masterKey {
         let isNewProject = isProject && mkdir(directory, 0o700) == 0
         // Only removes the directory while it is empty.
         defer { if isNewProject { rmdir(directory) } }
-        try SopsAdapter().createVault(at: file, key: key, value: value, recipient: sealed.recipient)
+        try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
     }
     print("已加密写入 \(key)")
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
-    let files = try options.values("--file").map(KeyStore.standard.vaultPath) + [options.projectVault()].compactMap { $0 }
+    let directory = try options.directory()
+    let files = try options.values("--file").map { try Options.path(for: $0, in: directory) }
+        + [options.projectVault(in: directory.vault)].compactMap { $0 }
     let hints = try options.hints()
     let only = try options.value("--only")?.split(separator: ",").map(String.init)
     let pristine = options.flag("--pristine")
@@ -266,20 +324,34 @@ func configure(_ options: inout Options) throws {
         return scope
     }
     let clearsDirectory = options.flag("--clear-vault-dir")
+    let (bound, key, unbound) = (
+        try options.value("--bind-vault"), try options.value("--key"), try options.value("--unbind-vault")
+    )
     try options.finish()
+    guard bound == nil || (directory != nil && unbound == nil) else {
+        throw UsageError(message: "--bind-vault 需要 --vault-dir <目录>，且不能与 --unbind-vault 同时使用")
+    }
+    guard key == nil || bound != nil else { throw UsageError(message: "--key 只能与 --bind-vault 一起使用") }
     guard directory == nil || !clearsDirectory else {
         throw UsageError(message: "--vault-dir 和 --clear-vault-dir 不能同时使用")
     }
-    guard directory != nil || clearsDirectory || duration != nil || scope != nil else {
+    guard directory != nil || clearsDirectory || duration != nil || scope != nil || unbound != nil else {
         throw UsageError(message: "config 至少需要一个设置项")
     }
     let saved = try KeyStore.standard.updateConfig {
-        if let directory { $0.defaultVaultDir = try KeyStore.existingDirectory(directory) }
+        if let bound, let directory {
+            try $0.bind(KeyStore.standard.binding(name: bound, directory: directory, key: key ?? bound))
+        } else if let directory {
+            $0.defaultVaultDir = try KeyStore.existingVaultDirectory(directory)
+        }
+        if let unbound { try $0.unbind(unbound) }
         if clearsDirectory { $0.defaultVaultDir = nil }
         if let duration { $0.grantDurationSeconds = duration.rawValue }
         if let scope { $0.defaultScope = scope }
     }
-    if directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
+    if let bound { try describeBinding(of: bound) }
+    if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
+    if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
     if clearsDirectory { print("已清除默认保险库目录") }
     if duration != nil { print("免弹授权时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(productionNote(saved))") }
     if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，生产环境仍预选仅本次") }
@@ -289,21 +361,39 @@ func showStatus() throws {
     guard case .status(let status) = try ask(.status) else { throw NanoKeyError("响应异常") }
     let config = try KeyStore.standard.loadConfig()
     print("状态：\(status.headline)")
-    if let recipient = status.recipient { print("公钥：\(recipient)") }
-    if let directory = config.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(directory))") }
+    for key in status.keys { print("主密钥 \(key.name)：\(DisplayText.recipient(key.recipient)) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
+    for vault in config.allVaults { print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)") }
     print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(productionNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
-        print("  \(grant.id)  \(grant.summary(defaultDirectory: config.defaultVaultDir)) · PID \(grant.ownerPID)")
+        let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(source) · PID \(grant.ownerPID)")
     }
 }
 
 func listVaults(_ options: inout Options) throws {
+    let (name, listsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
     try options.finish()
-    let vaults = try KeyStore.standard.listVaults()
-    vaults.forEach { print(DisplayText.plain($0)) }
-    if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
-    if vaults.isEmpty { fputs("没有找到保险库文件\n", stderr) }
+    guard name == nil || !listsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
+    let store = KeyStore.standard
+    let directories: [VaultBinding?] = try listsAll ? store.loadConfig().allVaults : [store.selectedVault(name)]
+    var (isEmpty, failure) = (true, NanoKeyError?.none)
+    for directory in directories {
+        let vaults: [String]
+        do {
+            vaults = try store.listVaults(in: directory)
+        } catch let error as NanoKeyError where listsAll {
+            // One directory that is gone must not hide the others, but the list is not complete either.
+            failure = error
+            continue
+        }
+        let prefix = listsAll ? (directory?.name ?? "") + ":" : ""
+        vaults.forEach { print(prefix + DisplayText.plain($0)) }
+        if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
+        if !vaults.isEmpty { isEmpty = false }
+    }
+    if let failure { throw failure }
+    if isEmpty { fputs("没有找到保险库文件\n", stderr) }
 }
 
 func main(_ arguments: [String]) throws {
@@ -317,6 +407,7 @@ func main(_ arguments: [String]) throws {
         try showStatus()
     case "init": try initialize(&options)
     case "import": try importKey(&options)
+    case "recipient": try showRecipient(&options)
     case "config": try configure(&options)
     case "list": try listVaults(&options)
     case "keys":
@@ -334,7 +425,7 @@ func main(_ arguments: [String]) throws {
     case "lock":
         try options.finish()
         _ = try ask(.lock)
-        print("已收回全部免弹授权，并清除内存中的主密钥")
+        print("已收回全部免弹授权，并清除内存中的全部主密钥")
     case "--internal-sops-key":
         let key = try client().fetchSopsKey(nonce: options.positional("编号"))
         try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
