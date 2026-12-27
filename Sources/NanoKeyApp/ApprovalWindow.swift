@@ -96,9 +96,14 @@ struct ApprovalView: View {
                 Button("拒绝", role: .cancel) { choose(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button { choose(.allow(scope)) } label: {
+                    // `.borderedProminent` keeps its white text but loses its fill while the window is not key.
                     Label(summary.confirmation(for: scope), systemImage: "touchid")
+                        .font(.body.weight(.medium)).foregroundStyle(Color.white)
+                        .padding(.horizontal, 16).frame(minHeight: 32)
+                        .background(Color.accentColor, in: .capsule)
+                        .contentShape(.capsule)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.plain)
             }
             .controlSize(.large)
         }
@@ -210,11 +215,18 @@ struct ApprovalView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!isAvailable)
+                .help(unavailableReason(option))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2)
         .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
+    }
+
+    private func unavailableReason(_ option: GrantScope) -> String {
+        guard !request.allows(option) else { return "" }
+        if option == .host, request.tier == .prod { return "生产环境密钥禁止授予整个宿主范围" }
+        return option == .project ? "当前工作目录不是独立项目目录" : ""
     }
 
     private func choose(_ decision: ApprovalDecision) {
