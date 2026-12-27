@@ -14,7 +14,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "AI agent 调用规范", "不解密、不弹窗", "nanokey status", "nanokey keys --file", "nanokey list", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--scope session", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "最长 120 秒", "至少留 130 秒",
-            "有效 2 小时", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
+            "默认有效 2 小时", "--grant-ttl <30m|2h|8h>", "--default-scope <once|session>", "不要代为修改", "退出码 1 且 stderr 以「nanokey: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | nanokey set -p", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
@@ -109,7 +109,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(symlink(directory + "/outside", vaults + "/link"), 0)
         let store = KeyStore(directory: directory)
         XCTAssertThrowsError(try store.vaultPath(project: "web", environment: "dev"))
-        try store.setDefaultVaultDirectory(vaults)
+        try store.updateConfig { $0.defaultVaultDir = vaults }
 
         for inside in ["work.yaml", "web/dev.yaml", "web/../work.yaml", "new/dev.yaml"] {
             XCTAssertEqual(try store.vaultPath(for: inside), vaults + "/" + inside)
@@ -160,7 +160,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         for path in [atLimit, deep.joined(separator: "/") + "/out.yaml"] {
             try "x".write(toFile: vaults + "/" + path, atomically: true, encoding: .utf8)
         }
-        try store.setDefaultVaultDirectory(vaults)
+        try store.updateConfig { $0.defaultVaultDir = vaults }
         XCTAssertEqual(try store.listVaults(), [atLimit])
 
         for index in 0..<510 { XCTAssertTrue(FileManager.default.createFile(atPath: vaults + "/v\(index).yaml", contents: nil)) }
@@ -201,6 +201,89 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: config))
         XCTAssertEqual(symlink(directory + "/file", config), 0)
         XCTAssertThrowsError(try KeyStore(directory: directory).loadConfig())
+    }
+
+    private func writeConfig(_ json: String) throws {
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: directory + "/config.json", contents: Data(json.utf8), attributes: [.posixPermissions: 0o600]
+        ))
+    }
+
+    func testConfigFromEarlierVersionsKeepsWorking() throws {
+        let store = KeyStore(directory: directory)
+        try writeConfig(#"{"defaultVaultDir":"/Users/demo/vaults"}"#)
+        let old = try store.loadConfig()
+        XCTAssertEqual(old.defaultVaultDir, "/Users/demo/vaults")
+        XCTAssertNil(old.grantDurationSeconds)
+        XCTAssertNil(old.defaultScope)
+        XCTAssertEqual(old.grantDuration, .twoHours)
+        XCTAssertEqual(old.preselectedScope, .session)
+
+        // Changing one preference keeps the directory, even one that is not mounted right now.
+        XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 0)
+        XCTAssertEqual(try store.loadConfig().defaultVaultDir, "/Users/demo/vaults")
+        XCTAssertEqual(try store.loadConfig().grantDuration, .eightHours)
+    }
+
+    func testUnknownPreferencesFallBackToDefaults() throws {
+        for json in [
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":999999,"defaultScope":"host"}"#,
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":-1,"defaultScope":"project"}"#,
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":"8h","defaultScope":"forever"}"#,
+            #"{"defaultVaultDir":"/v","grantDurationSeconds":null,"defaultScope":7,"later":true}"#
+        ] {
+            try writeConfig(json)
+            let config = try KeyStore(directory: directory).loadConfig()
+            XCTAssertEqual(config.defaultVaultDir, "/v", json)
+            XCTAssertEqual(config.grantDuration, .twoHours, json)
+            XCTAssertEqual(config.preselectedScope, .session, json)
+        }
+    }
+
+    func testPreferencesAreValidatedBeforeWriting() throws {
+        let store = KeyStore(directory: directory)
+        XCTAssertThrowsError(try store.updateConfig { $0.grantDurationSeconds = 3600 })
+        for scope in [GrantScope.project, .host] { XCTAssertThrowsError(try store.updateConfig { $0.defaultScope = scope }) }
+        for arguments in [
+            ["--grant-ttl", "1h"], ["--grant-ttl", "7200"], ["--grant-ttl"], ["--default-scope", "project"],
+            ["--default-scope", "host"], ["--default-scope", ""], ["--grant-ttl", "8h", "--default-scope", "host"],
+            ["--grant-ttl", "8h", "extra"]
+        ] {
+            let output = try start(Self.cliPath, ["config"] + arguments)()
+            XCTAssertEqual(output.status, 2, "\(arguments)")
+        }
+        XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("nanokey: --grant-ttl 只能是 30m、2h 或 8h\n"))
+        // One bad setting stops all of them.
+        XCTAssertEqual(try cli("config", "--grant-ttl", "8h", "--vault-dir", directory + "/missing").status, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
+    }
+
+    func testPreferencesCombineAndShowInStatus() throws {
+        let store = KeyStore(directory: directory)
+        let service = AgentService(store: store, sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in true })
+        try service.start()
+        defer { service.stop() }
+        let initial = try cli("status").stdout
+        XCTAssertTrue(initial.contains("免弹授权时长：2 小时（默认）\n默认预选范围：当前会话（默认）\n"), initial)
+
+        let vaults = directory + "/vaults"
+        try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)
+        let combined = try cli("config", "--default-scope", "once", "--vault-dir", vaults, "--grant-ttl", "30m")
+        XCTAssertEqual(combined.stdout, """
+        默认保险库目录：\(vaults)
+        免弹授权时长：30 分钟，对之后的批准生效，已有授权不变
+        默认预选范围：仅本次，生产环境仍预选仅本次
+
+        """, combined.stderr)
+        let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        let changed = try cli("status").stdout
+        XCTAssertTrue(changed.contains("默认保险库目录：\(vaults)\n免弹授权时长：30 分钟\n默认预选范围：仅本次\n"), changed)
+
+        XCTAssertEqual(try cli("config", "--clear-vault-dir", "--default-scope", "session").status, 0)
+        XCTAssertNil(service.config.defaultVaultDir)
+        XCTAssertEqual(service.config.preselectedScope, .session)
+        XCTAssertEqual(service.config.grantDuration, .halfHour, "the running agent sees changes and keeps the rest")
     }
 
     func testMissingAgentIsExplained() throws {

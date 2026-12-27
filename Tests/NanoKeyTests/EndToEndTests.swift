@@ -153,7 +153,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(presented.values.count, 2)
 
         let listed = try cli("status")
-        XCTAssertTrue(listed.stdout.contains("活动免弹授权：2 条"), listed.stdout)
+        XCTAssertTrue(listed.stdout.contains("免弹授权中（2 条）"), listed.stdout)
         XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
         XCTAssertEqual(service.status.grants.count, 1)
         XCTAssertEqual(service.status.state, .unlocked)
@@ -196,6 +196,59 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         service.lockNow()
         _ = try worker([read("K1"), all])
         XCTAssertEqual(presented.values.last?.vaults[0].keys, ["K1", "K2"], "the whole vault asks again")
+    }
+
+    func testGrantsLastAsLongAsConfigured() throws {
+        nonisolated(unsafe) var offset: TimeInterval = 0
+        try startService(deciding: .allow(.host), now: { monotonicNow() + offset })
+        let path = try vault("a.env", ["ONE": "v"])
+        let read = [["run", "--file", path, "--", "/usr/bin/true"]]
+        var asked = 0
+        for (name, duration) in [("30m", GrantDuration.halfHour), ("2h", .twoHours), ("8h", .eightHours)] {
+            XCTAssertEqual(try cli("config", "--grant-ttl", name).status, 0)
+            XCTAssertEqual(try worker(read).stderr, "")
+            asked += 1
+            XCTAssertEqual(presented.values.count, asked, "no restart needed: \(name)")
+            XCTAssertEqual(presented.values.last?.grantDuration, duration)
+            offset += duration.seconds - 60
+            _ = try worker(read)
+            XCTAssertEqual(presented.values.count, asked, "still valid: \(name)")
+            offset += 60
+            XCTAssertEqual(service.status.grants, [], "expired: \(name)")
+        }
+    }
+
+    /// The user approved what the window said, so a change made while it is open applies to later requests only.
+    func testDurationShownIsTheDurationGranted() throws {
+        nonisolated(unsafe) var offset: TimeInterval = 0
+        try startService(deciding: nil, now: { monotonicNow() + offset })
+        let path = try vault("a.env", ["ONE": "v"])
+        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.halfHour.rawValue }
+        service.approvals.onPresent = { [service = service!] request in
+            guard let request else { return }
+            try? service.updateConfig { $0.grantDurationSeconds = GrantDuration.eightHours.rawValue }
+            service.approvals.decide(request.id, .allow(.host))
+        }
+        XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "")
+        XCTAssertEqual(service.status.grants.count, 1)
+        offset = GrantDuration.halfHour.seconds
+        XCTAssertEqual(service.status.grants, [])
+    }
+
+    func testPreferredScopeReachesTheWindow() throws {
+        try startService(deciding: .once)
+        let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
+        let preselected = { (arguments: [String]) in
+            XCTAssertEqual(try self.worker([["run"] + arguments + ["--", "/usr/bin/true"]]).stderr, "")
+            return self.presented.values.last?.initialScope
+        }
+        XCTAssertEqual(try preselected(["--file", dev]), .session)
+        XCTAssertEqual(try cli("config", "--default-scope", "once").status, 0)
+        XCTAssertEqual(try preselected(["--file", dev]), .once)
+        XCTAssertEqual(try preselected(["--file", dev, "--scope", "session"]), .session)
+        XCTAssertEqual(try cli("config", "--default-scope", "session").status, 0)
+        XCTAssertEqual(try preselected(["--file", prod]), .once)
+        XCTAssertEqual(try preselected(["--file", prod, "--scope", "session"]), .once)
     }
 
     func testProjectAndHostScopesReachOtherSessions() throws {

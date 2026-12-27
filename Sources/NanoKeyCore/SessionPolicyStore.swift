@@ -144,6 +144,15 @@ public enum SessionAnchor {
 /// How far one approval reaches, narrowest first.
 public enum GrantScope: String, Codable, CaseIterable, Sendable {
     case once, session, project, host
+
+    public var title: String {
+        switch self {
+        case .once: "仅本次"
+        case .session: "当前会话"
+        case .project: "当前项目"
+        case .host: "整个应用"
+        }
+    }
 }
 
 /// What a grant is bound to. `once` leaves no grant, so it has no target.
@@ -248,18 +257,20 @@ public struct SessionGrant: Identifiable, Equatable, Sendable {
 
 /// In-memory approvals. Not thread-safe; `AgentService` serialises access.
 public struct SessionPolicyStore {
-    public static let lifetime: TimeInterval = 2 * 60 * 60
+    public static let lifetime = GrantDuration.standard.seconds
     private var grants: [SessionGrant] = []
     private let now: () -> TimeInterval
 
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
-    /// Approving more keys for the same target, vault and operation extends the existing grant.
+    /// Approving more keys for the same target, vault and operation extends the existing grant, which then
+    /// lasts as long as the latest approval says.
     public mutating func add(
-        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
+        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>,
+        lifetime: TimeInterval = Self.lifetime
     ) {
         removeExpired()
-        let expiresAt = now() + Self.lifetime
+        let expiresAt = now() + lifetime
         if let index = grants.firstIndex(where: {
             $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
         }) {

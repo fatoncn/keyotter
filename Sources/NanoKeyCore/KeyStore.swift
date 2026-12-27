@@ -1,11 +1,6 @@
 import Darwin
 import Foundation
 
-/// User preferences, kept next to the keystore. Holds no secrets.
-public struct NanoKeyConfig: Codable, Equatable, Sendable {
-    public var defaultVaultDir: String?
-}
-
 /// The NanoKey data directory: `keystore.json`, `config.json` and the agent socket.
 public struct KeyStore: Sendable {
     public let directory: String
@@ -57,20 +52,24 @@ public struct KeyStore: Sendable {
 
     public func loadConfig() throws -> NanoKeyConfig { try read(NanoKeyConfig.self, from: configPath) ?? NanoKeyConfig() }
 
-    /// Sets the default vault directory to the canonical form of an existing one, or clears it.
+    /// Changes some preferences and keeps the others. Writes nothing when `change` throws or a value is not allowed.
     @discardableResult
-    public func setDefaultVaultDirectory(_ requested: String?) throws -> String? {
-        var config = NanoKeyConfig()
-        if let requested {
-            var info = stat()
-            guard let resolved = realpath(requested, nil) else { throw NanoKeyError("目录不存在：\(requested)") }
-            defer { free(resolved) }
-            guard stat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw NanoKeyError("不是目录：\(requested)") }
-            config.defaultVaultDir = String(cString: resolved)
-        }
+    public func updateConfig(_ change: (inout NanoKeyConfig) throws -> Void) throws -> NanoKeyConfig {
+        var config = try loadConfig()
+        try change(&config)
+        try config.validate()
         try prepareDirectory()
         try AtomicFile.write(JSONEncoder().encode(config), to: configPath, mode: 0o600, replacing: true)
-        return config.defaultVaultDir
+        return config
+    }
+
+    /// The canonical form of a directory, which has to exist.
+    public static func existingDirectory(_ requested: String) throws -> String {
+        var info = stat()
+        guard let resolved = realpath(requested, nil) else { throw NanoKeyError("目录不存在：\(requested)") }
+        defer { free(resolved) }
+        guard stat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw NanoKeyError("不是目录：\(requested)") }
+        return String(cString: resolved)
     }
 
     /// Resolves `--file`. With a default vault directory, everything except `/…`, `./…`, `../…` and `~/…`

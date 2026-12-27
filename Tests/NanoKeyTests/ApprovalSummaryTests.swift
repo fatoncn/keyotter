@@ -7,7 +7,8 @@ final class ApprovalSummaryTests: XCTestCase {
     private func request(
         _ command: [String] = ["/opt/homebrew/bin/pnpm", "test"], target: String? = nil, operation: VaultOperation = .read,
         vaults: [VaultSummary] = [.init(path: "/Users/demo/vaults/web/dev.yaml", keys: ["A", "B"])],
-        tier: EnvironmentTier = .dev, cwd: String? = "/Users/demo/web", hasHost: Bool = true, hints: RequestHints = RequestHints()
+        tier: EnvironmentTier = .dev, cwd: String? = "/Users/demo/web", hasHost: Bool = true, hints: RequestHints = RequestHints(),
+        duration: GrantDuration = .standard, defaultScope: GrantScope = .session
     ) -> ApprovalRequest {
         let chain = [
             processNode(30, 20, "/Applications/NanoKey.app/Contents/Helpers/nanokey", cwd: cwd),
@@ -15,7 +16,8 @@ final class ApprovalSummaryTests: XCTestCase {
         ] + (hasHost ? [processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")] : [])
         return ApprovalRequest(
             operation: operation, vaults: vaults, tier: tier, command: command, resolvedTarget: target, chain: chain,
-            hints: hints, defaultVaultDirectory: "/Users/demo/vaults", home: home
+            hints: hints, defaultVaultDirectory: "/Users/demo/vaults",
+            grantDuration: duration, defaultScope: defaultScope, home: home
         )
     }
 
@@ -113,6 +115,37 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertTrue(summary.note(for: .host).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
         XCTAssertEqual(summary.confirmation(for: .once), "Touch ID 单次放行")
         XCTAssertEqual(summary.confirmation(for: .project), "Touch ID 放行 (2h)")
+    }
+
+    func testTextsFollowTheGrantDuration() {
+        for (duration, long, short) in [(GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h")] {
+            let summary = ApprovalSummary(request(duration: duration))
+            for scope in [GrantScope.session, .project, .host] {
+                XCTAssertTrue(summary.note(for: scope).contains(long + "内"), summary.note(for: scope))
+                XCTAssertEqual(summary.confirmation(for: scope), "Touch ID 放行 (\(short))")
+            }
+            XCTAssertEqual(summary.note(for: .once), "仅放行这一次命令，执行后立即清内存。")
+            XCTAssertEqual(summary.confirmation(for: .once), "Touch ID 单次放行")
+        }
+    }
+
+    func testPreferredScopeIsUsedUnlessTheCallerAsks() {
+        for preferred in [GrantScope.once, .session] {
+            for tier in [EnvironmentTier.general, .dev, .staging] {
+                XCTAssertEqual(request(tier: tier, defaultScope: preferred).initialScope, preferred)
+                for asked in GrantScope.allCases {
+                    let explicit = request(tier: tier, hints: RequestHints(scope: asked), defaultScope: preferred)
+                    XCTAssertEqual(explicit.initialScope, asked)
+                }
+            }
+            XCTAssertEqual(request(tier: .prod, defaultScope: preferred).initialScope, .once)
+            XCTAssertEqual(request(tier: .prod, hints: RequestHints(scope: .session), defaultScope: preferred).initialScope, .once)
+        }
+        // Nothing to bind a session to.
+        let lone = ApprovalRequest(
+            operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/nanokey")], home: home
+        )
+        XCTAssertEqual(lone.initialScope, .once)
     }
 
     func testPreselectedScope() {

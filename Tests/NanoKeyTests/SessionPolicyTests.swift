@@ -67,6 +67,17 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertFalse(allowed())
     }
 
+    func testLatestApprovalSetsTheDuration() {
+        nonisolated(unsafe) var now: TimeInterval = 0
+        var store = SessionPolicyStore(now: { now })
+        let target = GrantTarget.session(workerChain(100)[2].identity)
+        for (lifetime, expected) in [(28800.0, 28800.0), (1800, 1810), (7200, 7220)] {
+            store.add(target, label: "", vaultPath: "/v", operation: .read, keys: ["K"], lifetime: lifetime)
+            XCTAssertEqual(store.active.map(\.expiresAt), [expected])
+            now += 10
+        }
+    }
+
     func testKeysAreGrantedOneByOneAndMerged() {
         nonisolated(unsafe) var now: TimeInterval = 0
         var store = SessionPolicyStore(now: { now })
