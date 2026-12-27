@@ -189,6 +189,10 @@ func setValue(_ options: inout Options) throws {
     let hints = try options.hints()
     let key = try options.positional("键名")
     try options.finish()
+    let directory = (file as NSString).deletingLastPathComponent
+    if !isProject, access(directory, F_OK) != 0 {
+        throw NanoKeyError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
+    }
     var input = try readSecret(prompt: "\(key) 的值（不回显）：")
     defer { input.wipe() }
     guard let value = String(data: input, encoding: .utf8) else {
@@ -199,7 +203,6 @@ func setValue(_ options: inout Options) throws {
         _ = try ask(.set(file: file, key: key, value: value, hints: hints))
     } else {
         guard let sealed = try KeyStore.standard.load() else { throw NanoKeyError("还没有主密钥，请先初始化") }
-        let directory = (file as NSString).deletingLastPathComponent
         let isNewProject = isProject && mkdir(directory, 0o700) == 0
         // Only removes the directory while it is empty.
         defer { if isNewProject { rmdir(directory) } }
@@ -269,6 +272,7 @@ func listVaults(_ options: inout Options) throws {
     try options.finish()
     let vaults = try KeyStore.standard.listVaults()
     vaults.forEach { print(DisplayText.plain($0)) }
+    if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
     if vaults.isEmpty { fputs("没有找到保险库文件\n", stderr) }
 }
 

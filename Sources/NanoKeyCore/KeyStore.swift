@@ -120,6 +120,10 @@ public struct KeyStore: Sendable {
         return path
     }
 
+    /// Bounds for `listVaults`, in case the vault directory is set to something huge.
+    static let maximumListDepth = 8
+    public static let maximumListCount = 500
+
     /// Relative paths of the vault files in the default directory and below it, or directly in the
     /// current directory when no default is set. Skips hidden items and does not follow directory links.
     public func listVaults() throws -> [String] {
@@ -128,14 +132,16 @@ public struct KeyStore: Sendable {
             throw NanoKeyError("默认保险库目录不存在：\(configured ?? "")")
         }
         var result: [String] = []
-        func visit(_ prefix: String) throws {
-            for name in try FileManager.default.contentsOfDirectory(atPath: root + "/" + prefix) where !name.hasPrefix(".") {
+        func visit(_ prefix: String, depth: Int) throws {
+            let names = try FileManager.default.contentsOfDirectory(atPath: root + "/" + prefix).sorted()
+            for name in names where !name.hasPrefix(".") {
+                guard result.count < Self.maximumListCount else { return }
                 let relative = prefix + name
                 var info = stat()
                 guard lstat(root + "/" + relative, &info) == 0 else { continue }
                 if info.st_mode & S_IFMT == S_IFDIR {
                     // One unreadable directory must not hide the others.
-                    if configured != nil { try? visit(relative + "/") }
+                    if configured != nil, depth < Self.maximumListDepth { try? visit(relative + "/", depth: depth + 1) }
                     continue
                 }
                 // A link that leads outside would be refused by `vaultPath(for:)`.
@@ -145,7 +151,7 @@ public struct KeyStore: Sendable {
                 result.append(relative)
             }
         }
-        try visit("")
+        try visit("", depth: 0)
         return result.sorted()
     }
 

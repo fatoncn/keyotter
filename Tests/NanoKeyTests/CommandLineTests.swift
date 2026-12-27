@@ -145,6 +145,31 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(empty.status, 2)
     }
 
+    func testListIsBounded() throws {
+        let store = KeyStore(directory: directory)
+        let vaults = directory + "/vaults"
+        let deep = (1...9).map { "d\($0)" }
+        try FileManager.default.createDirectory(atPath: ([vaults] + deep).joined(separator: "/"), withIntermediateDirectories: true)
+        let atLimit = deep.prefix(8).joined(separator: "/") + "/in.yaml"
+        for path in [atLimit, deep.joined(separator: "/") + "/out.yaml"] {
+            try "x".write(toFile: vaults + "/" + path, atomically: true, encoding: .utf8)
+        }
+        try store.setDefaultVaultDirectory(vaults)
+        XCTAssertEqual(try store.listVaults(), [atLimit])
+
+        for index in 0..<510 { XCTAssertTrue(FileManager.default.createFile(atPath: vaults + "/v\(index).yaml", contents: nil)) }
+        XCTAssertEqual(try store.listVaults().count, 500)
+        let output = try cli("list")
+        XCTAssertEqual(output.stdout.split(separator: "\n").count, 500)
+        XCTAssertTrue(output.stderr.contains("最多列出 500 个"), output.stderr)
+    }
+
+    func testSetExplainsAMissingDirectory() throws {
+        let output = try cli("set", "--file", directory + "/missing/x.yaml", "KEY", input: "v")
+        XCTAssertEqual(output.status, 1)
+        XCTAssertEqual(output.stderr, "nanokey: 目录不存在：\(directory)/missing，请先创建目录或改用 -p/-e\n")
+    }
+
     func testVaultOptionsAreValidated() throws {
         XCTAssertEqual(try cli("config", "--vault-dir", directory).status, 0)
         for arguments in [
