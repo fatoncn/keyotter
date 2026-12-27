@@ -12,10 +12,38 @@ public struct SealedKey: Codable, Equatable, Sendable {
     public var sealedMasterKey: Data
 }
 
+/// Lets another thread withdraw a pending authentication prompt.
+public final class UnsealCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isCancelled = false
+    private var handler: (@Sendable () -> Void)?
+
+    public init() {}
+
+    /// Runs `handler` on cancellation, or right away if that has already happened.
+    public func onCancel(_ handler: @escaping @Sendable () -> Void) {
+        let runNow = lock.withLock {
+            self.handler = handler
+            return isCancelled
+        }
+        if runNow { handler() }
+    }
+
+    public func cancel() {
+        let handler = lock.withLock {
+            isCancelled = true
+            return self.handler
+        }
+        handler?()
+    }
+}
+
 public protocol KeySealer: Sendable {
     func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey
-    /// Blocks until the user authenticates, fails, or `timeout` elapses.
-    func unseal(_ sealed: SealedKey, reason: String, timeout: TimeInterval) throws -> SecretBuffer
+    /// Blocks until the user authenticates or fails, `timeout` elapses, or `cancellation` fires.
+    func unseal(
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+    ) throws -> SecretBuffer
 }
 
 /// ECDH(P-256) + HKDF-SHA256 + AES-GCM, shared by the hardware sealer and the test double.
@@ -72,10 +100,13 @@ public struct SecureEnclaveKeySealer: KeySealer {
         )
     }
 
-    public func unseal(_ sealed: SealedKey, reason: String, timeout: TimeInterval) throws -> SecretBuffer {
+    public func unseal(
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+    ) throws -> SecretBuffer {
         // A fresh context per call: one Touch ID never covers a second approval.
         let context = LAContext()
         context.localizedReason = reason
+        cancellation.onCancel { context.invalidate() }
         let expiry = DispatchWorkItem { context.invalidate() }
         DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout), execute: expiry)
         defer {

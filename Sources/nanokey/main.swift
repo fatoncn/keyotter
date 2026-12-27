@@ -6,18 +6,26 @@ let usage = """
 nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 
   nanokey status
-  nanokey init [--vault-dir <目录>]
-  nanokey import [--vault-dir <目录>]
+  nanokey init
+  nanokey import
+  nanokey config (--vault-dir <目录> | --clear-vault-dir)
   nanokey keys --file <保险库>
   nanokey set --file <保险库> <键名>
   nanokey run --file <保险库> [--file <保险库>...] [--only K1,K2] [--pristine] -- <命令> [参数...]
   nanokey revoke (--all | --id <授权编号>)
   nanokey lock
 
+--file 只写文件名时，在 config 设置的默认保险库目录里查找；带斜杠或未设置时，相对当前目录。
 set 和 import 只从隐藏输入或标准输入读取秘密，不接受命令行参数。
 """
 
 struct UsageError: Error { let message: String }
+
+/// The command could not be started. Uses the shell's conventions: 127 not found, 126 not executable.
+struct LaunchError: Error {
+    let message: String
+    let status: Int32
+}
 
 /// Options are consumed as they are read; whatever is left over is a mistake.
 struct Options {
@@ -62,10 +70,6 @@ struct Options {
     }
 }
 
-func absolute(_ path: String) -> String { URL(fileURLWithPath: path).path }
-
-func store(_ directory: String?) -> KeyStore { directory.map { KeyStore(directory: absolute($0)) } ?? .standard }
-
 func client() throws -> AgentClient {
     let store = KeyStore.standard
     #if DEBUG
@@ -103,14 +107,13 @@ func readSecret(prompt: String) throws -> Data {
 }
 
 func initialize(_ options: inout Options) throws {
-    let store = store(try options.value("--vault-dir"))
     try options.finish()
     guard isatty(STDOUT_FILENO) != 0 else {
         throw NanoKeyError("当前不是交互终端，不会输出恢复码。请从 NanoKey 菜单栏图标里选择「初始化」")
     }
     let sops = SopsAdapter()
     let secret = try sops.generateMasterKey()
-    let sealed = try store.create(secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: sops)
+    let sealed = try KeyStore.standard.create(secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: sops)
     print("主密钥已由安全隔区封存。公钥：\(sealed.recipient)\n")
     print("恢复码只显示这一次，请离线抄存；换机或重置后只能靠它解密：\n")
     fflush(stdout)
@@ -119,20 +122,23 @@ func initialize(_ options: inout Options) throws {
 }
 
 func importKey(_ options: inout Options) throws {
-    let store = store(try options.value("--vault-dir"))
     try options.finish()
-    let secret = try SopsAdapter.masterKey(in: readSecret(prompt: "恢复码（不回显）："))
-    let sealed = try store.create(
+    var input = try readSecret(prompt: "恢复码（不回显）：")
+    defer { input.wipe() }
+    let secret = try SopsAdapter.masterKey(in: input)
+    let sealed = try KeyStore.standard.create(
         secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
     )
     print("主密钥已导入并由安全隔区封存。公钥：\(sealed.recipient)")
 }
 
 func setValue(_ options: inout Options) throws {
-    let file = absolute(try options.required("--file"))
+    let file = try KeyStore.standard.vaultPath(for: options.required("--file"))
     let key = try options.positional("键名")
     try options.finish()
-    guard let value = String(data: try readSecret(prompt: "\(key) 的值（不回显）："), encoding: .utf8) else {
+    var input = try readSecret(prompt: "\(key) 的值（不回显）：")
+    defer { input.wipe() }
+    guard let value = String(data: input, encoding: .utf8) else {
         throw NanoKeyError("密钥值必须是 UTF-8 文本")
     }
     try SopsAdapter.validate(key: key, value: value)
@@ -146,7 +152,7 @@ func setValue(_ options: inout Options) throws {
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
-    let files = try options.values("--file").map(absolute)
+    let files = try options.values("--file").map(KeyStore.standard.vaultPath)
     let only = try options.value("--only")?.split(separator: ",").map(String.init)
     let pristine = options.flag("--pristine")
     try options.finish()
@@ -154,19 +160,36 @@ func run(_ options: inout Options, command: [String]?) throws {
     if let only, only.isEmpty { throw UsageError(message: "--only 缺少键名") }
     guard let command, let program = command.first else { throw UsageError(message: "缺少「-- <命令>」") }
 
-    guard case .environment(let values) = try ask(.run(files: files, only: only)) else { throw NanoKeyError("响应异常") }
-    // Looked up with the caller's PATH, so neither --pristine nor a vault entry changes which program runs.
+    // Resolved once, before asking: the file shown in the approval window is the file that runs.
+    guard !program.isEmpty else { throw UsageError(message: "命令名不能为空") }
     let searchPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
-    if pristine {
-        for name in ProcessInfo.processInfo.environment.keys { unsetenv(name) }
+    guard let executable = ExecutableResolver.resolve(program, searchPath: searchPath) else {
+        throw LaunchError(message: "找不到可执行的命令：\(DisplayText.plain(program))", status: 127)
     }
+
+    let request = AgentRequest.run(files: files, only: only, executable: executable, pristine: pristine)
+    guard case .environment(let values) = try ask(request) else { throw NanoKeyError("响应异常") }
+    SanitizedEnvironment.apply(pristine: pristine)
     for (name, value) in values { setenv(name, value, 1) }
+    // argv[0] stays as typed: virtual environments and multi-call programs depend on it.
     var arguments: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) }
     arguments.append(nil)
-    execvP(program, searchPath, &arguments)
-    let error = errno
-    fputs("nanokey: 无法执行 \(DisplayText.plain(program))：\(String(cString: strerror(error)))\n", stderr)
-    exit(error == ENOENT ? 127 : 126)
+    execv(executable, &arguments)
+    let reason = String(cString: strerror(errno))
+    throw LaunchError(message: "无法执行 \(DisplayText.plain(executable))：\(reason)", status: 126)
+}
+
+func configure(_ options: inout Options) throws {
+    let directory = try options.value("--vault-dir")
+    guard options.flag("--clear-vault-dir") != (directory != nil) else {
+        throw UsageError(message: "config 需要 --vault-dir 或 --clear-vault-dir 之一")
+    }
+    try options.finish()
+    if let saved = try KeyStore.standard.setDefaultVaultDirectory(directory) {
+        print("默认保险库目录：\(DisplayText.plain(saved))")
+    } else {
+        print("已清除默认保险库目录")
+    }
 }
 
 func showStatus() throws {
@@ -177,6 +200,9 @@ func showStatus() throws {
     case .unlocked: print("状态：已解锁")
     }
     if let recipient = status.recipient { print("公钥：\(recipient)") }
+    if let directory = try KeyStore.standard.loadConfig().defaultVaultDir {
+        print("默认保险库目录：\(DisplayText.plain(directory))")
+    }
     print("活动会话授权：\(status.grants.count)")
     for grant in status.grants {
         let operation = grant.operation == .read ? "读取" : "写入"
@@ -196,8 +222,9 @@ func main(_ arguments: [String]) throws {
         try showStatus()
     case "init": try initialize(&options)
     case "import": try importKey(&options)
+    case "config": try configure(&options)
     case "keys":
-        let vault = try VaultFile(path: absolute(try options.required("--file")))
+        let vault = try VaultFile(path: KeyStore.standard.vaultPath(for: options.required("--file")))
         try options.finish()
         vault.keys.forEach { print(DisplayText.plain($0)) }
     case "set": try setValue(&options)
@@ -225,6 +252,9 @@ do {
 } catch let error as UsageError {
     fputs("nanokey: \(error.message)\n\n\(usage)\n", stderr)
     exit(2)
+} catch let error as LaunchError {
+    fputs("nanokey: \(error.message)\n", stderr)
+    exit(error.status)
 } catch {
     fputs("nanokey: \(error.localizedDescription)\n", stderr)
     exit(1)

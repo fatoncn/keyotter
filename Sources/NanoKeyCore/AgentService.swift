@@ -13,6 +13,7 @@ public final class AgentService: @unchecked Sendable {
     private let sops: SopsAdapter
     private let trust: @Sendable (Peer) -> Bool
     private let approvalTimeout: TimeInterval
+    private let readChain: @Sendable (pid_t) -> [ProcessNode]
     private let broker = SopsKeyBroker()
     private let writeLock = NSLock()
 
@@ -22,20 +23,32 @@ public final class AgentService: @unchecked Sendable {
     private var unlockedKey: SecretBuffer?
     private var inFlight: [ObjectIdentifier: SecretBuffer] = [:]
     private var lockGeneration = 0
+    private var pendingUnseal: UnsealCancellation?
     private var server: SocketServer?
     private var expiryTimer: DispatchSourceTimer?
 
     /// - Parameter trust: whether a connecting process is the genuine `nanokey` CLI. Without this check the
     ///   command line shown to the user would only be a claim made by whoever connected.
-    public init(
+    public convenience init(
+        store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool
+    ) {
+        self.init(
+            store: store, sealer: sealer, sops: sops, trust: trust, approvalTimeout: 120, now: monotonicNow,
+            readChain: { ProcessInspector.chain(from: $0) }
+        )
+    }
+
+    init(
         store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool,
-        approvalTimeout: TimeInterval = 120, now: @escaping () -> TimeInterval = monotonicNow
+        approvalTimeout: TimeInterval, now: @escaping () -> TimeInterval,
+        readChain: @escaping @Sendable (pid_t) -> [ProcessNode]
     ) {
         self.store = store
         self.sealer = sealer
         self.sops = sops
         self.trust = trust
         self.approvalTimeout = approvalTimeout
+        self.readChain = readChain
         policy = SessionPolicyStore(now: now)
     }
 
@@ -44,7 +57,7 @@ public final class AgentService: @unchecked Sendable {
         server = try SocketServer(path: store.socketPath) { [weak self] in self?.serve($0) }
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 15, repeating: 15)
-        timer.setEventHandler { [weak self] in self?.dropExpired() }
+        timer.setEventHandler { [weak self] in self?.refresh() }
         timer.resume()
         expiryTimer = timer
     }
@@ -77,14 +90,16 @@ public final class AgentService: @unchecked Sendable {
         onChange?()
     }
 
-    /// Drops every grant and key, cancels waiting requests and stops decryptions in progress.
+    /// Drops every grant and key, withdraws a pending Touch ID prompt, cancels waiting requests and stops decryptions in progress.
     public func lockNow() {
-        lock.withLock {
+        let unseal = lock.withLock {
             lockGeneration += 1
             policy.removeAll()
             inFlight.values.forEach { $0.wipe() }
             wipeIfIdle()
+            return pendingUnseal
         }
+        unseal?.cancel()
         broker.invalidateAll()
         approvals.cancelAll()
         onChange?()
@@ -105,7 +120,9 @@ public final class AgentService: @unchecked Sendable {
         return found
     }
 
-    private func dropExpired() {
+    /// Runs periodically: drops expired grants, and notices a master key created by the CLI.
+    func refresh() {
+        _ = try? sealedKey()
         let wasUnlocked = lock.withLock {
             policy.removeExpired()
             defer { wipeIfIdle() }
@@ -122,10 +139,13 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func sealedKey() throws -> SealedKey? {
-        try lock.withLock {
-            if sealed == nil { sealed = try store.load() }
-            return sealed
+        let (key, isNew) = try lock.withLock {
+            if let sealed { return (Optional(sealed), false) }
+            sealed = try store.load()
+            return (sealed, sealed != nil)
         }
+        if isNew { onChange?() }
+        return key
     }
 
     // MARK: Requests
@@ -159,7 +179,8 @@ public final class AgentService: @unchecked Sendable {
         case .revoke(let id):
             guard revoke(id: id) else { throw NanoKeyError("没有这条授权：\(id ?? "")") }
             return .done
-        case .run(let files, let only): return .environment(try run(files, only: only, peer: peer, fd: fd))
+        case .run(let files, let only, let executable, let pristine):
+            return .environment(try run(files, only: only, executable: executable, pristine: pristine, peer: peer, fd: fd))
         case .set(let file, let key, let value):
             try set(file, key: key, value: value, peer: peer, fd: fd)
             return .done
@@ -167,9 +188,13 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    private func run(_ files: [String], only: [String]?, peer: Peer, fd: Int32) throws -> [String: String] {
+    private func run(
+        _ files: [String], only: [String]?, executable: String, pristine: Bool, peer: Peer, fd: Int32
+    ) throws -> [String: String] {
         guard !files.isEmpty else { throw NanoKeyError("缺少 --file") }
-        let vaults = try files.map(VaultFile.init(path:))
+        // Later files win, so a repeated one keeps its last position.
+        var seen = Set<String>()
+        var vaults = Array(try files.map(VaultFile.init(path:)).reversed().filter { seen.insert($0.path).inserted }.reversed())
         let wanted = only.map(Set.init) ?? Set(vaults.flatMap(\.keys))
         if let missing = wanted.subtracting(vaults.flatMap(\.keys)).sorted().first {
             throw NanoKeyError("保险库里没有「\(missing)」")
@@ -177,11 +202,19 @@ public final class AgentService: @unchecked Sendable {
         if let invalid = wanted.first(where: { !SopsAdapter.isEnvironmentName($0) }) {
             throw NanoKeyError("「\(DisplayText.plain(invalid))」不能用作环境变量名，请用 --only 排除")
         }
+        // A vault that contributes nothing is neither shown, decrypted nor covered by the approval.
+        vaults.removeAll { wanted.isDisjoint(with: $0.keys) }
+        guard !vaults.isEmpty else { throw NanoKeyError("保险库里没有可注入的键") }
         let summaries = vaults.map { VaultSummary(path: $0.path, keys: $0.keys.filter(wanted.contains)) }
         let chain = try callerChain(peer)
-        guard let command = CommandSplit(chain[0].argv).command, !command.isEmpty else { throw NanoKeyError("缺少要执行的命令") }
+        guard let command = CommandSplit(Array(chain[0].argv.dropFirst())).command, let typed = command.first, !typed.isEmpty
+        else { throw NanoKeyError("缺少要执行的命令") }
+        guard executable.hasPrefix("/"), !executable.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+              ExecutableResolver.isExecutableFile(executable)
+        else { throw NanoKeyError("要执行的不是有效的可执行文件") }
         let request = ApprovalRequest(
-            operation: .read, vaults: summaries, command: command, cwd: chain[0].cwd,
+            operation: .read, vaults: summaries, command: [executable] + command.dropFirst(),
+            typedName: typed == executable ? nil : typed, pristine: pristine, cwd: chain[0].cwd,
             chain: chain, anchor: SessionAnchor.select(from: chain)
         )
         return try withApprovedKey(request, fd: fd) { secret in
@@ -201,7 +234,7 @@ public final class AgentService: @unchecked Sendable {
         let chain = try callerChain(peer)
         let request = ApprovalRequest(
             operation: .write, vaults: [VaultSummary(path: path, keys: [key])], command: chain[0].argv,
-            cwd: chain[0].cwd, chain: chain, anchor: SessionAnchor.select(from: chain)
+            typedName: nil, pristine: false, cwd: chain[0].cwd, chain: chain, anchor: SessionAnchor.select(from: chain)
         )
         try withApprovedKey(request, fd: fd) { secret in
             // Read again under the lock: another write may have finished while this one was waiting.
@@ -212,7 +245,7 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func callerChain(_ peer: Peer) throws -> [ProcessNode] {
-        let chain = ProcessInspector.chain(from: peer.pid)
+        let chain = readChain(peer.pid)
         guard !chain.isEmpty, peer.isCurrent else { throw NanoKeyError("无法核实调用方进程") }
         return chain
     }
@@ -228,7 +261,7 @@ public final class AgentService: @unchecked Sendable {
             shortcut: { approvedBySession(request) },
             authorize: { decision, remaining in
                 let reason = "允许 \(request.anchor?.name ?? request.chain[0].name) 使用保险库密钥"
-                let secret = try sealer.unseal(sealed, reason: reason, timeout: remaining)
+                let secret = try unseal(sealed, reason: reason, timeout: remaining, generation: generation)
                 try admit(secret, for: request, decision: decision, generation: generation)
                 return secret
             }
@@ -240,9 +273,26 @@ public final class AgentService: @unchecked Sendable {
         return try body(secret)
     }
 
+    private func unseal(
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, generation: Int
+    ) throws -> SecretBuffer {
+        let locked = NanoKeyError("请求已取消：NanoKey 被锁定")
+        let cancellation = UnsealCancellation()
+        try lock.withLock {
+            guard generation == lockGeneration else { throw locked }
+            pendingUnseal = cancellation
+        }
+        defer { lock.withLock { pendingUnseal = nil } }
+        do {
+            return try sealer.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
+        } catch {
+            throw lock.withLock { generation == lockGeneration } ? error : locked
+        }
+    }
+
     private func approvedBySession(_ request: ApprovalRequest) -> SecretBuffer? {
         // The chain may have been read minutes ago if the request was queued.
-        let chain = ProcessInspector.chain(from: request.chain[0].identity.pid)
+        let chain = readChain(request.chain[0].identity.pid)
         guard chain.first?.identity == request.chain[0].identity else { return nil }
         return lock.withLock {
             guard request.vaults.allSatisfy({ policy.allows(chain, vaultPath: $0.path, operation: request.operation) }),

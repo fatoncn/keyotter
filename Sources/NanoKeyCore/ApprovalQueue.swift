@@ -10,7 +10,11 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let id = UUID()
     public let operation: VaultOperation
     public let vaults: [VaultSummary]
+    /// For a read, the first element is the resolved file that will run, not the name that was typed.
     public let command: [String]
+    /// The typed name, when it differs from the resolved file.
+    public let typedName: String?
+    public let pristine: Bool
     public let cwd: String?
     public let chain: [ProcessNode]
     public let anchor: ProcessNode?
@@ -103,6 +107,12 @@ public final class ApprovalQueue: @unchecked Sendable {
         guard let head = entries.first, head.id == id, head.decision == nil else { return }
         head.decision = decision
         condition.broadcast()
+    }
+
+    var count: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return entries.count
     }
 
     func cancelAll() {

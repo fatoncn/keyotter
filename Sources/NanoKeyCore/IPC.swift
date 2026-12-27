@@ -3,7 +3,8 @@ import Foundation
 
 public enum AgentRequest: Codable, Sendable {
     case status
-    case run(files: [String], only: [String]?)
+    /// `executable` is the resolved file the client will execute once it gets the values.
+    case run(files: [String], only: [String]?, executable: String, pristine: Bool)
     case set(file: String, key: String, value: String)
     case revoke(id: String?)
     case lock
@@ -145,7 +146,10 @@ enum UnixSocket {
             close(fd)
             throw NanoKeyError("NanoKey 已在运行")
         }
-        guard error == ECONNREFUSED, unlink(path) == 0 else { throw NanoKeyError.posix("清理遗留 socket") }
+        guard error == ECONNREFUSED else {
+            throw NanoKeyError("检查遗留 socket 失败：\(String(cString: strerror(error)))")
+        }
+        guard unlink(path) == 0 else { throw NanoKeyError.posix("清理遗留 socket") }
     }
 
     private static func withAddress(

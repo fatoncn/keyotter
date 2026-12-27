@@ -1,3 +1,4 @@
+import CBSM
 import Darwin
 import Foundation
 
@@ -57,7 +58,8 @@ public final class SecretBuffer: @unchecked Sendable {
 }
 
 extension Data {
-    mutating func wipe() {
+    /// Zeroes the bytes in place. Only effective while no other copy of this value exists.
+    public mutating func wipe() {
         withUnsafeMutableBytes { bytes in
             if let base = bytes.baseAddress { _ = memset_s(base, bytes.count, 0, bytes.count) }
         }
@@ -71,10 +73,16 @@ public func monotonicNow() -> TimeInterval {
 }
 
 public enum DisplayText {
+    static let commandLimit = 800
+
     /// Makes an untrusted string safe to show: control, bidi and other invisible characters are
     /// spelled out, and arguments containing spaces or quotes are quoted so boundaries are clear.
+    /// Line breaks and tabs are ordinary in inline scripts, so they get a compact visible form.
     public static func argument(_ text: String) -> String {
-        let visible = plain(text)
+        let singleLine = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: " ⏎ ").replacingOccurrences(of: "\r", with: " ⏎ ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let visible = plain(singleLine)
         let needsQuotes = visible.isEmpty || visible.contains { $0 == " " || $0 == "'" || $0 == "\"" }
         return needsQuotes ? "'" + visible.replacingOccurrences(of: "'", with: "'\\''") + "'" : visible
     }
@@ -96,6 +104,95 @@ public enum DisplayText {
 
     public static func command(_ arguments: [String]) -> String {
         arguments.map(argument).joined(separator: " ")
+    }
+
+    /// Keeps both ends of an overlong command and says how much is missing in between.
+    public static func shortened(_ command: String) -> String {
+        guard command.count > commandLimit else { return command }
+        return "\(command.prefix(500)) …[已省略 \(command.count - 700) 字符]… \(command.suffix(200))"
+    }
+}
+
+/// Variables that make an interpreter, shell, loader or common tool run code chosen by whoever set
+/// them. An approved command must not inherit these from its caller.
+public enum SanitizedEnvironment {
+    /// `BASH_FUNC_` carries exported shell functions, which can replace any command in a bash script.
+    private static let prefixes = ["DYLD_", "LD_", "BASH_FUNC_"]
+    private static let names: Set<String> = [
+        "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "IFS", "PS4",
+        "PYTHONSTARTUP", "PYTHONHOME", "PYTHONPATH", "NODE_OPTIONS", "RUBYOPT", "RUBYLIB",
+        "PERL5OPT", "PERL5LIB", "PERLLIB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
+        "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS",
+        "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES"
+    ]
+
+    public static func isDangerous(_ name: String) -> Bool {
+        names.contains(name) || prefixes.contains { name.hasPrefix($0) }
+    }
+
+    /// Removes dangerous variables from this process, or every variable when `pristine`.
+    /// Reads the raw block, because Foundation may omit entries that are not valid UTF-8.
+    public static func apply(pristine: Bool) {
+        var names: [[CChar]] = []
+        var entry = _NSGetEnviron()!.pointee!
+        while let pointer = entry.pointee {
+            if let separator = strchr(pointer, Int32(UInt8(ascii: "="))) {
+                names.append(Array(UnsafeBufferPointer(start: pointer, count: separator - pointer)) + [0])
+            }
+            entry += 1
+        }
+        for name in names where pristine || isDangerous(String(cString: name)) { unsetenv(name) }
+    }
+}
+
+/// Finds the file that will really run, the way a shell would, so it can be shown and then executed as is.
+public enum ExecutableResolver {
+    /// - Returns: a canonical absolute path, or nil when nothing suitable exists.
+    public static func resolve(_ program: String, searchPath: String) -> String? {
+        if program.contains("/") { return canonical(program) }
+        // An empty PATH entry means the current directory.
+        for directory in searchPath.split(separator: ":", omittingEmptySubsequences: false) {
+            if let path = canonical((directory.isEmpty ? "." : directory) + "/" + program) { return path }
+        }
+        return nil
+    }
+
+    public static func isExecutableFile(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
+    }
+
+    private static func canonical(_ path: String) -> String? {
+        guard isExecutableFile(path), let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+}
+
+/// Reads small files without following a final symlink, blocking on a FIFO, or exceeding a size limit.
+struct RegularFile {
+    let data: Data
+    let mode: mode_t
+    private let handle: FileHandle
+
+    /// - Returns: nil when the file does not exist.
+    init?(path: String, maximumSize: Int, ownerOnly: Bool = false) throws {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw NanoKeyError.posix("打开 \(path) ") }
+        handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw NanoKeyError("不是普通文件：\(path)") }
+        guard !ownerOnly || (info.st_uid == geteuid() && info.st_mode & 0o077 == 0) else {
+            throw NanoKeyError("文件必须归当前用户所有且权限为 0600：\(path)")
+        }
+        mode = info.st_mode & 0o777
+        data = try handle.read(upToCount: maximumSize + 1) ?? Data()
+        guard data.count <= maximumSize else { throw NanoKeyError("文件超过 \(maximumSize / 1024) KiB：\(path)") }
+    }
+
+    func setMode(_ mode: mode_t) throws {
+        guard fchmod(handle.fileDescriptor, mode) == 0 else { throw NanoKeyError.posix("设置文件权限") }
     }
 }
 

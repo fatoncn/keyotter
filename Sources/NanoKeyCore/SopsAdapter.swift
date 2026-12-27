@@ -8,19 +8,18 @@ public struct VaultFile: Sendable {
     public let format: VaultFormat
     public let keys: [String]
     let data: Data
+    let mode: mode_t
 
     public init(path requested: String) throws {
         guard let resolved = realpath(requested, nil) else { throw NanoKeyError("找不到保险库：\(requested)") }
         defer { free(resolved) }
         path = String(cString: resolved)
         format = try VaultFormat(path: path)
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw NanoKeyError.posix("打开保险库") }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw NanoKeyError("保险库不是普通文件：\(path)") }
-        data = try handle.read(upToCount: Self.maximumSize + 1) ?? Data()
-        guard data.count <= Self.maximumSize else { throw NanoKeyError("保险库超过 1 MiB：\(path)") }
+        guard let file = try RegularFile(path: path, maximumSize: Self.maximumSize) else {
+            throw NanoKeyError("找不到保险库：\(requested)")
+        }
+        data = file.data
+        mode = file.mode
         keys = try SopsKeyParser.keys(in: data, format: format)
     }
 }
@@ -121,8 +120,7 @@ public struct SopsAdapter: Sendable {
     }
 
     public func recipient(for secret: SecretBuffer) throws -> String {
-        let input = try secret.withBytes { Data($0) }
-        let output = try Subprocess(try Self.locate("age-keygen"), ["-y"], environment: [:], input: input).run()
+        let output = try Subprocess(try Self.locate("age-keygen"), ["-y"], environment: [:], input: secret).run()
         let recipient = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard recipient.hasPrefix("age1"), recipient.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
         else { throw NanoKeyError("无法从恢复码推导公钥") }
@@ -150,10 +148,13 @@ public struct SopsAdapter: Sendable {
     public func createVault(at path: String, key: String, value: String, recipient: String) throws {
         try Self.validate(key: key, value: value)
         let format = try VaultFormat(path: path)
+        var plain = try JSONEncoder().encode([key: value])
+        let input = SecretBuffer(consuming: &plain)
+        defer { input.wipe() }
         let encrypted = try sops(
             ["encrypt", "--age", recipient, "--input-type", "json", "--output-type", format.rawValue,
              "--filename-override", (path as NSString).lastPathComponent],
-            input: JSONEncoder().encode([key: value])
+            input: input
         ).run()
         try Self.requireEncrypted(key, in: encrypted, format: format)
         try AtomicFile.write(encrypted, to: path, mode: 0o600, replacing: false)
@@ -162,7 +163,7 @@ public struct SopsAdapter: Sendable {
     func decrypt(_ vault: VaultFile, secret: SecretBuffer, broker: SopsKeyBroker) throws -> [String: String] {
         var output = try runWithKey(
             ["decrypt", "--input-type", vault.format.rawValue, "--output-type", "json"],
-            input: vault.data, secret: secret, broker: broker
+            input: vault.data.withUnsafeBytes { SecretBuffer($0) }, secret: secret, broker: broker
         )
         defer { output.wipe() }
         guard let object = try JSONSerialization.jsonObject(with: output) as? [String: Any],
@@ -182,20 +183,23 @@ public struct SopsAdapter: Sendable {
     /// Edits a ciphertext copy next to the vault, then renames it into place.
     func update(_ vault: VaultFile, key: String, value: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
         try Self.validate(key: key, value: value)
-        var info = stat()
-        guard stat(vault.path, &info) == 0 else { throw NanoKeyError.posix("读取保险库") }
         let copy = AtomicFile.temporarySibling(of: vault.path)
         try AtomicFile.write(vault.data, to: copy, mode: 0o600, replacing: false)
         defer { unlink(copy) }
-        let encodedValue = try JSONEncoder().encode(value)
+        var plain = try JSONEncoder().encode(value)
+        let input = SecretBuffer(consuming: &plain)
+        defer { input.wipe() }
         let type = vault.format.rawValue
         _ = try runWithKey(
             ["set", "--input-type", type, "--output-type", type, "--value-stdin", copy, "[\"\(key)\"]"],
-            input: encodedValue, secret: secret, broker: broker
+            input: input, secret: secret, broker: broker
         )
-        try Self.requireEncrypted(key, in: Data(contentsOf: URL(fileURLWithPath: copy)), format: vault.format)
+        guard let updated = try RegularFile(path: copy, maximumSize: VaultFile.maximumSize) else {
+            throw NanoKeyError("sops 没有生成结果文件")
+        }
+        try Self.requireEncrypted(key, in: updated.data, format: vault.format)
         guard try VaultFile(path: vault.path).data == vault.data else { throw NanoKeyError("保险库在写入期间被其他程序修改，请重试") }
-        guard chmod(copy, info.st_mode & 0o777) == 0 else { throw NanoKeyError.posix("设置文件权限") }
+        try updated.setMode(vault.mode)
         try AtomicFile.move(copy, to: vault.path, replacing: true)
     }
 
@@ -207,7 +211,7 @@ public struct SopsAdapter: Sendable {
     }
 
     private func runWithKey(
-        _ arguments: [String], input: Data, secret: SecretBuffer, broker: SopsKeyBroker
+        _ arguments: [String], input: SecretBuffer, secret: SecretBuffer, broker: SopsKeyBroker
     ) throws -> Data {
         let nonce = SopsKeyBroker.makeNonce()
         // sops splits this with shell quoting rules but never runs a shell.
@@ -224,7 +228,7 @@ public struct SopsAdapter: Sendable {
     /// The environment is built from scratch and HOME is empty: inherited SOPS_* variables, key files
     /// and SSH identities must not take part. `--config /dev/null` keeps a `.sops.yaml` near the vault
     /// from replacing recipients or turning encryption off.
-    private func sops(_ arguments: [String], input: Data, extraEnvironment: [String: String] = [:]) throws -> Subprocess {
+    private func sops(_ arguments: [String], input: SecretBuffer, extraEnvironment: [String: String] = [:]) throws -> Subprocess {
         var environment = ["HOME": "/var/empty", "PATH": "/usr/bin:/bin", "SOPS_DISABLE_VERSION_CHECK": "1"]
         environment.merge(extraEnvironment) { $1 }
         return Subprocess(
@@ -234,14 +238,41 @@ public struct SopsAdapter: Sendable {
     }
 }
 
-/// Runs a tool with a private environment, input over a pipe, and a hard timeout.
+/// Collects a tool's output across threads. After `discard()`, late output is wiped instead of kept.
+private final class OutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var isDiscarded = false
+
+    func store(_ output: inout Data) {
+        lock.withLock { if isDiscarded { output.wipe() } else { swap(&data, &output) } }
+    }
+
+    func take() -> Data {
+        lock.withLock {
+            var result = Data()
+            swap(&data, &result)
+            return result
+        }
+    }
+
+    func discard() {
+        lock.withLock {
+            isDiscarded = true
+            data.wipe()
+        }
+    }
+}
+
+/// Runs a tool with a private environment, input over a pipe, and a hard timeout. The input stays in its
+/// `SecretBuffer` all the way to the pipe, so whoever owns the buffer decides when it is wiped.
 struct Subprocess {
     private let path: String
     private let arguments: [String]
     private let environment: [String: String]
-    private let input: Data
+    private let input: SecretBuffer?
 
-    init(_ path: String, _ arguments: [String], environment: [String: String], input: Data = Data()) {
+    init(_ path: String, _ arguments: [String], environment: [String: String], input: SecretBuffer? = nil) {
         self.path = path
         self.arguments = arguments
         self.environment = environment
@@ -270,16 +301,19 @@ struct Subprocess {
         }
         if let around { try around(spawn) } else { _ = try spawn() }
 
-        let writer = stdin.fileHandleForWriting
+        let (writer, reader) = (stdin.fileHandleForWriting, stdout.fileHandleForReading)
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        // Without our own copy of the read end, a dead tool turns a blocked write into an error.
+        try? stdin.fileHandleForReading.close()
         DispatchQueue.global().async { [input] in
-            try? writer.write(contentsOf: input)
+            try? input?.withBytes { try Self.write($0, to: writer.fileDescriptor) }
             try? writer.close()
         }
-        nonisolated(unsafe) var output = Data()
+        let output = OutputBox()
         let drained = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            output = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
+            var data = (try? reader.readToEnd()) ?? Data()
+            output.store(&data)
             drained.signal()
         }
 
@@ -287,12 +321,23 @@ struct Subprocess {
         let deadline = DispatchTime.now() + timeout
         guard drained.wait(timeout: deadline) == .success, exited.wait(timeout: deadline) == .success else {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            output.discard()
             throw NanoKeyError("\(tool) 超过 \(Int(timeout)) 秒未完成，已终止")
         }
         guard process.terminationStatus == 0, process.terminationReason == .exit else {
-            output.wipe()
+            output.discard()
             throw NanoKeyError("\(tool) 执行失败（退出码 \(process.terminationStatus)）")
         }
-        return output
+        return output.take()
+    }
+
+    private static func write(_ bytes: UnsafeRawBufferPointer, to fd: Int32) throws {
+        var offset = 0
+        while offset < bytes.count {
+            let count = Darwin.write(fd, bytes.baseAddress! + offset, bytes.count - offset)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { throw NanoKeyError("写入子进程失败") }
+            offset += count
+        }
     }
 }
