@@ -138,6 +138,7 @@ struct ApprovalView: View {
                 if request.vaults.count > Self.visibleVaults {
                     Text("另有 \(request.vaults.count - Self.visibleVaults) 个保险库，见下方详情").font(.caption).foregroundStyle(.orange)
                 }
+                Text(verbatim: summary.keySource).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Divider()
             row("执行") {
@@ -159,7 +160,7 @@ struct ApprovalView: View {
             Text(title).font(.callout).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
             VStack(alignment: .leading, spacing: 7, content: content).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 11)
     }
 
     @ViewBuilder private func vault(_ vault: VaultSummary) -> some View {
@@ -251,6 +252,10 @@ struct ApprovalDetails: View {
                     code(DisplayText.plain(vault.path))
                     code(vault.keys.map(DisplayText.plain).joined(separator: ", "))
                 }
+            }
+            section("主密钥") {
+                code(request.keyName)
+                if let recipient = request.recipient { code(recipient) }
             }
             section("执行程序") {
                 code(DisplayText.plain(request.operation == .read ? request.command.first ?? "" : request.chain.first?.path ?? ""))

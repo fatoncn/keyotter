@@ -23,14 +23,14 @@ final class SopsKeyParserTests: XCTestCase {
             mac: m
         """
         XCTAssertEqual(try keys(yaml, .yaml), ["A", "N", "PLAIN", "EMPTY"])
-        XCTAssertEqual(try SopsKeyParser.entries(in: Data(yaml.utf8), format: .yaml).map(\.isEncrypted), [true, true, false, false])
+        XCTAssertEqual(try SopsKeyParser.contents(of: Data(yaml.utf8), format: .yaml).entries.map(\.isEncrypted), [true, true, false, false])
     }
 
     func testToleratesHarmlessVariations() throws {
         XCTAssertEqual(try keys("\u{FEFF}A: ENC[x]\nsops:\n    mac: m\n...\n", .yaml), ["A"])
         XCTAssertEqual(try keys("\u{FEFF}A=ENC[x]\n \t \n\nsops_mac=m\n", .dotenv), ["A"])
         let quoted = "A: \"ENC[x]\"\nB: 'ENC[y]'\nC: \"plain\"\nsops:\n    mac: m\n"
-        XCTAssertEqual(try SopsKeyParser.entries(in: Data(quoted.utf8), format: .yaml).map(\.isEncrypted), [true, true, false])
+        XCTAssertEqual(try SopsKeyParser.contents(of: Data(quoted.utf8), format: .yaml).entries.map(\.isEncrypted), [true, true, false])
     }
 
     func testRejectsWhatItCannotList() {
@@ -42,6 +42,102 @@ final class SopsKeyParserTests: XCTestCase {
             ("? A\n: x\nsops:\n    mac: m\n", .yaml)
         ]
         for (text, format) in bad { XCTAssertThrowsError(try keys(text, format), text) }
+    }
+
+    // MARK: Recipients
+
+    private func recipients(_ text: String, _ format: VaultFormat) throws -> [String] {
+        try SopsKeyParser.contents(of: Data(text.utf8), format: format).recipients
+    }
+
+    /// Written by sops itself, with user data that looks like metadata wherever sops leaves it readable.
+    func testRecipientsOfRealFiles() throws {
+        let sops = SopsAdapter()
+        let keys = try (0..<3).map { _ in try sops.recipient(for: sops.generateMasterKey()) }
+        let (a, b, decoy) = (keys[0], keys[1], keys[2])
+        let plain = """
+        {"recipient": "\(decoy)", "DECOY_unencrypted": "\(decoy)", "MY_sops_age__list_0__map_recipient_unencrypted": "\(decoy)",
+         "LINES_unencrypted": "x\\nsops:\\n    age:\\n        - recipient: \(decoy)\\n          enc: x\\nsops_age__list_7__map_recipient=\(decoy)"}
+        """
+        let encrypt = { (format: VaultFormat, config: String, options: [String]) in
+            try Subprocess(
+                SopsAdapter.locate("sops"),
+                ["--config", config, "encrypt"] + options + ["--input-type", "json", "--output-type", format.rawValue, "--filename-override", "x"],
+                environment: ["HOME": "/var/empty"], input: SecretBuffer(text: plain)
+            ).run()
+        }
+        var template = Array("/private/tmp/nk-XXXXXX".utf8CString)
+        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let groups = directory + "/groups.yaml"
+        try "creation_rules:\n  - key_groups:\n      - age: ['\(a)']\n      - age: ['\(b)']\n".write(toFile: groups, atomically: true, encoding: .utf8)
+        for format in [VaultFormat.yaml, .json, .dotenv] {
+            let one = try encrypt(format, "/dev/null", ["--age", a])
+            XCTAssertTrue(String(decoding: one, as: UTF8.self).contains(decoy))
+            XCTAssertEqual(try SopsKeyParser.contents(of: one, format: format).recipients, [a], format.rawValue)
+            let two = try encrypt(format, "/dev/null", ["--age", b + "," + a])
+            XCTAssertEqual(try SopsKeyParser.contents(of: two, format: format).recipients, [b, a], format.rawValue)
+            let grouped = try encrypt(format, groups, [])
+            XCTAssertTrue(String(decoding: grouped, as: UTF8.self).contains("key_groups"))
+            XCTAssertEqual(try SopsKeyParser.contents(of: grouped, format: format).recipients, [a, b], format.rawValue)
+            // Files saved with Windows line ends or a byte order mark.
+            let text = String(decoding: one, as: UTF8.self)
+            XCTAssertEqual(try recipients("\u{FEFF}" + text.replacingOccurrences(of: "\n", with: "\r\n"), format), [a], format.rawValue)
+        }
+    }
+
+    func testDotenvLinesEndAtLineFeedsOnly() throws {
+        let metadata = "sops_age__list_0__map_enc=e\nsops_age__list_0__map_recipient=age1real\nsops_mac=m\n"
+        for separator in ["\u{2028}", "\u{2029}", "\u{0B}", "\u{0C}", "\u{85}", "\r"] {
+            let forged = "A_unencrypted=x\(separator)sops_age__list_9__map_enc=e\(separator)sops_age__list_9__map_recipient=age1fake\n" + metadata
+            XCTAssertEqual(try recipients(forged, .dotenv), ["age1real"], separator.debugDescription)
+            XCTAssertEqual(try keys(forged, .dotenv), ["A_unencrypted"], separator.debugDescription)
+        }
+    }
+
+    func testDotenvRecipientsNeedTheirEnc() throws {
+        let real = "A=ENC[x]\nsops_age__list_0__map_enc=e\nsops_age__list_0__map_recipient=age1real\n"
+        XCTAssertEqual(try recipients(real + "sops_age__list_1__map_recipient=age1fake\n", .dotenv), ["age1real"])
+        XCTAssertEqual(try recipients(real + "#sops_age__list_1__map_recipient=age1fake\nMY_sops_age__list_0__map_recipient=age1fake\n", .dotenv), ["age1real"])
+        XCTAssertThrowsError(try recipients(real + "sops_age__list_0__map_recipient=age1fake\n", .dotenv), "sops refuses it as well")
+        XCTAssertEqual(try recipients("A=ENC[x]\nsops_age__list_0__map_enc = e\nsops_age__list_0__map_recipient = \"age1real\"\n", .dotenv), ["age1real"])
+        let grouped = "A=ENC[x]\nsops_key_groups__list_1__map_age__list_0__map_enc=e\nsops_key_groups__list_1__map_age__list_0__map_recipient=age1real\nsops_key_groups__list_0__map_age__list_0__map_recipient=age1fake\n"
+        XCTAssertEqual(try recipients(grouped, .dotenv), ["age1real"])
+    }
+
+    func testYAMLStringsCannotForgeMetadata() throws {
+        let metadata = "sops:\n    age:\n        - enc: |\n            ---\n            recipient: age1fake\n          recipient: age1real\n    mac: m\n"
+        let fake = "sops:\n    age:\n        - enc: x\n          recipient: age1fake"
+        for (value, name) in [
+            ("\"foo\n\(fake)\"", "double"), ("'it''s\n\(fake)'", "single"), ("\"a \\\" b\n\(fake)\\\"\nx\"", "escaped quotes"),
+            ("!!str \"foo\n\(fake)\"", "tagged"), ("|\n  sops:\n    \"open\n  x", "block"), ("foo\n  \"bar\n  baz", "plain"),
+            ("x\u{2028}\(fake.replacingOccurrences(of: "\n", with: "\u{2028}"))", "U+2028")
+        ] {
+            let text = "X_unencrypted: \(value)\nA: ENC[x]\n" + metadata
+            XCTAssertEqual(try recipients(text, .yaml), ["age1real"], name)
+            XCTAssertEqual(try keys(text, .yaml), ["X_unencrypted", "A"], name)
+        }
+        XCTAssertThrowsError(try recipients("X: \"open\n" + metadata, .yaml))
+        XCTAssertThrowsError(try recipients("A: ENC[x]\n\(fake)\n" + metadata, .yaml), "two blocks")
+    }
+
+    func testYAMLVariationsOfTheMetadata() throws {
+        let read = { (metadata: String) in try self.recipients("A: ENC[x]\n" + metadata, .yaml) }
+        XCTAssertEqual(try read("\"sops\": # note\n  age:\n  - enc: |\n      x\n    recipient: \"age1a\" # age1fake\n  # recipient: age1fake\n  - recipient: 'age1b'\n    enc: x\n"), ["age1a", "age1b"])
+        XCTAssertEqual(try read("sops:\n    age:\n        - recipient: age1fake\n        - enc: x\n          recipient: age1a\n"), ["age1a"], "needs an enc of its own")
+        XCTAssertEqual(try read("sops:\n    pgp:\n        - enc: x\n          recipient: age1fake\n    recipient: age1fake\n    age: []\n"), [])
+        XCTAssertEqual(try read("sops:\n    age:\n        - enc: x\n          recipient: age1a\n---\nB: ENC[y]\nsops:\n    age:\n        - enc: x\n          recipient: age1b\n"), ["age1a"], "sops uses the first document")
+    }
+
+    func testJSONMetadataMustBeUnambiguous() throws {
+        let age = { (name: String) in #""age":[{"enc":"e","recipient":"\#(name)"}]"# }
+        XCTAssertEqual(try recipients(#"{"A_unencrypted":"\"sops\": {","sops":{\#(age("age1real"))}}"#, .json), ["age1real"])
+        XCTAssertEqual(try recipients(#"{"sops":{"age":[{"recipient":"age1fake"}],"key_groups":[{\#(age("age1a"))},{\#(age("age1b"))}]},"A":"x"}"#, .json), ["age1a", "age1b"])
+        for text in [
+            #"{"sops":{\#(age("age1fake"))},"A":"x","sops":{\#(age("age1real"))}}"#,
+            #"{"sops":{\#(age("age1fake"))},"A":"x","\u0073ops" : {\#(age("age1real"))}}"#,
+            #"{"A":"x","sops":{\#(age("age1fake")),\#(age("age1real"))}}"#
+        ] { XCTAssertThrowsError(try recipients(text, .json), text) }
     }
 
     func testFormatFromPath() throws {

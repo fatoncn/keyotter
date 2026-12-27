@@ -249,6 +249,10 @@ public struct SessionGrant: Identifiable, Equatable, Sendable {
     public let id: String
     public let target: GrantTarget
     public let label: String
+    /// The master key this grant may use.
+    public let keyName: String
+    /// The bound directory the vault was in when it was approved.
+    public let vaultName: String?
     public let vaultPath: String
     public let operation: VaultOperation
     /// When each approved key expires. Every key keeps the time it was approved for.
@@ -268,32 +272,34 @@ public struct SessionPolicyStore {
 
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
-    /// Approving more keys for the same target, vault and operation adds them to the existing grant.
+    /// Approving more keys for the same target, master key, vault and operation adds them to the existing grant.
     /// Only the keys approved now get a new expiry; the others keep theirs.
     public mutating func add(
-        _ target: GrantTarget, label: String, vaultPath: String, operation: VaultOperation, keys: Set<String>,
-        lifetime: TimeInterval = Self.lifetime
+        _ target: GrantTarget, label: String, keyName: String, vaultName: String? = nil, vaultPath: String,
+        operation: VaultOperation, keys: Set<String>, lifetime: TimeInterval = Self.lifetime
     ) {
         removeExpired()
         let expiresAt = now() + lifetime
         let expiries = Dictionary(uniqueKeysWithValues: keys.map { ($0, expiresAt) })
         if let index = grants.firstIndex(where: {
-            $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
+            $0.keyName == keyName && $0.target == target && $0.vaultPath == vaultPath && $0.operation == operation
         }) {
             grants[index].keyExpiries.merge(expiries) { $1 }
             return
         }
         grants.append(SessionGrant(
-            id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, vaultPath: vaultPath,
-            operation: operation, keyExpiries: expiries
+            id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, keyName: keyName,
+            vaultName: vaultName, vaultPath: vaultPath, operation: operation, keyExpiries: expiries
         ))
     }
 
     /// True when the grants covering this caller together include every requested key.
     /// `caller` must come from a chain freshly read from the kernel for this very request.
-    public func allows(_ caller: CallerContext, vaultPath: String, operation: VaultOperation, keys: Set<String>) -> Bool {
+    public func allows(
+        _ caller: CallerContext, keyName: String, vaultPath: String, operation: VaultOperation, keys: Set<String>
+    ) -> Bool {
         let covering = active.filter {
-            $0.vaultPath == vaultPath && $0.operation == operation && caller.isCovered(by: $0.target)
+            $0.keyName == keyName && $0.vaultPath == vaultPath && $0.operation == operation && caller.isCovered(by: $0.target)
         }
         return !covering.isEmpty && keys.isSubset(of: covering.reduce(into: Set()) { $0.formUnion($1.allowedKeys) })
     }

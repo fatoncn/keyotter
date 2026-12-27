@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// How long an approval other than a one-time one stays valid.
@@ -37,13 +38,55 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
     }
 }
 
+/// A directory of vaults and the only master key its files may be encrypted to.
+public struct VaultBinding: Codable, Equatable, Sendable {
+    public let name: String
+    /// Canonical when it was bound.
+    public let path: String
+    public let key: String
+
+    public init(name: String, path: String, key: String) {
+        self.name = name
+        self.path = path
+        self.key = key
+    }
+
+    /// Whether an absolute path, or the directory it would be created in, lies in this directory.
+    public func contains(_ path: String) -> Bool {
+        Self.relativePath(of: KeyStore.canonicalAncestor(of: path), below: self.path) != nil
+    }
+
+    /// `path` relative to `directory`, "" for the directory itself, or nil when it lies elsewhere. `realpath` keeps
+    /// the caller's spelling on a case-insensitive volume, so this also compares the directories themselves:
+    /// `Work-Secrets/` must not pass for a place outside `work-secrets/`. `path` must be canonical, but need not exist.
+    static func relativePath(of path: String, below directory: String) -> String? {
+        let root = canonicalPath(directory) ?? directory
+        if DisplayText.isPath(path, inside: root) { return String(path.dropFirst(root == "/" ? 1 : root.count + 1)) }
+        var (target, info) = (stat(), stat())
+        guard stat(root, &target) == 0 else { return nil }
+        var parents = path.split(separator: "/").map(String.init)
+        var below: [String] = []
+        while let last = parents.popLast() {
+            let candidate = "/" + (parents + [last]).joined(separator: "/")
+            if stat(candidate, &info) == 0, info.st_dev == target.st_dev, info.st_ino == target.st_ino {
+                return below.reversed().joined(separator: "/")
+            }
+            below.append(last)
+        }
+        return nil
+    }
+}
+
 /// User preferences, kept next to the keystore. Holds no secrets.
 public struct NanoKeyConfig: Codable, Equatable, Sendable {
     /// Scopes that may be preselected without the caller asking. Wider ones always need a deliberate choice.
     public static let selectableScopes: [GrantScope] = [.once, .session]
     public static let standardScope = GrantScope.session
 
+    /// The vault directory named "default", which belongs to the master key named "default".
     public var defaultVaultDir: String?
+    /// Further vault directories. Use `allVaults` to read them together with the default one.
+    public private(set) var vaults: [VaultBinding]?
     /// Use `grantDuration` to read it.
     public var grantDurationSeconds: Int?
     /// Use `preselectedScope` to read it.
@@ -58,6 +101,8 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         defaultVaultDir = try values.decodeIfPresent(String.self, forKey: .defaultVaultDir)
+        // Unlike a preference, a lost binding could send a secret to the wrong key, so damage is an error.
+        vaults = try values.decodeIfPresent([VaultBinding].self, forKey: .vaults)
         grantDurationSeconds = (try? values.decode(Int.self, forKey: .grantDurationSeconds))
             .flatMap(GrantDuration.init(rawValue:))?.rawValue
         defaultScope = (try? values.decode(GrantScope.self, forKey: .defaultScope))
@@ -73,7 +118,56 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
         defaultScope.flatMap { Self.selectableScopes.contains($0) ? $0 : nil } ?? Self.standardScope
     }
 
+    // MARK: Vault directories
+
+    public var allVaults: [VaultBinding] {
+        let standard = defaultVaultDir.map { VaultBinding(name: KeyStore.defaultName, path: $0, key: KeyStore.defaultName) }
+        return [standard].compactMap { $0 } + (vaults ?? [])
+    }
+
+    public func vault(named name: String) throws -> VaultBinding {
+        if let vault = allVaults.first(where: { $0.name == name }) { return vault }
+        throw NanoKeyError(name == KeyStore.defaultName
+            ? "还没有设置默认保险库目录：nanokey config --vault-dir <目录>"
+            : "没有名为「\(DisplayText.plain(name))」的密钥库，可用 nanokey status 查看已绑定的密钥库")
+    }
+
+    /// The vault directory that holds `path`, which must be canonical.
+    public func vault(containing path: String) -> VaultBinding? {
+        allVaults.first { VaultBinding.relativePath(of: path, below: $0.path) != nil }
+    }
+
+    /// Never changes an existing binding: its files would suddenly belong to another key.
+    public mutating func bind(_ vault: VaultBinding) throws {
+        guard vault.name != KeyStore.defaultName else { throw NanoKeyError("「default」是默认密钥库的名称，请用 nanokey config --vault-dir <目录> 设置") }
+        if let existing = vaults?.first(where: { $0.name == vault.name }) {
+            guard existing != vault else { return }
+            throw NanoKeyError("密钥库「\(vault.name)」已绑定到 \(DisplayText.plain(existing.path))（主密钥 \(existing.key)），请先解除：nanokey config --unbind-vault \(vault.name)")
+        }
+        vaults = (vaults ?? []) + [vault]
+    }
+
+    public mutating func unbind(_ name: String) throws {
+        guard name != KeyStore.defaultName else { throw NanoKeyError("默认密钥库请用 nanokey config --clear-vault-dir 清除") }
+        _ = try vault(named: name)
+        vaults?.removeAll { $0.name == name }
+        if vaults?.isEmpty == true { vaults = nil }
+    }
+
     func validate() throws {
+        for vault in vaults ?? [] {
+            try KeyStore.validate(name: vault.name)
+            try KeyStore.validate(name: vault.key)
+        }
+        let all = allVaults
+        for (index, vault) in all.enumerated() {
+            for other in all[(index + 1)...] {
+                guard vault.name != other.name else { throw NanoKeyError("密钥库名称重复：\(vault.name)") }
+                guard VaultBinding.relativePath(of: vault.path, below: other.path) == nil,
+                      VaultBinding.relativePath(of: other.path, below: vault.path) == nil
+                else { throw NanoKeyError("密钥库「\(vault.name)」和「\(other.name)」的目录相同或互相包含，每个密钥库要有独立的目录") }
+            }
+        }
         if let grantDurationSeconds, GrantDuration(rawValue: grantDurationSeconds) == nil {
             throw NanoKeyError("免弹授权时长只能是 30 分钟、2 小时或 8 小时")
         }

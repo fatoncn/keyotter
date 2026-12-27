@@ -13,32 +13,48 @@ public enum VaultFormat: String, Sendable {
     }
 }
 
-/// Lists the top-level key names of a SOPS file without decrypting it.
+/// Reads what a SOPS file shows without decrypting it: its top-level key names and its age recipients.
 public enum SopsKeyParser {
     struct Entry: Equatable {
         let name: String
         let isEncrypted: Bool
     }
 
-    public static func keys(in data: Data, format: VaultFormat) throws -> [String] {
-        try entries(in: data, format: format).map(\.name)
+    struct Contents {
+        var entries: [Entry] = []
+        /// Public keys from the sops metadata only, never from user data. sops does not authenticate this text:
+        /// it says which key to ask for, not which key will work.
+        var recipients: [String] = []
+        fileprivate(set) var hasMetadata = false
     }
 
-    static func entries(in data: Data, format: VaultFormat) throws -> [Entry] {
-        let (entries, hasMetadata): ([Entry], Bool)
-        switch format {
-        case .json: (entries, hasMetadata) = try json(data)
-        case .yaml: (entries, hasMetadata) = try yaml(try text(data))
-        case .dotenv: (entries, hasMetadata) = try dotenv(try text(data))
-        }
-        guard hasMetadata else { throw NanoKeyError("不是 SOPS 加密文件：缺少 sops 元数据") }
-        guard Set(entries.map(\.name)).count == entries.count else { throw NanoKeyError("保险库里有重复的键名") }
-        return entries
+    public static func keys(in data: Data, format: VaultFormat) throws -> [String] {
+        try contents(of: data, format: format).entries.map(\.name)
     }
+
+    static func contents(of data: Data, format: VaultFormat) throws -> Contents {
+        let text = try text(data)
+        let contents = switch format {
+        case .json: try json(text)
+        case .yaml: try yaml(text)
+        case .dotenv: try dotenv(text)
+        }
+        guard contents.hasMetadata else { throw NanoKeyError("不是 SOPS 加密文件：缺少 sops 元数据") }
+        guard Set(contents.entries.map(\.name)).count == contents.entries.count else { throw NanoKeyError("保险库里有重复的键名") }
+        return contents
+    }
+
+    private static let duplicateMetadata = NanoKeyError("sops 元数据里有重复的字段，已拒绝")
 
     private static func text(_ data: Data) throws -> String {
-        guard let text = String(data: data, encoding: .utf8) else { throw NanoKeyError("保险库不是 UTF-8 文本") }
+        guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else { throw NanoKeyError("保险库不是 UTF-8 文本") }
         return text.hasPrefix("\u{FEFF}") ? String(text.unicodeScalars.dropFirst()) : text
+    }
+
+    /// Splits at LF only, as sops does. Swift counts U+2028, VT and others as line breaks too, so a plain-text
+    /// value could otherwise forge a line of metadata.
+    private static func lines(_ text: String) -> [String] {
+        text.utf8.split(separator: 0x0A).map { String(Substring($0.last == 0x0D ? $0.dropLast() : $0)) }
     }
 
     private static func isEncrypted(_ value: String) -> Bool {
@@ -49,56 +65,237 @@ public enum SopsKeyParser {
         NanoKeyError("只支持顶层键值，「\(DisplayText.plain(name))」是嵌套结构")
     }
 
-    private static func json(_ data: Data) throws -> ([Entry], Bool) {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func unquoted(_ value: String) -> String {
+        guard value.count >= 2, let quote = value.first, quote == "\"" || quote == "'", value.last == quote else { return value }
+        return String(value.dropFirst().dropLast())
+    }
+
+    // MARK: JSON
+
+    private static func json(_ text: String) throws -> Contents {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
             throw NanoKeyError("保险库不是有效的 JSON 对象")
         }
-        let entries = try object.keys.filter { $0 != "sops" }.sorted().map { name in
+        var contents = Contents()
+        contents.entries = try object.keys.filter { $0 != "sops" }.sorted().map { name in
             if object[name] is [String: Any] || object[name] is [Any] { throw nested(name) }
             return Entry(name: name, isEncrypted: (object[name] as? String).map(isEncrypted) ?? false)
         }
-        return (entries, object["sops"] is [String: Any])
+        guard let metadata = object["sops"] as? [String: Any] else { return contents }
+        contents.hasMetadata = true
+        try rejectDuplicateMetadata(in: Array(text.utf8))
+        let groups = [metadata] + (metadata["key_groups"] as? [[String: Any]] ?? [])
+        contents.recipients = groups.flatMap { $0["age"] as? [[String: Any]] ?? [] }.compactMap {
+            guard let enc = $0["enc"] as? String, !enc.isEmpty, let recipient = $0["recipient"] as? String, !recipient.isEmpty
+            else { return nil }
+            return recipient
+        }
+        return contents
     }
 
-    private static func dotenv(_ text: String) throws -> ([Entry], Bool) {
-        var entries: [Entry] = []
-        var hasMetadata = false
-        for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
-            if line.allSatisfy({ $0 == " " || $0 == "\t" }) { continue }
-            guard let separator = line.firstIndex(of: "=") else { throw NanoKeyError("保险库里有无法识别的行") }
+    /// `JSONSerialization` silently picks one of several equal names, not necessarily the one sops would use.
+    /// `bytes` must be valid JSON with an object at the top.
+    private static func rejectDuplicateMetadata(in bytes: [UInt8]) throws {
+        /// The names seen in each open object; nil for an array.
+        var open: [Set<String>?] = []
+        var isMetadata = false
+        var index = 0
+        while index < bytes.count {
+            switch bytes[index] {
+            case UInt8(ascii: "{"): open.append([])
+            case UInt8(ascii: "["): open.append(nil)
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): open.removeLast()
+            case UInt8(ascii: "\""):
+                let start = index
+                index += 1
+                while bytes[index] != UInt8(ascii: "\"") { index += bytes[index] == UInt8(ascii: "\\") ? 2 : 1 }
+                let next = bytes[(index + 1)...].first { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }
+                // Only a name is followed by a colon.
+                guard next == UInt8(ascii: ":"), let names = open.last ?? nil else { break }
+                // Decoded, because `"\u0073ops"` is the same name.
+                let token = Data(bytes[start...index])
+                guard let name = try JSONSerialization.jsonObject(with: token, options: .fragmentsAllowed) as? String else { break }
+                if open.count == 1 { isMetadata = name == "sops" }
+                if isMetadata, names.contains(name) { throw duplicateMetadata }
+                open[open.count - 1]?.insert(name)
+            default: break
+            }
+            index += 1
+        }
+    }
+
+    // MARK: dotenv
+
+    private static func dotenv(_ text: String) throws -> Contents {
+        var contents = Contents()
+        var metadata: [(name: String, value: String)] = []
+        for line in lines(text) where line.utf8.first != UInt8(ascii: "#") {
+            if line.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 }) { continue }
+            guard let separator = line.utf8.firstIndex(of: UInt8(ascii: "=")) else { throw NanoKeyError("保险库里有无法识别的行") }
             let name = String(line[..<separator])
-            if name.hasPrefix("sops_") {
-                hasMetadata = true
+            let value = String(line[line.utf8.index(after: separator)...])
+            if name.utf8.starts(with: "sops_".utf8) {
+                metadata.append((name.trimmingCharacters(in: .whitespaces), value.trimmingCharacters(in: .whitespaces)))
             } else {
-                entries.append(Entry(name: name, isEncrypted: isEncrypted(String(line[line.index(after: separator)...]))))
+                contents.entries.append(Entry(name: name, isEncrypted: isEncrypted(value)))
             }
         }
-        return (entries, hasMetadata)
+        contents.hasMetadata = !metadata.isEmpty
+        let values = try Dictionary(metadata.map { ($0.name, $0.value) }) { _, _ in throw duplicateMetadata }
+        let pattern = #/(sops_(?:key_groups__list_[0-9]+__map_)?age__list_[0-9]+__map_)recipient/#
+        contents.recipients = metadata.compactMap { name, value in
+            guard let match = name.wholeMatch(of: pattern), values[match.1 + "enc"]?.isEmpty == false else { return nil }
+            let recipient = unquoted(value)
+            return recipient.isEmpty ? nil : recipient
+        }
+        return contents
+    }
+
+    // MARK: YAML
+
+    /// One `key: value` of a block mapping, after `- ` when it starts a list item.
+    private struct Node {
+        /// Where the dash is, when there is one.
+        let item: Int?
+        let column: Int
+        let key: String
+        let value: String
     }
 
     /// Accepts the block-style, flat mapping that sops itself writes; everything else is an error.
-    private static func yaml(_ text: String) throws -> ([Entry], Bool) {
-        var entries: [Entry] = []
-        var hasMetadata = false
+    private static func yaml(_ text: String) throws -> Contents {
+        var contents = Contents()
+        var metadata: [Node] = []
         var openKey: String?  // a key without an inline value: whatever is indented below it is nested
-        for line in text.split(whereSeparator: \.isNewline) {
+        var isLaterDocument = false
+        var sawSops = false
+        var rest = lines(text)[...]
+        while let line = rest.popFirst() {
             let content = line.trimmingCharacters(in: .whitespaces)
-            if content.isEmpty || content.hasPrefix("#") || line == "---" || line == "..." { continue }
-            if line.first == " " || line.first == "\t" || line.hasPrefix("- ") {
-                if let openKey, openKey != "sops" { throw nested(openKey) }
+            if content.isEmpty || content.hasPrefix("#") || line == "..." { continue }
+            if line == "---" {
+                // Every document has metadata of its own, and sops decrypts with that of the first.
+                if !contents.entries.isEmpty || sawSops { isLaterDocument = true }
+                (openKey, sawSops) = (nil, false)
                 continue
             }
-            let (name, value) = try yamlPair(String(line))
-            openKey = value.isEmpty ? name : nil
+            if line.first == " " || line.first == "\t" || line.hasPrefix("- ") {
+                guard let openKey else { continue }
+                guard openKey == "sops" else { throw nested(openKey) }
+                guard let node = node(line) else { continue }
+                if !isLaterDocument { metadata.append(node) }
+                try skipContinuation(of: node.value, column: node.column, in: &rest)
+                continue
+            }
+            let (name, value) = try yamlPair(line)
+            openKey = value.isEmpty || value.hasPrefix("#") ? name : nil
             if name == "sops" {
-                guard value.isEmpty else { throw NanoKeyError("sops 元数据格式无法识别") }
-                hasMetadata = true
+                guard openKey != nil else { throw NanoKeyError("sops 元数据格式无法识别") }
+                guard !sawSops else { throw duplicateMetadata }
+                (sawSops, contents.hasMetadata) = (true, true)
                 continue
             }
             if value.hasPrefix("{") || value.hasPrefix("[") { throw nested(name) }
-            entries.append(Entry(name: name, isEncrypted: isEncrypted(value)))
+            contents.entries.append(Entry(name: name, isEncrypted: isEncrypted(value)))
+            try skipContinuation(of: value, column: 0, in: &rest)
         }
-        return (entries, hasMetadata)
+        contents.recipients = try recipients(in: metadata)
+        return contents
+    }
+
+    /// Drops the lines that belong to a value rather than to the structure. They may look like anything, and
+    /// a quoted string may even continue in the first column.
+    private static func skipContinuation(of value: String, column: Int, in rest: inout ArraySlice<String>) throws {
+        var value = Substring(value)
+        // A tag or an anchor may come before the value.
+        while value.first == "!" || value.first == "&" { value = value.drop { $0 != " " }.drop { $0 == " " } }
+        guard let first = value.first, first != "#" else { return }
+        if first == "\"" || first == "'" {
+            let quote = first == "\"" ? UInt8(ascii: "\"") : UInt8(ascii: "'")
+            var isClosed = closes(Array(value.utf8.dropFirst()), quote)
+            while !isClosed {
+                guard let line = rest.popFirst() else { throw NanoKeyError("保险库里有没有结束的引号") }
+                isClosed = closes(Array(line.utf8), quote)
+            }
+            return
+        }
+        // Block and plain scalars go on for as long as the lines are indented further than their key.
+        while let line = rest.first, line.allSatisfy({ $0 == " " }) || indentation(line) > column { rest.removeFirst() }
+    }
+
+    /// Whether a quoted string that is open at the start of `bytes` ends within them.
+    private static func closes(_ bytes: [UInt8], _ quote: UInt8) -> Bool {
+        var index = 0
+        while index < bytes.count {
+            if quote == UInt8(ascii: "\""), bytes[index] == UInt8(ascii: "\\") {
+                index += 2
+            } else if bytes[index] != quote {
+                index += 1
+            } else if quote == UInt8(ascii: "'"), index + 1 < bytes.count, bytes[index + 1] == quote {
+                index += 2  // '' stands for one quote
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func indentation(_ line: String) -> Int { line.utf8.prefix { $0 == 0x20 }.count }
+
+    /// nil for lines inside the metadata that are not needed to find the recipients.
+    private static func node(_ line: String) -> Node? {
+        var column = indentation(line)
+        var body = line.dropFirst(column)
+        var item: Int?
+        if body.hasPrefix("- ") {
+            item = column
+            let spaces = body.dropFirst().prefix { $0 == " " }.count
+            column += 1 + spaces
+            body = body.dropFirst(1 + spaces)
+        }
+        guard let (key, value) = try? yamlPair(String(body)) else { return nil }
+        return Node(item: item, column: column, key: key, value: value)
+    }
+
+    /// `age[].recipient` and `key_groups[].age[].recipient`, each only next to an `enc`.
+    private static func recipients(in metadata: [Node]) throws -> [String] {
+        struct Item {
+            var encrypted = false
+            var recipient: String?
+        }
+        var items: [Item] = []
+        /// The keys and list items around the current line; the key of an item is "-".
+        var path: [(column: Int, key: String)] = []
+        for node in metadata {
+            if let item = node.item {
+                while let last = path.last, last.column > item || (last.column == item && last.key == "-") { path.removeLast() }
+                path.append((item, "-"))
+                if ["age/-", "key_groups/-/age/-"].contains(path.map(\.key).joined(separator: "/")) { items.append(Item()) }
+            } else {
+                while let last = path.last, last.column >= node.column { path.removeLast() }
+            }
+            path.append((node.column, node.key))
+            let value = scalar(node.value)
+            switch path.map(\.key).joined(separator: "/") {
+            case "age/-/enc", "key_groups/-/age/-/enc":
+                guard !items[items.count - 1].encrypted else { throw duplicateMetadata }
+                items[items.count - 1].encrypted = !value.isEmpty
+            case "age/-/recipient", "key_groups/-/age/-/recipient":
+                guard items[items.count - 1].recipient == nil else { throw duplicateMetadata }
+                items[items.count - 1].recipient = value
+            default: break
+            }
+        }
+        return items.compactMap { $0.encrypted && $0.recipient?.isEmpty == false ? $0.recipient : nil }
+    }
+
+    /// A one-line value without its comment and quotes.
+    private static func scalar(_ value: String) -> String {
+        if let quote = value.first, quote == "\"" || quote == "'" {
+            return String(value.dropFirst().prefix { $0 != quote })
+        }
+        if value.hasPrefix("#") { return "" }
+        return value.range(of: " #").map { value[..<$0.lowerBound].trimmingCharacters(in: .whitespaces) } ?? value
     }
 
     private static func yamlPair(_ line: String) throws -> (String, String) {

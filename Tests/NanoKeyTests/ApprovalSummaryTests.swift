@@ -16,7 +16,7 @@ final class ApprovalSummaryTests: XCTestCase {
         ] + (hasHost ? [processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")] : [])
         return ApprovalRequest(
             operation: operation, vaults: vaults, tier: tier, command: command, resolvedTarget: target, chain: chain,
-            hints: hints, defaultVaultDirectory: "/Users/demo/vaults",
+            hints: hints, bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")],
             grantDuration: duration, defaultScope: defaultScope, home: home
         )
     }
@@ -34,13 +34,14 @@ final class ApprovalSummaryTests: XCTestCase {
     }
 
     func testVaultNamesCannotBeImitated() {
-        let label = { ApprovalSummary.label(forVault: $0, defaultDirectory: "/Users/demo/vaults", home: "/Users/demo") }
+        let bindings = [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")]
+        let label = { ApprovalSummary.label(forVault: $0, in: bindings, home: "/Users/demo") }
         XCTAssertEqual(label("/Users/demo/vaults/web/dev.yaml"), .init(name: "web / dev", isExternal: false))
         XCTAssertEqual(label("/Users/demo/vaults/work.env"), .init(name: "work", isExternal: false))
         XCTAssertEqual(label("/Users/demo/web/secrets.yaml"), .init(name: "~/web/secrets.yaml", isExternal: true))
         XCTAssertEqual(label("/Users/demo/vaults2/web/dev.yaml"), .init(name: "~/vaults2/web/dev.yaml", isExternal: true))
         XCTAssertEqual(label("/private/tmp/a/b/c/web/dev.yaml"), .init(name: "/private/…/web/dev.yaml", isExternal: true))
-        XCTAssertTrue(ApprovalSummary.label(forVault: "/v/dev.yaml", defaultDirectory: nil).isExternal)
+        XCTAssertTrue(ApprovalSummary.label(forVault: "/v/dev.yaml", in: []).isExternal)
     }
 
     func testCommandIsShortAndUnusualProgramsStandOut() {
@@ -144,9 +145,9 @@ final class ApprovalSummaryTests: XCTestCase {
     func testTimeLeftIsReadable() {
         let text = { (seconds: Int, isMixed: Bool) in
             AgentStatus.Grant(
-                id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, vaultPath: "/v/web/dev.yaml", operation: .read,
+                id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: "/v/web/dev.yaml", operation: .read,
                 keys: ["A"], secondsLeft: seconds, hasMixedExpiries: isMixed
-            ).summary(defaultDirectory: "/v")
+            ).summary(in: [VaultBinding(name: "default", path: "/v", key: "default")])
         }
         for (seconds, expected) in [
             (59, "剩 0 分钟"), (3599, "剩 59 分钟"), (3600, "剩 1 小时"), (3660, "剩 1 小时 1 分钟"),

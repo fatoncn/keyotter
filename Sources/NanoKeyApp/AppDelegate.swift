@@ -128,16 +128,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !status.grants.isEmpty {
             for grant in status.grants {
-                let item = add(grant.summary(defaultDirectory: config.defaultVaultDir), #selector(revokeGrant), to: menu)
+                let item = add(grant.summary(in: config.allVaults), #selector(revokeGrant), to: menu)
                 item.representedObject = grant.id
                 let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n\(keys)\nPID \(grant.ownerPID)"
+                item.toolTip = "点按撤销这一条\n\(DisplayText.plain(grant.vaultPath))\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
             }
             add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: menu)
             menu.addItem(.separator())
         }
         if isInitialized {
-            add("复制公钥（age1…）", #selector(copyRecipient), to: menu).representedObject = status.recipient
+            for key in status.keys {
+                let title = status.keys.map(\.name) == [KeyStore.defaultName] ? "复制公钥（age1…）" : "复制公钥：\(key.name)（age1…）"
+                add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
+            }
+            add("新建其他主密钥…", #selector(showGenerateNamed), to: menu)
+            add("导入其他恢复码…", #selector(showImportNamed), to: menu)
         } else {
             add("初始化新密钥…", #selector(showGenerate), to: menu)
             add("导入恢复码…", #selector(showImport), to: menu)
@@ -169,6 +174,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("选择默认密钥库目录…", #selector(chooseVaultDirectory), to: vaults)
         add("在访达中打开", #selector(revealVaultDirectory), to: vaults).isEnabled = directory != nil
         add("清除默认目录", #selector(clearVaultDirectory), to: vaults).isEnabled = directory != nil
+        if let named = config.vaults, !named.isEmpty {
+            let others = addSubmenu("其他密钥库", to: menu)
+            for vault in named {
+                let item = add("在访达中打开 \(vault.name)：\(DisplayText.path(vault.path))", #selector(revealVaultDirectory), to: others)
+                item.representedObject = vault.path
+                item.toolTip = "主密钥 \(vault.key)"
+            }
+        }
 
         let durations = addSubmenu("免弹授权时长", to: menu)
         for duration in GrantDuration.allCases {
@@ -221,10 +234,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showQuickFill() { quickFill.show() }
     @objc private func showGenerate() { setupWindow.show(.generate) }
     @objc private func showImport() { setupWindow.show(.importCode) }
+    @objc private func showGenerateNamed() { setupWindow.show(.generate, isNamed: true) }
+    @objc private func showImportNamed() { setupWindow.show(.importCode, isNamed: true) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func lockNow() { service.lockNow() }
 
-    /// The public half of the master key: anyone may see it, and it can only encrypt.
+    /// The public half of a master key: anyone may see it, and it can only encrypt.
     @objc private func copyRecipient(_ sender: NSMenuItem) {
         guard let recipient = sender.representedObject as? String else { return }
         pasteboard.clearContents()
@@ -250,10 +265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func revealVaultDirectory() {
-        guard let directory = service.config.defaultVaultDir else { return }
+    @objc private func revealVaultDirectory(_ sender: NSMenuItem) {
+        guard let directory = sender.representedObject as? String ?? service.config.defaultVaultDir else { return }
         if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directory) {
-            showError("无法打开默认密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
+            showError("无法打开密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
         }
     }
 

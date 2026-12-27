@@ -243,6 +243,11 @@ final class QuickFillModel: ObservableObject {
 
     var selectedEntry: VaultKeyEntry? { entries.indices.contains(selection) ? entries[selection] : nil }
 
+    var showsVaultNames: Bool {
+        if case .index(let index, _) = content { return index.showsVaultNames }
+        return false
+    }
+
     func moveSelection(by offset: Int) { selection = max(0, min(entries.count - 1, selection + offset)) }
 
     private func refresh() {
@@ -250,10 +255,10 @@ final class QuickFillModel: ObservableObject {
         switch content {
         case .loading: break
         case .failure(let message): hint = message
-        case .index(let index, _) where index.directory == nil:
+        case .index(let index, _) where index.vaultNames.isEmpty:
             hint = "还没有设置默认密钥库目录。\n请在 NanoKey 菜单栏的「默认密钥库」里选择。"
         case .index(let index, _) where index.entries.isEmpty:
-            hint = "默认密钥库里还没有密钥。\n可以用 nanokey set 添加。"
+            hint = "密钥库里还没有密钥。\n可以用 nanokey set 添加。"
         case .index(let index, let recent):
             if !query.allSatisfy(\.isWhitespace) {
                 entries = index.search(query)
@@ -328,7 +333,7 @@ struct QuickFillView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: DisplayText.plain(entry.keyName)).font(.system(.body, design: .monospaced).weight(.medium))
                     .foregroundStyle(isSelected ? Color.white : Color.primary)
-                Text(verbatim: Self.vaultName(entry)).font(.caption)
+                Text(verbatim: Self.vaultName(entry, showsVault: model.showsVaultNames)).font(.caption)
                     .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
             }
             .lineLimit(1).truncationMode(.middle)
@@ -343,9 +348,9 @@ struct QuickFillView: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
-    /// "webapp / dev" for `webapp/dev.yaml`.
-    static func vaultName(_ entry: VaultKeyEntry) -> String {
-        ApprovalSummary.label(forVault: "/" + entry.vaultRelativePath, defaultDirectory: "").name
+    /// "webapp / dev" for `webapp/dev.yaml`, or "work · webapp / dev" when there are several vault directories.
+    static func vaultName(_ entry: VaultKeyEntry, showsVault: Bool) -> String {
+        ApprovalSummary.name(ofVault: entry.vaultRelativePath, in: showsVault ? entry.vaultName : nil)
     }
 }
 

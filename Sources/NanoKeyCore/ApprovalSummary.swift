@@ -5,7 +5,7 @@ import Foundation
 public struct ApprovalSummary {
     public struct VaultLabel: Equatable {
         public let name: String
-        /// Not in the default vault directory, so its name must not be mistaken for a vault that is.
+        /// Not in a bound vault directory, so its name must not be mistaken for a vault that is.
         public let isExternal: Bool
     }
 
@@ -47,20 +47,36 @@ public struct ApprovalSummary {
     // MARK: What
 
     public func label(for vault: VaultSummary) -> VaultLabel {
-        Self.label(forVault: vault.path, defaultDirectory: request.defaultVaultDirectory, home: request.home)
+        Self.label(forVault: vault.path, in: request.bindings, home: request.home)
     }
 
-    /// `<default>/project/dev.yaml` becomes "project / dev"; anything elsewhere keeps its path.
-    public static func label(
-        forVault path: String, defaultDirectory: String?, home: String = userHomeDirectory()
-    ) -> VaultLabel {
-        guard let defaultDirectory, path.hasPrefix(defaultDirectory + "/") else {
-            return VaultLabel(name: DisplayText.path(path, home: home), isExternal: true)
+    /// `<default>/project/dev.yaml` becomes "project / dev", and "work · project / dev" in a directory bound as
+    /// "work"; anything elsewhere keeps its path.
+    public static func label(forVault path: String, in bindings: [VaultBinding], home: String = userHomeDirectory()) -> VaultLabel {
+        for binding in bindings {
+            guard let relative = VaultBinding.relativePath(of: path, below: binding.path) else { continue }
+            return VaultLabel(name: name(ofVault: relative, in: binding.name == KeyStore.defaultName ? nil : binding.name), isExternal: false)
         }
-        let relative = (String(path.dropFirst(defaultDirectory.count + 1)) as NSString).deletingPathExtension
-        let name = relative.split(separator: "/").joined(separator: " / ")
-        return VaultLabel(name: DisplayText.plain(name), isExternal: false)
+        return VaultLabel(name: DisplayText.path(path, home: home), isExternal: true)
     }
+
+    public static func name(ofVault relativePath: String, in vaultName: String?) -> String {
+        let parts = (relativePath as NSString).deletingPathExtension.split(separator: "/")
+        return (vaultName.map { $0 + " · " } ?? "") + DisplayText.plain(parts.joined(separator: " / "))
+    }
+
+    /// Which vault directory and master key are at stake, e.g. "密钥库 work · 主密钥 work".
+    public var keySource: String {
+        var names: [String] = []
+        for vault in request.vaults {
+            let name = vault.vaultName ?? "未绑定"
+            if !names.contains(name) { names.append(name) }
+        }
+        return "密钥库 \(names.joined(separator: "、")) · 主密钥 \(request.keyName)"
+    }
+
+    /// What the system's Touch ID prompt says.
+    public var authenticationReason: String { "允许 \(principal) 使用保险库密钥（\(keySource)）" }
 
     public var command: String {
         guard let program = request.command.first else { return "" }
@@ -127,8 +143,8 @@ public struct ApprovalSummary {
 
 /// Short texts about active grants, shared by the menu and `nanokey status`.
 extension AgentStatus.Grant {
-    public func summary(defaultDirectory: String?) -> String {
-        let vault = ApprovalSummary.label(forVault: vaultPath, defaultDirectory: defaultDirectory).name
+    public func summary(in bindings: [VaultBinding]) -> String {
+        let vault = ApprovalSummary.label(forVault: vaultPath, in: bindings).name
         let shown = keys.prefix(3).map(DisplayText.plain).joined(separator: ", ")
         let more = keys.count > 3 ? " +\(keys.count - 3)" : ""
         let action = operation == .write ? "写入 " : ""

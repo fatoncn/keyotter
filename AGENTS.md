@@ -13,6 +13,7 @@ Repository engineering constraints for **NanoKey**.
 - Never invoke `/usr/bin/security` and never read or write the login keychain.
 - Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. Decrypted values may land in two places only: the environment of the command the user approved, and, for a quick fill confirmed with Touch ID, the clipboard through `SecureClipboard`.
 - Every identity decision uses kernel-provided facts (`LOCAL_PEERTOKEN`, `libproc`, `sysctl`), never values claimed by the client.
+- The master key follows from the vault directory and the file's recipients. Never try keys out, and never fall back to the default key.
 - A session grant must never extend to a multi-session host (terminal emulator, multiplexer, IDE, agent orchestrator). Only the `project` and `host` scopes may cross sessions, only when the user confirms them in the approval window (enforced by the agent), and `host` never for a production vault.
 
 ## Public Repository Zero-Privacy Hard Rule

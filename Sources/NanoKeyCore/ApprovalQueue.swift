@@ -3,6 +3,8 @@ import Foundation
 public struct VaultSummary: Equatable, Sendable {
     public let path: String
     public let keys: [String]
+    /// The bound directory it lies in, if any.
+    public var vaultName: String?
 }
 
 /// What the user is asked to verify. Everything except `vaults` and `hints` comes from the kernel.
@@ -21,7 +23,11 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let chain: [ProcessNode]
     public let caller: CallerContext
     public let hints: RequestHints
-    public let defaultVaultDirectory: String?
+    /// The bound directories, for naming the vaults.
+    public let bindings: [VaultBinding]
+    /// The master key that opens every vault of this request.
+    public let keyName: String
+    public let recipient: String?
     /// How long the grant lasts, limited for production and fixed when the request arrives so that the user gets what the window says.
     public let grantDuration: GrantDuration
     /// Preselected when the caller does not ask for a scope.
@@ -31,8 +37,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
     init(
         operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
-        hints: RequestHints = RequestHints(), defaultVaultDirectory: String? = nil,
-        grantDuration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope,
+        hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
+        keyName: String = KeyStore.defaultName, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = NanoKeyConfig.standardScope,
         home: String = userHomeDirectory()
     ) {
         self.operation = operation
@@ -45,7 +51,9 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.chain = chain
         caller = CallerContext(chain: chain, home: home)
         self.hints = hints
-        self.defaultVaultDirectory = defaultVaultDirectory
+        self.bindings = bindings
+        self.keyName = keyName
+        self.recipient = recipient
         self.grantDuration = grantDuration.limited(for: tier)
         self.defaultScope = defaultScope
         self.home = home

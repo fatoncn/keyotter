@@ -7,6 +7,8 @@ public struct VaultFile: Sendable {
     public let path: String
     public let format: VaultFormat
     public let keys: [String]
+    /// The age public keys the file says it is encrypted to.
+    public let recipients: [String]
     /// Also considers the requested name: a link called `prod.yaml` is production wherever it leads.
     public let tier: EnvironmentTier
     let data: Data
@@ -23,7 +25,9 @@ public struct VaultFile: Sendable {
         }
         data = file.data
         mode = file.mode
-        keys = try SopsKeyParser.keys(in: data, format: format)
+        let contents = try SopsKeyParser.contents(of: data, format: format)
+        keys = contents.entries.map(\.name)
+        recipients = contents.recipients
     }
 }
 
@@ -219,7 +223,7 @@ public struct SopsAdapter: Sendable {
 
     /// Refuses to store a value that sops left in plain text, e.g. because of a vault's own encryption rules.
     private static func requireEncrypted(_ key: String, in data: Data, format: VaultFormat) throws {
-        guard try SopsKeyParser.entries(in: data, format: format).contains(.init(name: key, isEncrypted: true)) else {
+        guard try SopsKeyParser.contents(of: data, format: format).entries.contains(.init(name: key, isEncrypted: true)) else {
             throw NanoKeyError("sops 没有加密「\(key)」，已放弃写入")
         }
     }
@@ -234,9 +238,17 @@ public struct SopsAdapter: Sendable {
         environment["SOPS_AGE_KEY_CMD"] = "\(quotedHelper) --internal-sops-key \(nonce)"
         let process = try sops(arguments, input: input, extraEnvironment: environment)
         defer { broker.remove(nonce: nonce) }
-        return try process.run { spawn in
+        return try process.run(explain: Self.explain) { spawn in
             try broker.register(nonce: nonce, secret: secret, lifetime: Self.timeout, spawn: spawn)
         }
+    }
+
+    /// Recognises the one failure worth its own message. The text itself is never passed on.
+    private static func explain(status: Int32, errorText: Data) -> String? {
+        // sops wraps the sentence to the width of a terminal and draws a line in front of it.
+        let words = String(decoding: errorText, as: UTF8.self).split { $0.isWhitespace || $0 == "|" }.joined(separator: " ")
+        guard status == 128, words.contains("identity did not match any of the recipients") else { return nil }
+        return "主密钥与保险库的收件人不匹配，无法解密：文件实际加密给了另一把主密钥（文件里写的收件人可能被改过）"
     }
 
     /// The environment is built from scratch and HOME is empty: inherited SOPS_* variables, key files
@@ -293,19 +305,21 @@ struct Subprocess {
         self.input = input
     }
 
+    /// - Parameter explain: turns a failure's exit code and error text into a message. Error text can quote its
+    ///   input, so without this it is not even read, and it must not be repeated.
     func run(
-        timeout: TimeInterval = SopsAdapter.timeout, around: ((() throws -> pid_t) throws -> Void)? = nil
+        timeout: TimeInterval = SopsAdapter.timeout, explain: ((Int32, Data) -> String?)? = nil,
+        around: ((() throws -> pid_t) throws -> Void)? = nil
     ) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = environment
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        let (stdin, stdout) = (Pipe(), Pipe())
+        let (stdin, stdout, stderr) = (Pipe(), Pipe(), explain.map { _ in Pipe() })
         process.standardInput = stdin
         process.standardOutput = stdout
-        // Error text can quote its input, so it is dropped rather than forwarded.
-        process.standardError = FileHandle.nullDevice
+        process.standardError = stderr ?? FileHandle.nullDevice
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
 
@@ -323,13 +337,21 @@ struct Subprocess {
             try? input?.withBytes { try Self.write($0, to: writer.fileDescriptor) }
             try? writer.close()
         }
-        let output = OutputBox()
-        let drained = DispatchSemaphore(value: 0)
+        let (output, errors) = (OutputBox(), OutputBox())
+        let (drained, drainedErrors) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
         DispatchQueue.global().async {
             var data = (try? reader.readToEnd()) ?? Data()
             output.store(&data)
             drained.signal()
         }
+        if let errorReader = stderr?.fileHandleForReading {
+            DispatchQueue.global().async {
+                var data = (try? errorReader.readToEnd()) ?? Data()
+                errors.store(&data)
+                drainedErrors.signal()
+            }
+        }
+        defer { errors.discard() }
 
         let tool = (path as NSString).lastPathComponent
         let deadline = DispatchTime.now() + timeout
@@ -340,6 +362,11 @@ struct Subprocess {
         }
         guard process.terminationStatus == 0, process.terminationReason == .exit else {
             output.discard()
+            if let explain, drainedErrors.wait(timeout: .now() + 1) == .success {
+                var text = errors.take()
+                defer { text.wipe() }
+                if let message = explain(process.terminationStatus, text) { throw NanoKeyError(message) }
+            }
             throw NanoKeyError("\(tool) 执行失败（退出码 \(process.terminationStatus)）")
         }
         return output.take()
