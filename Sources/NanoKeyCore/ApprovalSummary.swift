@@ -132,7 +132,13 @@ extension AgentStatus.Grant {
         let shown = keys.prefix(3).map(DisplayText.plain).joined(separator: ", ")
         let more = keys.count > 3 ? " +\(keys.count - 3)" : ""
         let action = operation == .write ? "写入 " : ""
-        return "\(label) · \(action)\(vault) [\(shown)\(more)] · 剩 \(secondsLeft / 60) 分钟"
+        return "\(label) · \(action)\(vault) [\(shown)\(more)] · \(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
+    }
+
+    private var timeLeft: String {
+        let (hours, minutes) = (secondsLeft / 60).quotientAndRemainder(dividingBy: 60)
+        if hours == 0 { return "\(minutes) 分钟" }
+        return "\(hours) 小时" + (minutes == 0 ? "" : " \(minutes) 分钟")
     }
 }
 

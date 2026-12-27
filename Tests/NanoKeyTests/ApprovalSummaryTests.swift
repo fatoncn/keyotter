@@ -129,6 +129,32 @@ final class ApprovalSummaryTests: XCTestCase {
         }
     }
 
+    func testProductionGrantsLastTwoHoursAtMost() {
+        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.twoHours, .twoHours), (.eightHours, .twoHours)] {
+            let prod = request(tier: .prod, duration: preferred)
+            XCTAssertEqual(prod.grantDuration, granted)
+            XCTAssertTrue(ApprovalSummary(prod).note(for: .session).hasPrefix(granted.title + "内"))
+            XCTAssertEqual(ApprovalSummary(prod).confirmation(for: .session), "Touch ID 放行 (\(granted.shortName))")
+            for tier in [EnvironmentTier.general, .dev, .staging] {
+                XCTAssertEqual(request(tier: tier, duration: preferred).grantDuration, preferred)
+            }
+        }
+    }
+
+    func testTimeLeftIsReadable() {
+        let text = { (seconds: Int, isMixed: Bool) in
+            AgentStatus.Grant(
+                id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, vaultPath: "/v/web/dev.yaml", operation: .read,
+                keys: ["A"], secondsLeft: seconds, hasMixedExpiries: isMixed
+            ).summary(defaultDirectory: "/v")
+        }
+        for (seconds, expected) in [
+            (59, "剩 0 分钟"), (3599, "剩 59 分钟"), (3600, "剩 1 小时"), (3660, "剩 1 小时 1 分钟"),
+            (28799, "剩 7 小时 59 分钟"), (28800, "剩 8 小时")
+        ] { XCTAssertEqual(text(seconds, false), "Claude 会话 · web / dev [A] · " + expected) }
+        XCTAssertEqual(text(28800, true), "Claude 会话 · web / dev [A] · 最长剩 8 小时")
+    }
+
     func testPreferredScopeIsUsedUnlessTheCallerAsks() {
         for preferred in [GrantScope.once, .session] {
             for tier in [EnvironmentTier.general, .dev, .staging] {

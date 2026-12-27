@@ -22,7 +22,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let caller: CallerContext
     public let hints: RequestHints
     public let defaultVaultDirectory: String?
-    /// How long the grant lasts, fixed when the request arrives so that the user gets what the window says.
+    /// How long the grant lasts, limited for production and fixed when the request arrives so that the user gets what the window says.
     public let grantDuration: GrantDuration
     /// Preselected when the caller does not ask for a scope.
     public let defaultScope: GrantScope
@@ -46,7 +46,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         caller = CallerContext(chain: chain, home: home)
         self.hints = hints
         self.defaultVaultDirectory = defaultVaultDirectory
-        self.grantDuration = grantDuration
+        self.grantDuration = grantDuration.limited(for: tier)
         self.defaultScope = defaultScope
         self.home = home
     }

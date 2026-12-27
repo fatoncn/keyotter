@@ -5,6 +5,8 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
     case halfHour = 1800, twoHours = 7200, eightHours = 28800
 
     public static let standard = GrantDuration.twoHours
+    /// The longest a grant for production secrets may last, whatever the user prefers.
+    public static let productionLimit = GrantDuration.twoHours
 
     public var seconds: TimeInterval { TimeInterval(rawValue) }
 
@@ -23,6 +25,10 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         case .twoHours: "2h"
         case .eightHours: "8h"
         }
+    }
+
+    public func limited(for tier: EnvironmentTier) -> GrantDuration {
+        tier == .prod && rawValue > Self.productionLimit.rawValue ? Self.productionLimit : self
     }
 
     public init?(shortName: String) {

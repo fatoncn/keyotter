@@ -79,7 +79,8 @@ public final class AgentService: @unchecked Sendable {
             let grants = policy.active.map {
                 AgentStatus.Grant(
                     id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: $0.target.owner.pid, vaultPath: $0.vaultPath,
-                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now))
+                    operation: $0.operation, keys: $0.allowedKeys.sorted(), secondsLeft: max(0, Int($0.expiresAt - now)),
+                    hasMixedExpiries: $0.hasMixedExpiries
                 )
             }
             let state: AgentStatus.State = sealed == nil ? .uninitialized : (unlockedKey == nil ? .locked : .unlocked)

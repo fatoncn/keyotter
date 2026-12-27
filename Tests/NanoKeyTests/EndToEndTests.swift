@@ -218,6 +218,17 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         }
     }
 
+    func testProductionGrantExpiresAfterTwoHours() throws {
+        nonisolated(unsafe) var offset: TimeInterval = 0
+        try startService(deciding: .session, now: { monotonicNow() + offset })
+        let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
+        XCTAssertTrue(try cli("config", "--grant-ttl", "8h").stdout.contains("生产环境最长 2 小时"))
+        for path in [dev, prod] { XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "") }
+        XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev, prod])
+        offset = GrantDuration.twoHours.seconds
+        XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev])
+    }
+
     /// The user approved what the window said, so a change made while it is open applies to later requests only.
     func testDurationShownIsTheDurationGranted() throws {
         nonisolated(unsafe) var offset: TimeInterval = 0

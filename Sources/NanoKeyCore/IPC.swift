@@ -54,7 +54,10 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public let vaultPath: String
         public let operation: VaultOperation
         public let keys: [String]
+        /// Until the last key expires.
         public let secondsLeft: Int
+        /// Some keys expire earlier than that.
+        public var hasMixedExpiries = false
     }
     public let state: State
     public let recipient: String?

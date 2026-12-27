@@ -258,6 +258,49 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
     }
 
+    func testDamagedConfigIsNotOverwritten() throws {
+        try writeConfig("{broken")
+        let output = try cli("config", "--grant-ttl", "30m")
+        XCTAssertEqual(output.status, 1)
+        XCTAssertTrue(output.stderr.contains(directory + "/config.json"), output.stderr)
+        XCTAssertEqual(try String(contentsOfFile: directory + "/config.json", encoding: .utf8), "{broken")
+    }
+
+    /// Two writers, one preference each: whatever one has just saved must survive the other.
+    func testConcurrentChangesDoNotUndoEachOther() throws {
+        let store = KeyStore(directory: directory)
+        let lost = Recorder<String>()
+        DispatchQueue.concurrentPerform(iterations: 2) { writer in
+            for round in 0..<40 {
+                let duration = GrantDuration.allCases[round % 3].rawValue
+                let scope = NanoKeyConfig.selectableScopes[round % 2]
+                do {
+                    try store.updateConfig { if writer == 0 { $0.grantDurationSeconds = duration } else { $0.defaultScope = scope } }
+                    let saved = try store.loadConfig()
+                    if writer == 0 ? saved.grantDurationSeconds != duration : saved.defaultScope != scope { lost.append("\(writer)/\(round)") }
+                } catch { lost.append("\(error)") }
+            }
+        }
+        XCTAssertEqual(lost.values, [])
+        let mode = try FileManager.default.attributesOfItem(atPath: directory + "/.config.lock")[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+    }
+
+    func testAnotherProcessHoldingTheConfigIsReported() throws {
+        let lock = open(directory + "/.config.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertEqual(flock(lock, LOCK_EX), 0)
+        let blocked = try cli("config", "--grant-ttl", "30m")
+        XCTAssertEqual(blocked.status, 1)
+        XCTAssertTrue(blocked.stderr.contains("正在被其他程序修改"), blocked.stderr)
+        close(lock)
+        XCTAssertEqual(try cli("config", "--grant-ttl", "30m").status, 0)
+
+        XCTAssertEqual(unlink(directory + "/.config.lock"), 0)
+        XCTAssertEqual(symlink(directory + "/elsewhere", directory + "/.config.lock"), 0)
+        XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 1, "a link is not followed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/elsewhere"))
+    }
+
     func testPreferencesCombineAndShowInStatus() throws {
         let store = KeyStore(directory: directory)
         let service = AgentService(store: store, sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in true })

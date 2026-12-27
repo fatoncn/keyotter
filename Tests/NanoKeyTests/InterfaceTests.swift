@@ -129,7 +129,8 @@ final class MenuTests: XCTestCase {
 
     func testCheckmarks() throws {
         fill()
-        XCTAssertEqual(titles(try submenu("免弹授权时长")), ["30 分钟", "2 小时（默认）", "8 小时"])
+        XCTAssertEqual(titles(try submenu("免弹授权时长")), ["30 分钟", "2 小时（默认）", "8 小时", "生产环境最长 2 小时"])
+        XCTAssertFalse(try item("生产环境", in: submenu("免弹授权时长")).isEnabled)
         XCTAssertEqual(checked(try submenu("免弹授权时长")), ["2 小时（默认）"])
         XCTAssertEqual(titles(try submenu("默认预选范围")), ["仅本次", "当前会话（默认）", "生产环境始终预选仅本次"])
         XCTAssertEqual(checked(try submenu("默认预选范围")), ["当前会话（默认）"])

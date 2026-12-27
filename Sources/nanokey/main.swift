@@ -33,7 +33,7 @@ AI agent 调用规范（你组装请求，人只把关）：
      project  同一项目的多个会话都要用
      host     整个应用的所有会话都要用，极少需要
    授权时长和默认预选范围是用户的偏好，见 nanokey status，不要代为修改。
-   生产环境总是预选 once，且不能选 host。--reason 最长 120 字符，不要写入秘密。
+   生产环境总是预选 once，不能选 host，最长 2 小时。--reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
 5. 等人把关。没有可用授权时，run 和更新已有保险库的 set 会弹窗，等用户用 Touch ID 确认，最长 120 秒；
    调用超时至少留 130 秒，另加命令自身的耗时。
@@ -245,6 +245,12 @@ func run(_ options: inout Options, command: [String]?) throws {
     throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
 }
 
+/// Says so when production grants are shorter than the preference.
+func productionNote(_ config: NanoKeyConfig) -> String {
+    let limit = config.grantDuration.limited(for: .prod)
+    return limit == config.grantDuration ? "" : "；生产环境最长 \(limit.title)"
+}
+
 func configure(_ options: inout Options) throws {
     let directory = try options.value("--vault-dir")
     let duration = try options.value("--grant-ttl").map { name in
@@ -275,7 +281,7 @@ func configure(_ options: inout Options) throws {
     }
     if directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
     if clearsDirectory { print("已清除默认保险库目录") }
-    if duration != nil { print("免弹授权时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变") }
+    if duration != nil { print("免弹授权时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(productionNote(saved))") }
     if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，生产环境仍预选仅本次") }
 }
 
@@ -285,7 +291,7 @@ func showStatus() throws {
     print("状态：\(status.headline)")
     if let recipient = status.recipient { print("公钥：\(recipient)") }
     if let directory = config.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(directory))") }
-    print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")")
+    print("免弹授权时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(productionNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
         print("  \(grant.id)  \(grant.summary(defaultDirectory: config.defaultVaultDir)) · PID \(grant.ownerPID)")

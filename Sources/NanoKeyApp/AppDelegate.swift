@@ -142,6 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.tag = duration.rawValue
             item.state = duration == config.grantDuration ? .on : .off
         }
+        durations.addItem(.separator())
+        addNote("生产环境最长 \(GrantDuration.productionLimit.title)", to: durations)
 
         let scopes = addSubmenu("默认预选范围", to: menu)
         for scope in NanoKeyConfig.selectableScopes {
