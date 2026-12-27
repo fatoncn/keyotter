@@ -94,6 +94,19 @@ Then create the link from step 3 above. To upgrade, quit the app, delete the old
    nanokey run -p webapp -e dev --reason 'integration tests' -- pnpm test:integration
    ```
 
+### Preferences
+
+All of them are in the menu bar menu. Changes apply to new requests at once and leave existing grants alone.
+
+| Setting | Choices | Command line |
+| --- | --- | --- |
+| 默认密钥库 (default vault directory) | Choose, show in Finder, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
+| 免弹授权时长 (grant duration) | 30 minutes, 2 hours (default), 8 hours | `nanokey config --grant-ttl <30m\|2h\|8h>` |
+| 默认预选范围 (preselected scope) | Once, session (default) | `nanokey config --default-scope <once\|session>` |
+| 登录时自动启动 (start at login) | On, off | — |
+
+The menu can also copy the public key, which is not a secret and needs no Touch ID.
+
 ## Best Practices
 
 ### 1. One private Git repository, layered by project and environment
@@ -140,9 +153,9 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 | Scope | Good for | Lasts | Who can use the approved variables |
 | --- | --- | --- | --- |
 | `once` | Deployments, migrations, anything in production | This command | Only this command |
-| `session` | One agent session running tests repeatedly | 2 hours | Any command in that session |
-| `project` | Several agents or tabs on one project | 2 hours | Any process of the same application working inside the project |
-| `host` | Rarely needed; you trust every session in the application | 2 hours | Every session in that terminal, editor or orchestrator |
+| `session` | One agent session running tests repeatedly | 2 hours by default | Any command in that session |
+| `project` | Several agents or tabs on one project | 2 hours by default | Any process of the same application working inside the project |
+| `host` | Rarely needed; you trust every session in the application | 2 hours by default | Every session in that terminal, editor or orchestrator |
 
 - Grants cover only the approved variables. Other variables and writes need their own approval.
 - **Production** vaults (named `prod` or `production`) always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
@@ -179,6 +192,7 @@ nanokey run -p webapp -e dev -- <command>       # inject and run
 nanokey revoke --all                            # or --id <grant>
 nanokey lock                                    # revoke everything and wipe the key
 nanokey config --vault-dir ~/vaults             # or --clear-vault-dir
+nanokey config --grant-ttl 30m --default-scope once
 ```
 
 - **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
@@ -208,7 +222,7 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 No telemetry, analytics or crash reporting, and NanoKey itself makes no network requests. Local data lives in `~/Library/Application Support/NanoKey/`.
 
-**Confirm that your recovery code is backed up offline before uninstalling.** Without it, deleting `keystore.json` makes every vault unreadable for good. Quit NanoKey from the menu bar, then run:
+**Confirm that your recovery code is backed up offline before uninstalling.** Without it, deleting `keystore.json` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off in the menu first. Quit NanoKey, then run:
 
 ```sh
 rm -rf /Applications/NanoKey.app
