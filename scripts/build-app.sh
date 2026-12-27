@@ -89,7 +89,8 @@ codesign --verify --deep --strict "$app"
 for binary in "$agent" "$cli"; do
     for arch in $(lipo -archs "$binary"); do
         details="$(codesign -dv --entitlements - -a "$arch" "$binary" 2>&1)"
-        if [[ "$details" != *runtime* || "$details" == *get-task-allow* ]]; then
+        # Only the flags count: the output also contains the path, which may include "runtime".
+        if ! grep -Eq '^CodeDirectory .*flags=.*\([^)]*runtime' <<<"$details" || [[ "$details" == *get-task-allow* ]]; then
             echo "Unexpected signature on $binary ($arch)" >&2
             exit 1
         fi

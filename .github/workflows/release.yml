@@ -79,7 +79,8 @@ jobs:
             '
             for ARCH in arm64 x86_64; do
               DETAILS="$(codesign -dv --entitlements - -a "$ARCH" "$BINARY" 2>&1)"
-              if [[ "$DETAILS" != *runtime* || "$DETAILS" == *get-task-allow* ]]; then
+              # Only the flags count: the output also contains the path, which may include "runtime".
+              if ! grep -Eq '^CodeDirectory .*flags=.*\([^)]*runtime' <<<"$DETAILS" || [[ "$DETAILS" == *get-task-allow* ]]; then
                 echo "Unexpected signature (${ARCH}):" >&2
                 echo "$DETAILS" >&2
                 exit 1
