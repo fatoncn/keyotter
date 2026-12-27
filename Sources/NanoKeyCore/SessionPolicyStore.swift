@@ -58,7 +58,7 @@ public enum SessionAnchor {
     static func isAgent(_ node: ProcessNode) -> Bool { agentName(of: node) != nil }
 
     private static func agentName(of node: ProcessNode) -> String? {
-        ([node.name] + node.argv.prefix(1) + [interpretedProgram(node)].compactMap { $0 }).lazy.map {
+        [node.name, node.argv.first, interpretedProgram(node)].compactMap { $0 }.lazy.map {
             var name = ($0 as NSString).lastPathComponent.lowercased()
             for suffix in [".js", ".mjs", ".cjs"] where name.hasSuffix(suffix) { name.removeLast(suffix.count) }
             return name
