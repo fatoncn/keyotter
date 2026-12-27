@@ -4,6 +4,18 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2026-12-27
+
+只有一个密钥库和一把主密钥时，用法不变。
+
+### 变更
+
+- **`nanokey set` 必须说明写到哪里**：有多个密钥库或多把主密钥时，不再按当前目录或默认密钥库推断，避免把工作密钥误写进个人仓库。
+  - 用 `-v <密钥库>` 指定，存进默认库也要写 `-v default`；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。
+  - 漏写时以退出码 1 报错并列出可选的密钥库，不写文件，也不弹窗。省略了 `-v` 的脚本需要补上。
+  - `run`、`keys`、`list`、`recipient` 仍可省略 `-v`。
+- 有多个密钥库时，即使只有一把主密钥，在密钥库之外新建文件也必须用 `--key` 指定主密钥。
+
 ## [0.4.0] - 2026-12-27
 
 升级时请同时替换 App 和命令行工具，并重启 App。原有的主密钥、默认密钥库、偏好设置和最近记录原样可用，无需迁移：原来的主密钥就叫 `default`。
@@ -100,6 +112,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.4.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.2.0

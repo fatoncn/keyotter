@@ -22,6 +22,7 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退。
 
 AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
@@ -44,6 +45,7 @@ AI agent 调用规范（你组装请求，人只把关）：
 6. 被拒就停。退出码 1 且 stderr 以「nanokey: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
    严禁自动重试、反复弹窗。
 7. 写入秘密走管道，不放进命令行参数：printf '%s' "$VAL" | nanokey set -p myapp -e dev <键名>
+   多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认库也要写 -v default；不确定写到哪个库就先问用户。
 
 退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
         127 找不到命令。run 开始执行后，透传目标命令自己的退出码。
@@ -86,21 +88,30 @@ struct Options {
 
     /// The vault named by `-p <project> -e <environment>`, if given.
     mutating func projectVault(in directory: VaultBinding?) throws -> String? {
+        try project().map { try KeyStore.standard.vaultPath(project: $0.name, environment: $0.environment, in: directory) }
+    }
+
+    private mutating func project() throws -> (name: String, environment: String)? {
         switch (try value("--project", short: "-p"), try value("--env", short: "-e")) {
         case (nil, nil): return nil
-        case (let project?, let environment?):
-            return try KeyStore.standard.vaultPath(project: project, environment: environment, in: directory)
+        case (let project?, let environment?): return (project, environment)
         default: throw UsageError(message: "-p <项目> 和 -e <环境> 需要同时给出")
         }
     }
 
-    /// Exactly one vault: `--file`, or project and environment.
-    mutating func vault() throws -> (path: String, isProject: Bool) {
+    /// Exactly one vault: `--file`, or project and environment. Reading may fall back to the vault directory around
+    /// the working directory or the default one; writing may not, as soon as there is more than one place to write to.
+    mutating func vault(forWriting: Bool = false) throws -> (path: String, isProject: Bool) {
         let directory = try directory()
-        let (file, project) = (try value("--file"), try projectVault(in: directory.vault))
-        if let file, project == nil { return (try Self.path(for: file, in: directory), false) }
-        guard let project, file == nil else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
-        return (project, true)
+        let (file, project) = (try value("--file"), try project())
+        guard (file == nil) != (project == nil) else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
+        if forWriting, !directory.isExplicit, file.map(KeyStore.isFileSystemPath) != true {
+            try KeyStore.standard.requireOnlyOneDestination()
+        }
+        if let project {
+            return (try KeyStore.standard.vaultPath(project: project.name, environment: project.environment, in: directory.vault), true)
+        }
+        return (try Self.path(for: file ?? "", in: directory), false)
     }
 
     /// Resolves `--file`. A full path needs no `-v`, but must not contradict it.
@@ -233,7 +244,7 @@ func showRecipient(_ options: inout Options) throws {
 }
 
 func setValue(_ options: inout Options) throws {
-    let (file, isProject) = try options.vault()
+    let (file, isProject) = try options.vault(forWriting: true)
     let hints = try options.hints()
     let requested = try options.value("--key")
     let key = try options.positional("键名")

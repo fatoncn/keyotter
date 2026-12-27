@@ -187,7 +187,8 @@ nanokey list --all                 # default:webapp/dev.yaml、work:api/dev.yaml
 nanokey recipient --key work       # 公钥，发给同事用来加密文件
 ```
 
-- 在 `~/work-secrets` 里执行命令时可以省略 `-v work`；在其他目录不写 `-v` 时，使用默认密钥库。
+- **写入必须说明写到哪里**：有多个密钥库或多把主密钥时，`set` 必须带 `-v <密钥库>`，存进默认库也要写 `-v default`；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。漏写会报错并列出可选的密钥库，不会写入任何文件。
+- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。
 - 每个密钥库只用自己的主密钥：在 `~/work-secrets` 里新建的文件一定加密给 `work`，混进来的个人文件会被拒绝。
 - 一次 `run` 只能用一把主密钥。批准一边的授权，不会放行另一边。
 - 已经克隆好的仓库，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
@@ -208,7 +209,7 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 - 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
 - 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
 - 退出码 1 且 stderr 以 `nanokey: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
-- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`
+- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`；有多个密钥库时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
 ```
 
 ### 4. 四档授权范围怎么选
@@ -259,7 +260,7 @@ unset SOPS_AGE_KEY
 | `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
 | `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
 | `nanokey keys -p webapp -e dev` | 列出变量名，不解密 | 否 |
-| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建 | 更新已有文件时 |
+| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。多个密钥库时必须加 `-v <密钥库>` | 更新已有文件时 |
 | `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时 |
 | `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
 | `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
@@ -272,7 +273,7 @@ unset SOPS_AGE_KEY
 
 | 选项 | 说明 |
 | --- | --- |
-| `-v <密钥库>` | 在这个密钥库里找，`list`、`keys`、`set` 也支持。不写时用当前目录所在的密钥库，否则用默认的 |
+| `-v <密钥库>` | 在这个密钥库里找，`list`、`keys`、`set` 也支持。不写时用当前目录所在的密钥库，否则用默认的；多个密钥库或多把主密钥时，`set` 不能省略 |
 | `-p <项目> -e <环境>` | 密钥库目录里的 `<项目>/<环境>.yaml`，没有时依次找 `.yml`、`.json`、`.env`。与 `--file` 同用时排在最后，同名变量以它为准 |
 | `--file <保险库>` | 可重复。在密钥库目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有密钥库时，按普通路径处理 |
 | `--only K1,K2` | 只取这几个变量 |

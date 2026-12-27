@@ -406,10 +406,10 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
 
     func testEachDirectoryUsesItsOwnKey() throws {
         try startService(deciding: .once)
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "ONE", input: "mine").stderr, "")
+        XCTAssertEqual(try cli("set", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "mine").stderr, "")
         XCTAssertEqual(try cli("set", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "theirs").stderr, "")
         XCTAssertEqual(try cli("set", "--file", work + "/full.json", "ONE", input: "full").stderr, "")
-        XCTAssertEqual(try cli("set", "-p", "cwd", "-e", "dev", "ONE", input: "cwd", in: work).stderr, "")
+        XCTAssertEqual(try cli("set", "-v", "work", "-p", "cwd", "-e", "dev", "ONE", input: "cwd").stderr, "")
         XCTAssertEqual(try cli("set", "--file", "./here.env", "ONE", input: "here", in: work + "/web").stderr, "")
         XCTAssertEqual(try recipients(personal + "/web/dev.yaml"), [defaultKey])
         for name in ["web/dev.yaml", "full.json", "cwd/dev.yaml", "web/here.env"] { XCTAssertEqual(try recipients(work + "/" + name), [workKey], name) }
@@ -455,6 +455,95 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
 
         XCTAssertEqual(try cli("set", "--file", directory + "/new.yaml", "--key", "work", "ONE", input: "x").stderr, "")
         XCTAssertEqual(try recipients(directory + "/new.yaml"), [workKey])
+    }
+
+    /// With a choice to make, neither the working directory nor the default one makes it for a write.
+    func testSetHasToSayWhereItWrites() throws {
+        try startService(deciding: .once)
+        try createVault(personal + "/web/dev.yaml", for: defaultKey)
+        try createVault(work + "/web/dev.yaml", for: workKey)
+        let snapshot = {
+            try self.store.listVaults(in: self.store.selectedVault("default")).map { try Data(contentsOf: URL(fileURLWithPath: self.personal + "/" + $0)) }
+                + self.store.listVaults(in: self.store.selectedVault("work")).map { try Data(contentsOf: URL(fileURLWithPath: self.work + "/" + $0)) }
+        }
+        let before = try snapshot()
+        for place in [directory, personal, work, work + "/web"] {
+            for target in [
+                ["-p", "web", "-e", "dev"], ["-p", "api", "-e", "dev"], ["--file", "web/dev.yaml"], ["--file", "api/dev.yaml"],
+                ["--file", "new.yaml"], ["--file", ".hidden.yaml"], ["-p", "web", "-e", "dev", "--key", "work"]
+            ] {
+                let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: "x", directory: place)()
+                XCTAssertEqual(output.status, 1, "\(target) in \(place)")
+                XCTAssertTrue(output.stderr.contains("set 必须用 -v <密钥库>") && output.stderr.hasSuffix("可选的密钥库：default、work\n"), output.stderr)
+            }
+        }
+        XCTAssertEqual(try cli("set", "--file", "a.yaml", "-p", "web", "-e", "dev", "ONE").status, 2, "still a mistake in the arguments")
+        XCTAssertEqual(try snapshot(), before)
+        for path in [personal, work] {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: path), ["web"], "nothing is created, not even a directory")
+        }
+        XCTAssertEqual(presented.values.count, 0)
+
+        // Said clearly, for new files and existing ones.
+        try makeDirectory(work + "/full")
+        for value in ["new", "changed"] {
+            for (target, place) in [
+                (["-v", "default", "-p", "api", "-e", "dev"], work), (["-v", "work", "-p", "api", "-e", "dev"], personal),
+                (["-v", "work", "--file", "llm.yaml"], personal), (["--file", work + "/full/dev.yaml"], personal),
+                (["--file", "./dot.yaml"], work), (["--file", "../up.yaml"], work + "/web")
+            ] {
+                let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: value, directory: place)()
+                XCTAssertEqual(output.stderr, "", "\(target)")
+            }
+        }
+        XCTAssertEqual(try recipients(personal + "/api/dev.yaml"), [defaultKey])
+        for name in ["api/dev.yaml", "llm.yaml", "full/dev.yaml", "dot.yaml", "up.yaml"] {
+            XCTAssertEqual(try recipients(work + "/" + name), [workKey], name)
+        }
+        XCTAssertEqual(presented.values.count, 6, "one approval for each update")
+
+        // Reading still finds its way.
+        XCTAssertEqual(try read("-p", "api", "-e", "dev").stdout, "changed\n")
+        XCTAssertEqual(sealer.recipients.values.last, defaultKey)
+        XCTAssertEqual(try cli("run", "-p", "api", "-e", "dev", "--", "/usr/bin/printenv", "ONE", in: work).stdout, "changed\n")
+        XCTAssertEqual(sealer.recipients.values.last, workKey)
+        XCTAssertEqual(try cli("keys", "-p", "api", "-e", "dev").stdout, "ONE\n")
+        XCTAssertEqual(try cli("list").stdout, "api/dev.yaml\nweb/dev.yaml\n")
+        XCTAssertTrue(try cli("list", in: work).stdout.contains("llm.yaml\n"))
+    }
+
+    /// Either one alone is a choice: a second key without a directory yet, or a second directory for the same key.
+    func testSetHasToSayWhereItWritesWithOneDirectoryOrOneKey() throws {
+        try addKey("default", vaultDirectory: personal)
+        try addKey("work")
+        let unbound = try cli("set", "-p", "web", "-e", "dev", "ONE", input: "x")
+        XCTAssertEqual(unbound.status, 1)
+        XCTAssertTrue(unbound.stderr.contains("可选的密钥库：default；主密钥 work 还没有绑定密钥库"), unbound.stderr)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: personal), [])
+        XCTAssertEqual(try cli("set", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "x").stderr, "")
+
+        // Not even a directory to fall back to.
+        try store.updateConfig { $0.defaultVaultDir = nil }
+        for target in [["-p", "web", "-e", "dev"], ["--file", "new.yaml", "--key", "work"]] {
+            let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: "x", directory: personal)()
+            XCTAssertEqual(output.status, 1)
+            XCTAssertTrue(output.stderr.contains("可选的密钥库：无；主密钥 default、work 还没有绑定"), output.stderr)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/new.yaml"))
+
+        try FileManager.default.removeItem(atPath: store.path(ofKey: "work"))
+        try makeDirectory(directory + "/more")
+        try store.updateConfig {
+            $0.defaultVaultDir = self.personal
+            try $0.bind(self.store.binding(name: "more", directory: self.directory + "/more", key: "default"))
+        }
+        let shared = try cli("set", "-p", "api", "-e", "dev", "ONE", input: "x")
+        XCTAssertEqual(shared.status, 1)
+        XCTAssertTrue(shared.stderr.hasSuffix("可选的密钥库：default、more\n"), shared.stderr)
+        let outside = directory + "/outside.yaml"
+        XCTAssertTrue(try cli("set", "--file", outside, "ONE", input: "x").stderr.contains("--key <名称>"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside))
+        XCTAssertEqual(try cli("set", "--file", outside, "--key", "default", "ONE", input: "x").stderr, "")
     }
 
     func testGrantsAndUnlockedKeysAreSeparate() throws {

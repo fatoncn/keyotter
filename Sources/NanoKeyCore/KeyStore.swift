@@ -144,7 +144,8 @@ public struct KeyStore: Sendable {
     public func key(toCreate path: String, requested: String?) throws -> MasterKey {
         // The directory of a new project does not exist yet.
         let parent = Self.canonicalAncestor(of: (path as NSString).deletingLastPathComponent)
-        if let binding = try loadConfig().vault(containing: parent) {
+        let config = try loadConfig()
+        if let binding = config.vault(containing: parent) {
             guard requested == nil || requested == binding.key else {
                 throw NanoKeyError("密钥库「\(binding.name)」只能使用主密钥「\(binding.key)」，不能用 --key \(DisplayText.plain(requested ?? ""))")
             }
@@ -153,7 +154,7 @@ public struct KeyStore: Sendable {
         if let requested { return try key(named: requested) }
         let keys = try loadKeys()
         guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，请先初始化") }
-        guard keys.map(\.name) == [Self.defaultName] else {
+        guard keys.map(\.name) == [Self.defaultName], config.allVaults.count <= 1 else {
             throw NanoKeyError("本机主密钥有 \(keys.map(\.name).joined(separator: "、"))，而目标不在任何已绑定的密钥库里：请用 --key <名称> 指定主密钥，或用 -v <密钥库> 写入对应的密钥库")
         }
         return keys[0]
@@ -272,11 +273,28 @@ public struct KeyStore: Sendable {
         return canonicalPath(".").flatMap(config.vault(containing:)) ?? config.allVaults.first { $0.name == Self.defaultName }
     }
 
+    /// Refuses a write that does not say where it goes, as soon as there is more than one vault directory or master
+    /// key: a guess could put a secret into the wrong repository. An unreadable key is an error, not one key less.
+    public func requireOnlyOneDestination() throws {
+        let (vaults, keys) = (try loadConfig().allVaults, try loadKeys().map(\.name))
+        guard vaults.count > 1 || keys.count > 1 else { return }
+        let names = vaults.isEmpty ? "无" : vaults.map(\.name).joined(separator: "、")
+        // Otherwise the vaults on offer would look like the only choice.
+        let unbound = keys.filter { key in !vaults.contains { $0.key == key } }
+        let note = unbound.isEmpty ? "" : "；主密钥 \(unbound.joined(separator: "、")) 还没有绑定密钥库，可用 nanokey config --bind-vault 绑定"
+        throw NanoKeyError("本机有多个密钥库或多把主密钥，set 必须用 -v <密钥库> 指明写到哪里，或用 /、~/、./、../ 开头的 --file 路径。可选的密钥库：\(names)\(note)")
+    }
+
+    /// Whether `--file` names a place in the file system, rather than one inside a vault directory.
+    public static func isFileSystemPath(_ argument: String) -> Bool {
+        ["/", "~/", "./", "../"].contains(where: argument.hasPrefix)
+    }
+
     /// Resolves `--file`. With a vault directory, everything except `/…`, `./…`, `../…` and `~/…`
     /// belongs to it and must stay inside; otherwise the path is relative to the current directory as usual.
     public func vaultPath(for argument: String, in vault: VaultBinding?) throws -> String {
         if argument.hasPrefix("~/") { return userHomeDirectory() + argument.dropFirst() }
-        if !["/", "./", "../"].contains(where: argument.hasPrefix), let vault { return try Self.path(argument, inside: vault) }
+        if !Self.isFileSystemPath(argument), let vault { return try Self.path(argument, inside: vault) }
         return URL(fileURLWithPath: argument).path
     }
 
