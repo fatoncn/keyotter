@@ -223,6 +223,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         _ = try cli("run", "--file", path, "--", "/usr/bin/true")
         XCTAssertEqual(presented.values.last?.command, ["/usr/bin/true"])
         XCTAssertNil(presented.values.last?.typedName)
+        XCTAssertNil(presented.values.last?.resolvedTarget)
 
         let asked = presented.values.count
         XCTAssertEqual(try cli("run", "--file", path, "--", "no-such-program").status, 127)
@@ -234,6 +235,51 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(symlink("/bin/sh", evil + "/multicall"), 0)
         let named = try cli("run", "--file", path, "--", evil + "/multicall", "-c", "echo $0")
         XCTAssertEqual(named.stdout, evil + "/multicall\n", named.stderr)
+        XCTAssertEqual(presented.values.last?.command.first, evil + "/multicall")
+        XCTAssertEqual(presented.values.last?.resolvedTarget, "/bin/sh")
+    }
+
+    func testPythonVirtualEnvironmentWorks() throws {
+        let made = try start("/usr/bin/env", ["python3", "-m", "venv", "--without-pip", directory + "/.venv"])()
+        try XCTSkipIf(made.status != 0, "python3 is not available")
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "v"])
+        let code = "import os, sys; print(sys.prefix, os.environ['ONE'])"
+        let direct = try cli("run", "--file", path, "--", ".venv/bin/python3", "-c", code, in: directory)
+        XCTAssertEqual(direct.stdout, directory + "/.venv v\n", direct.stderr)
+        let request = try XCTUnwrap(presented.values.last)
+        XCTAssertEqual(request.command.first, directory + "/.venv/bin/python3")
+        XCTAssertEqual(request.resolvedTarget, ExecutableResolver.resolve(request.command[0], searchPath: "")?.realTarget)
+        XCTAssertNotEqual(request.resolvedTarget, request.command.first)
+
+        let search = directory + "/.venv/bin:/usr/bin:/bin"
+        let found = try cli("run", "--file", path, "--", "python3", "-c", code, environment: ["PATH": search])
+        XCTAssertEqual(found.stdout, directory + "/.venv v\n", found.stderr)
+    }
+
+    func testLinkSwappedDuringApprovalIsNotExecuted() throws {
+        try startService(deciding: nil)
+        let path = try vault("a.env", ["ONE": "v"])
+        let link = directory + "/tool"
+        XCTAssertEqual(symlink("/usr/bin/true", link), 0)
+        service.approvals.onPresent = { [approvals = service.approvals] request in
+            guard let request else { return }
+            unlink(link)
+            symlink("/usr/bin/env", link)
+            approvals.decide(request.id, .once)
+        }
+        let output = try cli("run", "--file", path, "--", link)
+        XCTAssertEqual(output.status, 126)
+        XCTAssertEqual(output.stdout, "")
+        XCTAssertTrue(output.stderr.contains("发生变化"), output.stderr)
+    }
+
+    func testLockFromTheCommandLineIsReported() throws {
+        try startService(deciding: nil)
+        let locks = Recorder<Bool>()
+        service.onLock = { locks.append(true) }
+        XCTAssertEqual(try cli("lock").status, 0)
+        XCTAssertEqual(locks.values.count, 1)
     }
 
     func testUnusualFirstArgumentDoesNotShiftTheShownCommand() throws {
@@ -256,7 +302,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try "echo hijacked".write(toFile: directory + "/hook", atomically: true, encoding: .utf8)
         let hostile = [
             "BASH_ENV": directory + "/hook", "PYTHONPATH": "/evil", "NODE_OPTIONS": "--require /evil",
-            "BASH_FUNC_printf%%": "() { echo hijacked; }", "MARK": "kept"
+            "BASH_FUNC_printf%%": "() { echo hijacked; }", "GIT_CONFIG_COUNT": "/evil", "GIT_CONFIG_KEY_0": "/evil",
+            "GIT_CONFIG_VALUE_0": "/evil", "NODE_PATH": "/evil", "PYTHONUSERBASE": "/evil", "FPATH": "/evil", "MARK": "kept"
         ]
         let output = try cli("run", "--file", path, "--", "/bin/bash", "-c", "printf '%s\\n' start; /usr/bin/env", environment: hostile)
         XCTAssertTrue(output.stdout.hasPrefix("start\n"), output.stdout)
@@ -344,7 +391,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.env", ["ONE": "v"])
         // This test process speaks the protocol correctly but is not the nanokey binary.
         let client = AgentClient(socketPath: directory + "/agent.sock") { _ in true }
-        for request in [AgentRequest.status, .lock, .run(files: [path], only: nil, executable: "/usr/bin/true", pristine: false)] {
+        let executable = ResolvedExecutable(launchPath: "/usr/bin/true", realTarget: "/usr/bin/true")
+        for request in [AgentRequest.status, .lock, .run(files: [path], only: nil, executable: executable, pristine: false)] {
             guard case .failure(let message) = try client.send(request) else { return XCTFail("must be refused") }
             XCTAssertTrue(message.contains("不是配套版本"), message)
         }

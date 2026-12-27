@@ -10,10 +10,12 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let id = UUID()
     public let operation: VaultOperation
     public let vaults: [VaultSummary]
-    /// For a read, the first element is the resolved file that will run, not the name that was typed.
+    /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
     public let command: [String]
-    /// The typed name, when it differs from the resolved file.
+    /// The typed name, when it differs from that path.
     public let typedName: String?
+    /// The file behind that path, when it is a symlink.
+    public let resolvedTarget: String?
     public let pristine: Bool
     public let cwd: String?
     public let chain: [ProcessNode]

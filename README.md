@@ -49,8 +49,8 @@ nanokey config --clear-vault-dir
 ```
 
 - **`--file` 怎么找文件**：只写文件名（如 `work.yaml`）时，在默认保险库目录里找。带斜杠（如 `./work.yaml`）或没有设置默认目录时，相对当前目录。
-- **环境变量**：默认继承当前环境，但去掉 `BASH_ENV`、`PYTHONPATH`、`NODE_OPTIONS`、`DYLD_*` 等常见的代码注入变量。需要它们时，把它们存进保险库。`--pristine` 则完全不继承，连 `PATH` 也没有。
-- **Python 虚拟环境**：程序按符号链接指向的真实文件执行，所以直接运行 venv 里的 `python` 会用到全局解释器。请写成 `-- /usr/bin/env python app.py`。
+- **环境变量**：默认继承当前环境，但去掉 `BASH_ENV`、`PYTHONPATH`、`NODE_OPTIONS`、`GIT_SSH`、`DYLD_*` 等常见的代码注入变量。需要它们时，把它们存进保险库。`--pristine` 则完全不继承，连 `PATH` 也没有。
+- **Python 虚拟环境**：`-- .venv/bin/python app.py` 可以直接用。命令是符号链接时，弹窗会多显示一行它指向的「实际执行文件」；等待确认期间链接若被改指别处，`nanokey` 会拒绝执行。
 - **较长的值**：终端隐藏输入单行最长 1022 字节，更长的请用管道传入。
 
 保险库是普通的 SOPS 文件，支持 `.yaml` / `.yml` / `.json` / `.env` 的顶层键值。有恢复码就能脱离 NanoKey，直接用 `sops` 解密。

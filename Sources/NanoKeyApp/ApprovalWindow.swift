@@ -107,6 +107,10 @@ struct ApprovalView: View {
         if full != short {
             Button(showsFullCommand ? "收起" : "命令过长，显示全文") { showsFullCommand.toggle() }.buttonStyle(.link)
         }
+        if let target = request.resolvedTarget {
+            Text(verbatim: "实际执行文件：\(DisplayText.plain(target))").font(.callout.bold()).foregroundStyle(.orange)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
         if let typedName = request.typedName {
             Text(verbatim: "输入的命令名：\(DisplayText.argument(typedName))").font(.caption)
         }

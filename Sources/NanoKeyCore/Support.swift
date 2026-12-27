@@ -117,12 +117,13 @@ public enum DisplayText {
 /// them. An approved command must not inherit these from its caller.
 public enum SanitizedEnvironment {
     /// `BASH_FUNC_` carries exported shell functions, which can replace any command in a bash script.
-    private static let prefixes = ["DYLD_", "LD_", "BASH_FUNC_"]
+    private static let prefixes = ["DYLD_", "LD_", "BASH_FUNC_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
     private static let names: Set<String> = [
-        "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "IFS", "PS4",
-        "PYTHONSTARTUP", "PYTHONHOME", "PYTHONPATH", "NODE_OPTIONS", "RUBYOPT", "RUBYLIB",
-        "PERL5OPT", "PERL5LIB", "PERLLIB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
+        "BASH_ENV", "ENV", "ZDOTDIR", "FPATH", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "IFS", "PS4",
+        "PYTHONSTARTUP", "PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB",
+        "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
         "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS",
+        "GIT_SSH", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
         "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES"
     ]
 
@@ -133,8 +134,8 @@ public enum SanitizedEnvironment {
     /// Removes dangerous variables from this process, or every variable when `pristine`.
     /// Reads the raw block, because Foundation may omit entries that are not valid UTF-8.
     public static func apply(pristine: Bool) {
+        guard var entry = _NSGetEnviron()?.pointee else { return }
         var names: [[CChar]] = []
-        var entry = _NSGetEnviron()!.pointee!
         while let pointer = entry.pointee {
             if let separator = strchr(pointer, Int32(UInt8(ascii: "="))) {
                 names.append(Array(UnsafeBufferPointer(start: pointer, count: separator - pointer)) + [0])
@@ -145,25 +146,46 @@ public enum SanitizedEnvironment {
     }
 }
 
-/// Finds the file that will really run, the way a shell would, so it can be shown and then executed as is.
+/// A program located before asking. `launchPath` is what gets executed: its directory is canonical, but a
+/// final symlink is kept, because Python finds its virtual environment through it. `realTarget` is the file
+/// behind that link, which the user must see too.
+public struct ResolvedExecutable: Codable, Equatable, Sendable {
+    public let launchPath: String
+    public let realTarget: String
+
+    /// False once either path leads elsewhere, e.g. because the link was swapped while the user was deciding.
+    public var isCurrent: Bool { ExecutableResolver.resolve(launchPath, searchPath: "") == self }
+}
+
+/// Finds the file that will run, the way a shell would, so it can be shown and then executed as is.
 public enum ExecutableResolver {
-    /// - Returns: a canonical absolute path, or nil when nothing suitable exists.
-    public static func resolve(_ program: String, searchPath: String) -> String? {
-        if program.contains("/") { return canonical(program) }
-        // An empty PATH entry means the current directory.
+    /// - Returns: nil when nothing suitable exists.
+    public static func resolve(_ program: String, searchPath: String) -> ResolvedExecutable? {
+        if program.contains("/") { return locate(program) }
+        guard !searchPath.isEmpty else { return nil }
+        // An empty entry in a longer PATH means the current directory.
         for directory in searchPath.split(separator: ":", omittingEmptySubsequences: false) {
-            if let path = canonical((directory.isEmpty ? "." : directory) + "/" + program) { return path }
+            if let found = locate((directory.isEmpty ? "." : directory) + "/" + program) { return found }
         }
         return nil
     }
 
-    public static func isExecutableFile(_ path: String) -> Bool {
+    static func isExecutableFile(_ path: String) -> Bool {
         var info = stat()
         return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
     }
 
+    private static func locate(_ path: String) -> ResolvedExecutable? {
+        guard isExecutableFile(path), let separator = path.lastIndex(of: "/") else { return nil }
+        let name = path[path.index(after: separator)...]
+        guard !name.isEmpty, name != ".", name != "..", let parent = canonical(String(path[...separator])) else { return nil }
+        let launchPath = (parent == "/" ? "" : parent) + "/" + name
+        guard let target = canonical(launchPath), isExecutableFile(target) else { return nil }
+        return ResolvedExecutable(launchPath: launchPath, realTarget: target)
+    }
+
     private static func canonical(_ path: String) -> String? {
-        guard isExecutableFile(path), let resolved = realpath(path, nil) else { return nil }
+        guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }
         return String(cString: resolved)
     }
@@ -179,7 +201,7 @@ struct RegularFile {
     init?(path: String, maximumSize: Int, ownerOnly: Bool = false) throws {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0, errno == ENOENT { return nil }
-        guard fd >= 0 else { throw NanoKeyError.posix("打开 \(path) ") }
+        guard fd >= 0 else { throw NanoKeyError.posix("打开 \(path)") }
         handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw NanoKeyError("不是普通文件：\(path)") }

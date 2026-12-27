@@ -160,7 +160,7 @@ func run(_ options: inout Options, command: [String]?) throws {
     if let only, only.isEmpty { throw UsageError(message: "--only 缺少键名") }
     guard let command, let program = command.first else { throw UsageError(message: "缺少「-- <命令>」") }
 
-    // Resolved once, before asking: the file shown in the approval window is the file that runs.
+    // Resolved before asking: the program shown in the approval window is the program that runs.
     guard !program.isEmpty else { throw UsageError(message: "命令名不能为空") }
     let searchPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
     guard let executable = ExecutableResolver.resolve(program, searchPath: searchPath) else {
@@ -174,9 +174,13 @@ func run(_ options: inout Options, command: [String]?) throws {
     // argv[0] stays as typed: virtual environments and multi-call programs depend on it.
     var arguments: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) }
     arguments.append(nil)
-    execv(executable, &arguments)
+    // Waiting for approval can take minutes, long enough for someone to point the link elsewhere.
+    guard executable.isCurrent else {
+        throw LaunchError(message: "\(DisplayText.plain(executable.launchPath)) 在等待确认期间发生变化，已拒绝执行", status: 126)
+    }
+    execv(executable.launchPath, &arguments)
     let reason = String(cString: strerror(errno))
-    throw LaunchError(message: "无法执行 \(DisplayText.plain(executable))：\(reason)", status: 126)
+    throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
 }
 
 func configure(_ options: inout Options) throws {

@@ -120,18 +120,36 @@ final class ProcessInspectorTests: TemporaryDirectoryTestCase {
         try "x".write(toFile: first + "/tool", atomically: true, encoding: .utf8)
         XCTAssertEqual(symlink("/bin/sleep", second + "/tool"), 0)
         let search = "\(directory):\(first):\(second)"
-        XCTAssertEqual(ExecutableResolver.resolve("tool", searchPath: search), "/bin/sleep")
-        XCTAssertEqual(ExecutableResolver.resolve(second + "/../two/tool", searchPath: ""), "/bin/sleep")
-        for missing in ["one", "nothing", "", "/nonexistent/x", first, first + "/tool"] {
+        let linked = ResolvedExecutable(launchPath: second + "/tool", realTarget: "/bin/sleep")
+        XCTAssertEqual(ExecutableResolver.resolve("tool", searchPath: search), linked)
+        XCTAssertEqual(symlink(second, directory + "/alias"), 0)
+        XCTAssertEqual(ExecutableResolver.resolve(directory + "/alias/../two/tool", searchPath: ""), linked)
+        XCTAssertEqual(ExecutableResolver.resolve(directory + "/alias/tool", searchPath: ""), linked, "canonical directory")
+        let plain = ResolvedExecutable(launchPath: "/bin/sleep", realTarget: "/bin/sleep")
+        XCTAssertEqual(ExecutableResolver.resolve("sleep", searchPath: "/bin"), plain)
+        XCTAssertNil(ExecutableResolver.resolve("sleep", searchPath: ""), "an empty PATH searches nothing")
+
+        XCTAssertTrue(linked.isCurrent)
+        XCTAssertFalse(ResolvedExecutable(launchPath: directory + "/alias/tool", realTarget: "/bin/sleep").isCurrent)
+        XCTAssertEqual(unlink(second + "/tool"), 0)
+        XCTAssertFalse(linked.isCurrent)
+        XCTAssertEqual(symlink("/bin/ls", second + "/tool"), 0)
+        XCTAssertFalse(linked.isCurrent)
+
+        for missing in ["one", "nothing", "", ".", "..", "/", "/bin/", "/bin/..", "/nonexistent/x", first, first + "/tool"] {
             XCTAssertNil(ExecutableResolver.resolve(missing, searchPath: search), missing)
         }
     }
 
     func testDangerousVariableNames() {
-        for name in ["DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "BASH_ENV", "ENV", "PYTHONPATH", "NODE_OPTIONS", "BASH_FUNC_ls%%"] {
+        for name in [
+            "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "BASH_ENV", "ENV", "PYTHONPATH", "NODE_OPTIONS", "BASH_FUNC_ls%%",
+            "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_12", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_SSH",
+            "PYTHONUSERBASE", "NODE_PATH", "PERL5DB", "FPATH"
+        ] {
             XCTAssertTrue(SanitizedEnvironment.isDangerous(name), name)
         }
-        for name in ["PATH", "HOME", "ENVIRONMENT", "NODE_ENV", "MY_LD_X", "LANG"] {
+        for name in ["PATH", "HOME", "ENVIRONMENT", "NODE_ENV", "MY_LD_X", "LANG", "GIT_AUTHOR_NAME"] {
             XCTAssertFalse(SanitizedEnvironment.isDangerous(name), name)
         }
     }

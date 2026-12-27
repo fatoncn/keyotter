@@ -7,6 +7,8 @@ public final class AgentService: @unchecked Sendable {
     public let approvals = ApprovalQueue()
     /// Called off the main thread whenever `status` may have changed.
     public var onChange: (@Sendable () -> Void)?
+    /// Called on every lock, whoever asked for it, on the thread that asked.
+    public var onLock: (@Sendable () -> Void)?
 
     private let store: KeyStore
     private let sealer: KeySealer
@@ -102,6 +104,7 @@ public final class AgentService: @unchecked Sendable {
         unseal?.cancel()
         broker.invalidateAll()
         approvals.cancelAll()
+        onLock?()
         onChange?()
     }
 
@@ -189,7 +192,7 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func run(
-        _ files: [String], only: [String]?, executable: String, pristine: Bool, peer: Peer, fd: Int32
+        _ files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, peer: Peer, fd: Int32
     ) throws -> [String: String] {
         guard !files.isEmpty else { throw NanoKeyError("缺少 --file") }
         // Later files win, so a repeated one keeps its last position.
@@ -209,12 +212,14 @@ public final class AgentService: @unchecked Sendable {
         let chain = try callerChain(peer)
         guard let command = CommandSplit(Array(chain[0].argv.dropFirst())).command, let typed = command.first, !typed.isEmpty
         else { throw NanoKeyError("缺少要执行的命令") }
-        guard executable.hasPrefix("/"), !executable.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
-              ExecutableResolver.isExecutableFile(executable)
+        let path = executable.launchPath
+        guard path.hasPrefix("/"), !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+              executable.isCurrent
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
         let request = ApprovalRequest(
-            operation: .read, vaults: summaries, command: [executable] + command.dropFirst(),
-            typedName: typed == executable ? nil : typed, pristine: pristine, cwd: chain[0].cwd,
+            operation: .read, vaults: summaries, command: [path] + command.dropFirst(),
+            typedName: typed == path ? nil : typed,
+            resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine, cwd: chain[0].cwd,
             chain: chain, anchor: SessionAnchor.select(from: chain)
         )
         return try withApprovedKey(request, fd: fd) { secret in
@@ -234,7 +239,7 @@ public final class AgentService: @unchecked Sendable {
         let chain = try callerChain(peer)
         let request = ApprovalRequest(
             operation: .write, vaults: [VaultSummary(path: path, keys: [key])], command: chain[0].argv,
-            typedName: nil, pristine: false, cwd: chain[0].cwd, chain: chain, anchor: SessionAnchor.select(from: chain)
+            typedName: nil, resolvedTarget: nil, pristine: false, cwd: chain[0].cwd, chain: chain, anchor: SessionAnchor.select(from: chain)
         )
         try withApprovedKey(request, fd: fd) { secret in
             // Read again under the lock: another write may have finished while this one was waiting.
