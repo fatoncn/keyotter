@@ -22,6 +22,8 @@ public struct ProcessNode: Equatable, Sendable {
     public let cwd: String?
     public let argv: [String]
     public var name: String { (path as NSString).lastPathComponent }
+    /// For display. Built as a plain string, so the PID never gets a locale's digit grouping.
+    public var label: String { "\(DisplayText.plain(name)) (\(identity.pid))" }
 
     public init(identity: ProcessIdentity, ppid: pid_t, path: String, cwd: String? = nil, argv: [String] = []) {
         self.identity = identity
@@ -137,9 +139,11 @@ public enum ProcessInspector {
         var process = kinfo_proc()
         var length = MemoryLayout<kinfo_proc>.size
         var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&name, 4, &process, &length, nil, 0) == 0, length > 0 else { return nil }
+        guard sysctl(&name, 4, &process, &length, nil, 0) == 0, length == MemoryLayout<kinfo_proc>.size else {
+            return nil
+        }
         let start = process.kp_proc.p_un.__p_starttime
-        let identity = ProcessIdentity(pid: pid, startSec: UInt64(start.tv_sec), startUsec: UInt64(start.tv_usec))
+        let identity = ProcessIdentity(pid: pid, startSec: UInt64(max(0, start.tv_sec)), startUsec: UInt64(max(0, start.tv_usec)))
         return (identity, process.kp_eproc.e_ppid)
     }
 
@@ -162,13 +166,20 @@ public enum ProcessInspector {
         return data.withUnsafeBytes { parseArguments(UnsafeRawBufferPointer(rebasing: $0.prefix(length))) }
     }
 
-    /// Layout: argc, executable path, NUL padding, then argc NUL-terminated strings.
+    /// Layout: argc, executable path, NUL padding up to pointer alignment, then argc NUL-terminated strings.
+    /// The padding is bounded: skipping every NUL would step over an empty argv[0] and read into the environment.
     static func parseArguments(_ bytes: UnsafeRawBufferPointer) -> [String] {
-        guard bytes.count > MemoryLayout<Int32>.size else { return [] }
+        let header = MemoryLayout<Int32>.size
+        guard bytes.count > header else { return [] }
         let argc = Int(bytes.loadUnaligned(as: Int32.self))
-        var index = MemoryLayout<Int32>.size
+        guard argc >= 0 else { return [] }
+        var index = header
         while index < bytes.count, bytes[index] != 0 { index += 1 }
-        while index < bytes.count, bytes[index] == 0 { index += 1 }
+        let stride = MemoryLayout<Int>.size
+        let pathLength = index - header + 1
+        let aligned = header + ((pathLength + stride - 1) & ~(stride - 1))
+        index += 1
+        while index < min(aligned, bytes.count), bytes[index] == 0 { index += 1 }
         var result: [String] = []
         while result.count < argc, index < bytes.count {
             let end = bytes[index...].firstIndex(of: 0) ?? bytes.count
