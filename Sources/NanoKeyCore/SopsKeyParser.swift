@@ -38,10 +38,12 @@ public enum SopsKeyParser {
 
     private static func text(_ data: Data) throws -> String {
         guard let text = String(data: data, encoding: .utf8) else { throw NanoKeyError("保险库不是 UTF-8 文本") }
-        return text
+        return text.hasPrefix("\u{FEFF}") ? String(text.unicodeScalars.dropFirst()) : text
     }
 
-    private static func isEncrypted(_ value: String) -> Bool { value.hasPrefix("ENC[") }
+    private static func isEncrypted(_ value: String) -> Bool {
+        value.hasPrefix("ENC[") || value.hasPrefix("\"ENC[") || value.hasPrefix("'ENC[")
+    }
 
     private static func nested(_ name: String) -> NanoKeyError {
         NanoKeyError("只支持顶层键值，「\(DisplayText.plain(name))」是嵌套结构")
@@ -62,6 +64,7 @@ public enum SopsKeyParser {
         var entries: [Entry] = []
         var hasMetadata = false
         for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+            if line.allSatisfy({ $0 == " " || $0 == "\t" }) { continue }
             guard let separator = line.firstIndex(of: "=") else { throw NanoKeyError("保险库里有无法识别的行") }
             let name = String(line[..<separator])
             if name.hasPrefix("sops_") {
@@ -80,7 +83,7 @@ public enum SopsKeyParser {
         var openKey: String?  // a key without an inline value: whatever is indented below it is nested
         for line in text.split(whereSeparator: \.isNewline) {
             let content = line.trimmingCharacters(in: .whitespaces)
-            if content.isEmpty || content.hasPrefix("#") || line == "---" { continue }
+            if content.isEmpty || content.hasPrefix("#") || line == "---" || line == "..." { continue }
             if line.first == " " || line.first == "\t" || line.hasPrefix("- ") {
                 if let openKey, openKey != "sops" { throw nested(openKey) }
                 continue

@@ -26,6 +26,13 @@ final class SopsKeyParserTests: XCTestCase {
         XCTAssertEqual(try SopsKeyParser.entries(in: Data(yaml.utf8), format: .yaml).map(\.isEncrypted), [true, true, false, false])
     }
 
+    func testToleratesHarmlessVariations() throws {
+        XCTAssertEqual(try keys("\u{FEFF}A: ENC[x]\nsops:\n    mac: m\n...\n", .yaml), ["A"])
+        XCTAssertEqual(try keys("\u{FEFF}A=ENC[x]\n \t \n\nsops_mac=m\n", .dotenv), ["A"])
+        let quoted = "A: \"ENC[x]\"\nB: 'ENC[y]'\nC: \"plain\"\nsops:\n    mac: m\n"
+        XCTAssertEqual(try SopsKeyParser.entries(in: Data(quoted.utf8), format: .yaml).map(\.isEncrypted), [true, true, false])
+    }
+
     func testRejectsWhatItCannotList() {
         let bad: [(String, VaultFormat)] = [
             (#"{"A":"plain"}"#, .json), (#"{"A":{"B":"x"},"sops":{}}"#, .json), ("[1]", .json), ("nope", .json),
