@@ -231,7 +231,7 @@ public final class AgentService: @unchecked Sendable {
         else { throw NanoKeyError("要执行的不是有效的可执行文件") }
         let config = config
         let request = ApprovalRequest(
-            operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + command.dropFirst(),
+            operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, command: [path] + Array(command.dropFirst()),
             typedName: typed == path ? nil : typed,
             resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
             chain: chain, hints: hints, defaultVaultDirectory: config.defaultVaultDir,
@@ -278,6 +278,10 @@ public final class AgentService: @unchecked Sendable {
     /// What the quick-fill panel offers. Reads names only, so it neither decrypts nor prompts.
     public func quickFillIndex() throws -> VaultIndex { try VaultIndex.build(from: store) }
 
+    /// Changes on every lock, before the lock takes any other effect. Work that began earlier compares it to
+    /// notice a lock on any thread at once, without waiting for `onLock` to reach the main queue.
+    public var currentLockGeneration: Int { lock.withLock { lockGeneration } }
+
     public var recentKeys: [RecentKeyRecord] { store.loadRecentKeys() }
 
     /// Decrypts one variable for the person at the keyboard. Blocks on a Touch ID prompt of its own every time:
@@ -287,8 +291,10 @@ public final class AgentService: @unchecked Sendable {
         guard let sealed = try sealedKey() else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
         let vault = try VaultFile(path: vaultPath)
         guard vault.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+        // The same name often exists in several environments.
+        let label = ApprovalSummary.label(forVault: vault.path, defaultDirectory: config.defaultVaultDir)
         let secret = try unseal(
-            sealed, reason: "填入密钥 \(DisplayText.plain(key))", timeout: approvalTimeout, generation: generation
+            sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name)）", timeout: approvalTimeout, generation: generation
         )
         defer {
             secret.wipe()

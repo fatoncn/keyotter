@@ -116,6 +116,17 @@ final class VaultIndexTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(store.loadRecentKeys().map(\.key), ["NEW"])
     }
 
+    func testRecentEntryKeepsItsNameNextToALink() throws {
+        let recipient = try SopsAdapter().recipient(for: SopsAdapter().generateMasterKey())
+        try createVault("webapp/prod.yaml", recipient: recipient)
+        try FileManager.default.createDirectory(atPath: vaults + "/alias", withIntermediateDirectories: true)
+        XCTAssertEqual(symlink(vaults + "/webapp/prod.yaml", vaults + "/alias/link.yaml"), 0)
+        try store.recordRecentKey(vaultPath: vaults + "/webapp/prod.yaml", key: "API_TOKEN")
+        let index = try VaultIndex.build(from: store)
+        XCTAssertEqual(index.entries.map(\.vaultRelativePath), ["alias/link.yaml", "webapp/prod.yaml"])
+        XCTAssertEqual(index.recent(store.loadRecentKeys()).map(\.vaultRelativePath), ["webapp/prod.yaml"])
+    }
+
     func testRecentEntriesHaveToExistStill() {
         let entries = [entry("a/dev.yaml", "ONE"), entry("a/dev.yaml", "TWO"), entry("b/dev.yaml", "ONE")]
         let records = [("b/dev.yaml", "ONE"), ("a/dev.yaml", "GONE"), ("/v/a/dev.yaml", "TWO"), ("a/dev.yaml", "TWO")].map {

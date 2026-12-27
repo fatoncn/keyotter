@@ -42,18 +42,17 @@ public final class UnsealCancellation: @unchecked Sendable {
 /// Whether the user, or a withdrawn prompt, ended an authentication. The Secure Enclave wraps the reason in
 /// errors of its own, so the underlying ones count too.
 public func isAuthenticationCancelled(_ error: Error) -> Bool {
-    var next: NSError? = error as NSError
-    while let error = next {
-        switch error.domain {
-        case LAError.errorDomain:
-            let codes: [LAError.Code] = [.userCancel, .appCancel, .systemCancel]
-            if codes.contains(where: { $0.rawValue == error.code }) { return true }
-        case TKError.errorDomain where error.code == TKError.Code.canceledByUser.rawValue: return true
-        default: break
-        }
-        next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    let error = error as NSError
+    switch error.domain {
+    case LAError.errorDomain:
+        let codes: [LAError.Code] = [.userCancel, .appCancel, .systemCancel]
+        if codes.contains(where: { $0.rawValue == error.code }) { return true }
+    case TKError.errorDomain where error.code == TKError.Code.canceledByUser.rawValue: return true
+    case NSOSStatusErrorDomain where error.code == Int(errSecUserCanceled): return true
+    default: break
     }
-    return false
+    // `underlyingErrors` covers both NSUnderlyingErrorKey and NSMultipleUnderlyingErrorsKey.
+    return error.underlyingErrors.contains(where: isAuthenticationCancelled)
 }
 
 public protocol KeySealer: Sendable {

@@ -133,10 +133,38 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(service.recentKeys, [])
     }
 
+    func testPromptNamesTheVault() throws {
+        struct ReasonSealer: KeySealer {
+            let inner = InMemoryKeySealer()
+            let reasons = Recorder<String>()
+            func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
+            func unseal(
+                _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+            ) throws -> SecretBuffer {
+                reasons.append(reason)
+                return try inner.unseal(sealed)
+            }
+        }
+        let sealer = ReasonSealer()
+        try startService(sealer: sealer)
+        try FileManager.default.createDirectory(atPath: directory + "/web", withIntermediateDirectories: true)
+        for name in ["web/dev.yaml", "web/prod.yaml"] {
+            _ = try service.decryptKeyForQuickFill(vaultPath: vault(name, #"{"ONE": "v"}"#).fullPath, key: "ONE")
+        }
+        XCTAssertEqual(sealer.reasons.values, ["填入密钥 ONE（web / dev）", "填入密钥 ONE（web / prod）"])
+    }
+
     func testCancellationIsRecognizedInsideOtherErrors() {
         let cancelled = LAError(.userCancel) as NSError
         XCTAssertTrue(isAuthenticationCancelled(cancelled))
         XCTAssertTrue(isAuthenticationCancelled(NSError(domain: "x", code: 1, userInfo: [NSUnderlyingErrorKey: cancelled])))
+        let security = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecUserCanceled))
+        XCTAssertTrue(isAuthenticationCancelled(security))
+        let several = NSError(domain: "x", code: 1, userInfo: [NSMultipleUnderlyingErrorsKey: [NanoKeyError("y"), security] as [Error]])
+        XCTAssertTrue(isAuthenticationCancelled(several))
+        XCTAssertTrue(isAuthenticationCancelled(NSError(domain: "z", code: 1, userInfo: [NSUnderlyingErrorKey: several])))
+        XCTAssertFalse(isAuthenticationCancelled(NSError(domain: NSOSStatusErrorDomain, code: Int(errSecAuthFailed))))
+        XCTAssertFalse(isAuthenticationCancelled(NSError(domain: "x", code: Int(errSecUserCanceled))))
         XCTAssertFalse(isAuthenticationCancelled(LAError(.authenticationFailed)))
         XCTAssertFalse(isAuthenticationCancelled(NanoKeyError("x")))
     }
@@ -251,6 +279,33 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(world.pasted, [])
     }
 
+    /// `nanokey lock` runs on a connection thread, and its `onLock` reaches the main queue only later. Here it
+    /// never does, so only the generation can stop the paste.
+    @MainActor
+    func testLockOnAnotherThreadStopsThePasteAtOnce() throws {
+        try startService()
+        let entry = try vault("a.yaml", #"{"ONE": "v"}"#)
+        let world = World()
+        defer { world.pasteboard.releaseGlobally() }
+        let controller = QuickFillController(
+            service: service, clipboard: SecureClipboard(pasteboard: world.pasteboard), environment: world.environment
+        )
+        world.onActivate = { [service] in
+            let locked = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                service!.lockNow()
+                locked.signal()
+            }
+            locked.wait()
+        }
+        let done = expectation(description: "finished")
+        controller.fill(entry, into: world.target, copyOnly: false) { done.fulfill() }
+        wait(for: [done], timeout: 15)
+        XCTAssertEqual(world.activations, 1)
+        XCTAssertEqual(world.pasted, [])
+        XCTAssertEqual(world.messages, [])
+    }
+
     @MainActor
     func testToastWrapsLongMessages() {
         let size = { (text: String) in NSHostingController(rootView: ToastView(text: text)).sizeThatFits(in: ToastView.maximumSize) }
@@ -340,6 +395,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         panel.contentView?.layoutSubtreeIfNeeded()
         let field = try XCTUnwrap(panel.initialFirstResponder as? NSTextField, "typing goes to the search field")
         XCTAssertEqual(field.placeholderString, "搜索密钥或项目…")
+        XCTAssertNotNil(field.currentEditor(), "and has the keyboard already")
 
         let press = { (key: Int, modifiers: NSEvent.ModifierFlags) in
             panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
@@ -360,5 +416,65 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         XCTAssertNil(QuickFillCommand(keyCode: kVK_Return, modifiers: .command))
         XCTAssertNil(QuickFillCommand(keyCode: kVK_ANSI_K, modifiers: []))
         XCTAssertFalse(panel.isVisible)
+    }
+
+    /// Composes for real, but keeps the keys from reaching the user's input method.
+    private final class ComposingEditor: NSTextView {
+        var received: [Int] = []
+        override func keyDown(with event: NSEvent) { received.append(Int(event.keyCode)) }
+    }
+
+    @MainActor
+    func testKeysBelongToTheInputMethodWhileItComposes() throws {
+        var commands: [QuickFillCommand] = []
+        let panel = QuickFillPanel(model: QuickFillModel(pastes: true)) { commands.append($0) }
+        let editor = ComposingEditor(frame: NSRect(x: 0, y: 0, width: 100, height: 20))
+        panel.contentView?.addSubview(editor)
+        XCTAssertTrue(panel.makeFirstResponder(editor))
+        let keys: [(Int, NSEvent.ModifierFlags)] = [
+            (kVK_UpArrow, []), (kVK_DownArrow, []), (kVK_Return, []), (kVK_Return, .option), (kVK_Escape, [])
+        ]
+        let pressAll = {
+            for (key, modifiers) in keys {
+                panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: panel.windowNumber,
+                    context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(key)
+                )))
+            }
+        }
+        editor.setMarkedText("mi'yao", selectedRange: NSRange(location: 6, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(editor.hasMarkedText())
+        try pressAll()
+        XCTAssertEqual(commands, [])
+        XCTAssertEqual(editor.received, keys.map(\.0))
+
+        editor.unmarkText()
+        try pressAll()
+        XCTAssertEqual(commands, [.move(-1), .move(1), .fill(copyOnly: false), .fill(copyOnly: true), .close])
+        XCTAssertEqual(editor.received.count, keys.count)
+    }
+
+    /// The index arrives while the user may be typing already.
+    @MainActor
+    func testUpdatesDoNotInterruptComposition() throws {
+        let model = QuickFillModel(pastes: true)
+        let panel = QuickFillPanel(model: model) { _ in }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(panel.initialFirstResponder as? NSTextField)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        let update = { (query: String) in
+            model.query = query
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
+        update("web")
+        XCTAssertEqual(editor.string, "web")
+        editor.setMarkedText("mi'yao", selectedRange: NSRange(location: 6, length: 0), replacementRange: NSRange(location: 0, length: 3))
+        update("other")
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertEqual(editor.string, "mi'yao")
+        editor.unmarkText()
+        update("done")
+        XCTAssertEqual(editor.string, "done")
     }
 }

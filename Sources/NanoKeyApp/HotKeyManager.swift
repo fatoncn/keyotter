@@ -12,6 +12,7 @@ final class HotKeyManager {
 
     var onPress: () -> Void = {}
     private(set) var state = State.off
+    private static let id = EventHotKeyID(signature: 0x4E4B_4559, id: 1)  // "NKEY"
     private let keyCode: Int
     private let modifiers: Int
     private var hotKey: EventHotKeyRef?
@@ -33,15 +34,27 @@ final class HotKeyManager {
         }
     }
 
+    /// Leaves the event to other handlers unless it is about this combination.
+    func handle(_ event: EventRef) -> OSStatus {
+        var id = EventHotKeyID()
+        let status = GetEventParameter(
+            event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+            MemoryLayout<EventHotKeyID>.size, nil, &id
+        )
+        guard status == noErr, id.signature == Self.id.signature, id.id == Self.id.id else { return OSStatus(eventNotHandledErr) }
+        onPress()
+        return noErr
+    }
+
     private func register() {
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         // Retained until `unregister()`, so the callback can never see a freed object.
         let context = Unmanaged.passRetained(self)
-        var status = InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
-            guard let context else { return OSStatus(eventNotHandledErr) }
+        var status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            let manager = Unmanaged<HotKeyManager>.fromOpaque(context).takeUnretainedValue()
             // Carbon delivers application events on the main thread.
-            MainActor.assumeIsolated { Unmanaged<HotKeyManager>.fromOpaque(context).takeUnretainedValue().onPress() }
-            return noErr
+            return MainActor.assumeIsolated { manager.handle(event) }
         }, 1, &pressed, context.toOpaque(), &handler)
         guard status == noErr else {
             context.release()
@@ -51,8 +64,7 @@ final class HotKeyManager {
         }
         // Conflicts are reported only between apps that both ask for exclusive use.
         status = RegisterEventHotKey(
-            UInt32(keyCode), UInt32(modifiers), EventHotKeyID(signature: 0x4E4B_4559, id: 1),  // "NKEY"
-            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &hotKey
+            UInt32(keyCode), UInt32(modifiers), Self.id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &hotKey
         )
         guard status == noErr else {
             hotKey = nil

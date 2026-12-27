@@ -11,8 +11,6 @@ final class SecureClipboard {
 
     private let pasteboard: NSPasteboard
     private var ownedChange: Int?
-    /// Lets work that began before a lock notice it, even when nothing was on the clipboard yet.
-    private(set) var lockCount = 0
 
     init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
 
@@ -39,16 +37,11 @@ final class SecureClipboard {
     func clearOnLock(of service: AgentService) {
         service.onLock = { [weak self] in
             if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.lock() }
+                MainActor.assumeIsolated { self?.clearIfOwned() }
             } else {
-                DispatchQueue.main.async { self?.lock() }
+                DispatchQueue.main.async { self?.clearIfOwned() }
             }
         }
-    }
-
-    private func lock() {
-        lockCount += 1
-        clearIfOwned()
     }
 
     func clearIfOwned() {

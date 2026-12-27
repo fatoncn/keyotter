@@ -58,7 +58,9 @@ public struct VaultIndex: Sendable {
         var result: [VaultKeyEntry] = []
         for record in records {
             let path = record.vaultPath.hasPrefix("/") ? record.vaultPath : (directory ?? "") + "/" + record.vaultPath
-            guard let entry = entries.first(where: { $0.fullPath == path && $0.keyName == record.key }),
+            // Links inside the directory give one vault several names, so the recorded one goes first.
+            guard let entry = entries.first(where: { $0.vaultRelativePath == record.vaultPath && $0.keyName == record.key })
+                      ?? entries.first(where: { $0.fullPath == path && $0.keyName == record.key }),
                   !result.contains(entry) else { continue }
             result.append(entry)
         }

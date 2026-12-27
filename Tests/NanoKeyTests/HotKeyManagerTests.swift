@@ -30,6 +30,29 @@ final class HotKeyManagerTests: XCTestCase {
         XCTAssertEqual(first.state, .active)
     }
 
+    /// Hands events to the handler directly; none is posted.
+    func testOnlyItsOwnEventCounts() throws {
+        let manager = manager()
+        var presses = 0
+        manager.onPress = { presses += 1 }
+        for (signature, id, expected) in [
+            (0x4E4B_4559, 1, noErr), (0x4E4B_4559, 2, OSStatus(eventNotHandledErr)), (0x4F54_4852, 1, OSStatus(eventNotHandledErr))
+        ] as [(OSType, UInt32, OSStatus)] {
+            var event: EventRef?
+            XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0, 0, &event), noErr)
+            let created = try XCTUnwrap(event)
+            defer { ReleaseEvent(created) }
+            XCTAssertEqual(manager.handle(created), OSStatus(eventNotHandledErr), "no ID at all")
+            var hotKey = EventHotKeyID(signature: signature, id: id)
+            XCTAssertEqual(SetEventParameter(
+                created, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                MemoryLayout<EventHotKeyID>.size, &hotKey
+            ), noErr)
+            XCTAssertEqual(manager.handle(created), expected)
+        }
+        XCTAssertEqual(presses, 1)
+    }
+
     func testManagerIsReleasedOnceDisabled() throws {
         weak var released: HotKeyManager?
         autoreleasepool {

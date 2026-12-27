@@ -113,17 +113,14 @@ final class QuickFillController: NSObject, NSWindowDelegate {
     ) {
         guard !isFilling else { return }
         isFilling = true
-        let lockCount = clipboard.lockCount
+        let generation = service.currentLockGeneration
         // Waits for Touch ID, so not on the main thread.
         DispatchQueue.global(qos: .userInitiated).async { [service] in
             let result = Result { try service.decryptKeyForQuickFill(vaultPath: entry.fullPath, key: entry.keyName) }
             Task { @MainActor in
                 switch result {
                 case .success(let value):
-                    // A lock after the decryption still counts.
-                    if self.clipboard.lockCount == lockCount {
-                        await self.deliver(value, of: entry, to: target, copyOnly: copyOnly)
-                    }
+                    await self.deliver(value, of: entry, to: target, copyOnly: copyOnly, generation: generation)
                 case .failure(let error):
                     if !isAuthenticationCancelled(error) { self.environment.notify(error.localizedDescription, 4) }
                 }
@@ -133,13 +130,15 @@ final class QuickFillController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func deliver(_ value: String, of entry: VaultKeyEntry, to target: FillTarget?, copyOnly: Bool) async {
+    private func deliver(_ value: String, of entry: VaultKeyEntry, to target: FillTarget?, copyOnly: Bool, generation: Int) async {
+        // `nanokey lock` arrives on another thread and clears the clipboard only a moment later.
+        guard service.currentLockGeneration == generation else { return }
         if let target, !copyOnly, environment.canPaste() {
             clipboard.copy(value, lifetime: Self.pasteLifetime)
             target.activate()
             let isFrontmost = await waitUntilFrontmost(target)
             // Locked, or something else was copied: the clipboard no longer holds what should be pasted.
-            guard clipboard.isOwned else { return }
+            guard service.currentLockGeneration == generation, clipboard.isOwned else { return }
             if isFrontmost { return environment.paste() }
             // Pasting now would type the secret into some other app.
         }
@@ -205,6 +204,8 @@ final class QuickFillPanel: NSPanel {
         if let screen = NSScreen.main?.visibleFrame {
             setFrameOrigin(NSPoint(x: screen.midX - frame.width / 2, y: screen.maxY - screen.height * 0.2 - frame.height))
         }
+        // Creates the search field, which has to exist before the panel becomes key.
+        contentView?.layoutSubtreeIfNeeded()
         makeKeyAndOrderFront(nil)
         orderFrontRegardless()
     }
@@ -356,7 +357,10 @@ private struct SearchField: NSViewRepresentable {
     final class Field: NSTextField {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            window?.initialFirstResponder = self
+            guard let window else { return }
+            window.initialFirstResponder = self
+            // Too late for `initialFirstResponder` if the window is key already.
+            if window.firstResponder === window { window.makeFirstResponder(self) }
         }
     }
 
@@ -385,6 +389,8 @@ private struct SearchField: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.text = $text
+        // Replacing the text would end an input method's composition.
+        guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
         if field.stringValue != text { field.stringValue = text }
     }
 }
@@ -407,6 +413,7 @@ enum Toast {
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
+        panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         if let screen = NSScreen.main?.visibleFrame {
             panel.setFrameOrigin(NSPoint(x: screen.midX - panel.frame.width / 2, y: screen.minY + screen.height * 0.15))
