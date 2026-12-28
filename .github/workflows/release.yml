@@ -159,7 +159,8 @@ jobs:
 
           case "$HTTP_STATUS" in
             200)
-              if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$SIG_NAME"; then
+              EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].name')"
+              if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$SIG_NAME"; then
                 echo "Release ${TAG} already has ${SIG_NAME}; skipping upload to avoid invalidating an existing signed archive."
                 exit 0
               fi
