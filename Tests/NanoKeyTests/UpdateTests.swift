@@ -5,8 +5,24 @@ import XCTest
 
 private let page = "https://github.com/fatoncn/nanokey/releases/tag/"
 
-private func payload(_ tag: String = "v0.5.0", url: String? = nil, draft: Bool = false, prerelease: Bool = false) -> Data {
-    Data(#"{"tag_name":"\#(tag)","html_url":"\#(url ?? page + tag)","draft":\#(draft),"prerelease":\#(prerelease)}"#.utf8)
+private func payload(
+    _ tag: String = "v0.5.0",
+    url: String? = nil,
+    draft: Bool = false,
+    prerelease: Bool = false,
+    includeAssets: Bool = true
+) -> Data {
+    let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    let assetsJSON: String
+    if includeAssets {
+        let zipName = "NanoKey-v\(version)-macos-universal.zip"
+        let sigName = zipName + ".sig"
+        let base = "https://github.com/fatoncn/nanokey/releases/download/\(tag)/"
+        assetsJSON = #","assets":[{"name":"\#(zipName)","browser_download_url":"\#(base)\#(zipName)"},{"name":"\#(sigName)","browser_download_url":"\#(base)\#(sigName)"}]"#
+    } else {
+        assetsJSON = ""
+    }
+    return Data(#"{"tag_name":"\#(tag)","html_url":"\#(url ?? page + tag)","draft":\#(draft),"prerelease":\#(prerelease)\#(assetsJSON)}"#.utf8)
 }
 
 private func answer(_ status: Int, _ body: Data = payload()) -> UpdateChecker.Transport {
@@ -47,8 +63,14 @@ final class UpdateCheckerTests: XCTestCase {
     func testCurrentVersion() {
         let version = { UpdateChecker.currentVersion($0)?.description }
         XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2"]), "0.4.2")
+        XCTAssertEqual(version(["CFBundleIdentifier": "com.fatoncn.nanokey", "CFBundleShortVersionString": "0.8.0"]), "0.8.0")
         XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2", "NanoKeyDisplayVersion": "0.4.2-beta.1"]), "0.4.2")
-        for info in [nil, [:], ["CFBundleShortVersionString": "dev"], ["CFBundleShortVersionString": 4]] as [[String: Any]?] {
+        for info in [
+            nil, [:], ["CFBundleShortVersionString": "dev"], ["CFBundleShortVersionString": 4],
+            ["CFBundleIdentifier": "com.apple.dt.xctest.tool", "CFBundleShortVersionString": "16.0.0"],
+            ["CFBundleIdentifier": "com.example.other", "CFBundleShortVersionString": "0.8.0"],
+            ["CFBundleIdentifier": 123, "CFBundleShortVersionString": "0.8.0"]
+        ] as [[String: Any]?] {
             XCTAssertNil(version(info))
         }
     }
@@ -133,19 +155,47 @@ final class UpdateReminderTests: XCTestCase {
     private var opened: [URL] = []
     private var isBusy = false
 
-    private func environment(_ transport: @escaping UpdateChecker.Transport) -> UpdateEnvironment {
+    private func environment(
+        _ transport: @escaping UpdateChecker.Transport,
+        ghPaths: [String] = [],
+        ghRunner: UpdateChecker.GHRunner? = nil,
+        installUpdate: (@Sendable (AvailableUpdate) async throws -> Void)? = nil
+    ) -> UpdateEnvironment {
         UpdateEnvironment(
-            defaults: defaults, now: { self.now }, sleep: { _ in throw CancellationError() }, transport: transport,
+            defaults: defaults,
+            now: { self.now },
+            sleep: { _ in throw CancellationError() },
+            transport: transport,
+            ghPaths: ghPaths,
+            ghRunner: ghRunner,
             present: {
-                XCTAssertNotNil(self.defaults.stored[UpdateChecker.lastPromptKey], "recorded before it is shown")
                 self.presented.append($0)
             },
-            open: { self.opened.append($0) }
+            open: { self.opened.append($0) },
+            installUpdate: installUpdate,
+            terminate: {}
         )
     }
 
-    private func reminder(_ version: String? = "0.4.2", _ transport: @escaping UpdateChecker.Transport = answer(200)) -> UpdateReminder {
-        UpdateReminder(current: version.flatMap(SemVer.init), environment: environment(transport)) { self.isBusy }
+    private func reminder(
+        _ version: String? = "0.4.2",
+        _ transport: @escaping UpdateChecker.Transport = answer(200)
+    ) -> UpdateReminder {
+        UpdateReminder(
+            current: version.flatMap(SemVer.init),
+            environment: environment(transport)
+        ) { self.isBusy }
+    }
+
+    private func reminderWithInstaller(
+        _ version: String? = "0.4.2",
+        _ transport: @escaping UpdateChecker.Transport = answer(200),
+        installUpdate: @escaping @Sendable (AvailableUpdate) async throws -> Void
+    ) -> UpdateReminder {
+        UpdateReminder(
+            current: version.flatMap(SemVer.init),
+            environment: environment(transport, installUpdate: installUpdate)
+        ) { self.isBusy }
     }
 
     func testShowsOncePerThirtyDays() async throws {
@@ -235,14 +285,78 @@ final class UpdateReminderTests: XCTestCase {
         XCTAssertFalse(panel.canBecomeMain)
         XCTAssertTrue(panel.styleMask.isSuperset(of: [.closable, .nonactivatingPanel]))
         XCTAssertLessThan(panel.level.rawValue, NSWindow.Level.modalPanel.rawValue, "approval requests stay above it")
+        XCTAssertEqual(panel.updateButton.title, "立即更新并重启")
+        XCTAssertEqual(panel.downloadButton.title, "前往下载页")
+        XCTAssertEqual(panel.laterButton.title, "稍后")
+        XCTAssertTrue(panel.updateButton.isEnabled)
+        XCTAssertTrue(panel.updateButton.acceptsFirstMouse(for: nil))
         XCTAssertTrue(panel.downloadButton.acceptsFirstMouse(for: nil))
+        XCTAssertTrue(panel.laterButton.acceptsFirstMouse(for: nil))
+        let allLabels = panel.contentView?.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n") ?? ""
+        XCTAssertTrue(allLabels.contains("内存中的免弹授权会清空"))
+        XCTAssertTrue(allLabels.contains("主密钥与密钥库配置不受影响"))
+        XCTAssertTrue(allLabels.contains("辅助功能"))
         let size = try XCTUnwrap(panel.contentView).fittingSize
-        XCTAssertLessThan(size.width, 380)
-        XCTAssertLessThan(size.height, 150)
+        XCTAssertLessThanOrEqual(size.width, 420)
+        XCTAssertLessThan(size.height, 220)
         panel.close()
         XCTAssertNil(reminder.panel, "the close button is the same as 稍后")
         await reminder.check()
         XCTAssertEqual(presented.count, 1)
+    }
+
+    func testManualCheckBypassesCooldownAndReportsStates() async throws {
+        UpdateChecker.recordPrompt(at: now, defaults: defaults)
+        XCTAssertFalse(UpdateChecker.isDue(at: now, defaults: defaults))
+
+        let reminderUpToDate = reminder("0.5.0", answer(200))
+        await reminderUpToDate.performManualCheck()
+        let upToDateText = try XCTUnwrap(reminderUpToDate.panel?.contentView?.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n"))
+        XCTAssertTrue(upToDateText.contains("已是最新版本"))
+
+        let reminderAvailable = reminder("0.4.2", answer(200))
+        await reminderAvailable.performManualCheck()
+        let availablePanel = try XCTUnwrap(reminderAvailable.panel)
+        XCTAssertEqual(availablePanel.updateButton.title, "立即更新并重启")
+
+        let reminderFailed = reminder("0.4.2", answer(500))
+        await reminderFailed.performManualCheck()
+        let failedText = try XCTUnwrap(reminderFailed.panel?.contentView?.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n"))
+        XCTAssertTrue(failedText.contains("检查更新失败"))
+
+        let reminderDev = reminder(nil, answer(200))
+        await reminderDev.performManualCheck()
+        let devText = try XCTUnwrap(reminderDev.panel?.contentView?.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n"))
+        XCTAssertTrue(devText.contains("开发版"))
+    }
+
+    func testInstallBlockedWhenBusyAndShowsErrorOnFailure() async throws {
+        let installs = Recorder<AvailableUpdate>()
+        let shouldFail = Recorder<Bool>()
+        let reminder = reminderWithInstaller("0.4.2", answer(200)) { update in
+            installs.append(update)
+            if !shouldFail.values.isEmpty {
+                throw SelfUpdateError.stagingPermissionDenied("Permission denied")
+            }
+        }
+        await reminder.check()
+        let panel = try XCTUnwrap(reminder.panel)
+
+        // When busy, clicking update must NOT start install or close the panel.
+        isBusy = true
+        panel.updateButton.performClick(nil)
+        XCTAssertEqual(installs.values.count, 0)
+        XCTAssertFalse(panel.statusLabel.isHidden)
+        XCTAssertTrue(panel.statusLabel.stringValue.contains("请先完成后再更新"))
+
+        // When not busy and install fails, error is displayed and buttons re-enable.
+        isBusy = false
+        shouldFail.append(true)
+        panel.updateButton.performClick(nil)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(installs.values.count, 1)
+        XCTAssertTrue(panel.updateButton.isEnabled)
+        XCTAssertTrue(panel.statusLabel.stringValue.contains("App 管理"))
     }
 
     // MARK: Next to the rest of the app

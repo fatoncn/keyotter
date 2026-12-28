@@ -10,7 +10,7 @@ Repository engineering constraints for **NanoKey**.
 
 ## Security Hard Rules
 
-- Never invoke `/usr/bin/security` and never read or write the login keychain.
+- Never invoke `/usr/bin/security` and never read or write the login keychain. Update checks and in-app downloads use anonymous HTTPS first and may invoke a fixed-path `gh` CLI only when anonymous HTTPS returns HTTP 404 to fetch Ed25519-verified release archives; the daemon and repository scripts themselves still never call `/usr/bin/security` or access the login keychain.
 - Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. The only exception is a variable the user has marked `config`: it is declared not to be a secret and is stored in plain text in `.nanokey.json`. Decrypted values may land in three places only: the environment of the command the user approved; for a quick fill confirmed with Touch ID, the clipboard through `SecureClipboard`; and, for an approved read of `standard` variables, `SecretBuffer`s in the agent's memory that are wiped when the grant ends.
 - Every identity decision uses kernel-provided facts (`LOCAL_PEERTOKEN`, `libproc`, `sysctl`), never values claimed by the client.
 - The master key follows from the vault directory and the file's recipients. Never try keys out, and never fall back to the default key. With more than one vault directory or master key, `set` must name its destination (`-v` or an explicit path).

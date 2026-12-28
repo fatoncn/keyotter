@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pasteboard: NSPasteboard
     private let hotKey: HotKeyManager
     private var directoryPanel: NSOpenPanel?
+    private var terminationSignal: TerminationSignalHandler?
     lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
     lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
     lazy var quickFill = QuickFillController(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
@@ -49,6 +50,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeLockEvents()
         hotKey.onPress = { [weak self] in self?.quickFill.toggle() }
         applyHotKeyPreference()
+        terminationSignal = TerminationSignalHandler(queue: .main) {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier == SelfUpdater.expectedBundleIdentifier {
+            DispatchQueue.global(qos: .utility).async {
+                SelfUpdater.cleanupStaleArtifacts(beside: bundleURL)
+            }
+        }
         updateReminder.start()
     }
 
@@ -59,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        terminationSignal?.stop()
+        terminationSignal = nil
         hotKey.setEnabled(false)
         guard service != nil else { return }
         updateReminder.stop()
@@ -151,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
         menu.addItem(.separator())
         addNote(version, to: menu)
+        add("检查更新…", #selector(checkForUpdates), to: menu)
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
     }
 
@@ -263,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func lockNow() { service.lockNow() }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
+    @objc private func checkForUpdates() { updateReminder.checkManually() }
 
     /// The public half of a master key: anyone may see it, and it can only encrypt.
     @objc private func copyRecipient(_ sender: NSMenuItem) {

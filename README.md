@@ -40,31 +40,31 @@
 
 需要 **macOS 14（Sonoma）或更高版本**，以及**带安全隔区的 Mac**：所有 Apple 芯片机型，或带 T2 芯片的 Intel 机型。没有 Touch ID 时，用登录密码放行。
 
-### 方式一：下载安装包（推荐）
+### 方式一：下载 `.pkg` 安装包（推荐，免拖拽）
 
-1. 从 [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest) 下载 `NanoKey-v*-macos-universal.zip` 和同名的 `.sha256`，在下载目录里校验：
-
-   ```sh
-   shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
-   ```
-
-2. 解压，把 `NanoKey.app` 拖进 `/Applications`。
-3. 安装依赖，并把命令行工具软链接到 `PATH` 里的目录：
+1. 先安装加密依赖：
 
    ```sh
    brew install sops age
-   mkdir -p ~/.local/bin
-   ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
    ```
 
-   **必须软链接，不能复制。** App 与命令行会互相核对签名，单独复制出来的 `nanokey` 无法工作。找不到命令时，确认 `~/.local/bin` 在 `PATH` 里。
+2. 从 [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest) 下载 `NanoKey-v*-macos-universal.pkg`。
+3. **首次打开未公证安装包**：安装包没有经过 Apple 公证，macOS 会先拦下它。
+   - **macOS 15（Sequoia）及更高版本**：先双击打开一次 `.pkg`（看到提示后点「完成」/ 关闭），再到「系统设置 → 隐私与安全性」底部找到该安装包，点「仍要打开」并输入登录密码放行。
+   - **macOS 14（Sonoma）**：也可按上述步骤到「系统设置 → 隐私与安全性」点「仍要打开」，或右键（Control-点按）选择「打开」。
+   - 终端替代方式（核对来源无误后）：`xattr -d com.apple.quarantine NanoKey-v*-macos-universal.pkg && open NanoKey-v*-macos-universal.pkg`。
+4. 按安装向导完成安装（写入 `/Applications` 需输入一次管理员密码）。安装器会自动：
+   - 将 `NanoKey.app` 安装到 `/Applications/NanoKey.app` 并把属主设为当前桌面用户（后续应用内一键自更新无需再弹管理员授权）；
+   - 以当前用户身份创建 `~/.local/bin/nanokey -> /Applications/NanoKey.app/Contents/Helpers/nanokey` 软链接（若 `~/.local/bin/nanokey` 已指向其他程序或为普通文件，会原样保留不覆盖）；
+   - 在后台静默启动 NanoKey（不抢键盘焦点）。
 
-4. **首次打开**：安装包没有经过 Apple 公证，系统会拦下它。确认来源和校验和无误后，到「系统设置 → 隐私与安全性」底部点「仍要打开」。也可以清除下载标记再启动；如果之后终端里的 `nanokey` 仍被拦下，同样用它解决：
+   找不到 `nanokey` 命令时，确认 `~/.local/bin` 在 `PATH` 里。**切勿单独复制 `nanokey` 二进制**：App 与命令行会互相核对签名，必须通过软链接调用包内 `Helpers/nanokey`。
 
-   ```sh
-   xattr -cr /Applications/NanoKey.app
-   open /Applications/NanoKey.app
-   ```
+如需手动校验归档再安装，Releases 也提供 `NanoKey-v*-macos-universal.zip`、`.zip.sha256` 与 `.zip.sig`（Ed25519 签名）：
+
+```sh
+shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
+```
 
 ### 方式二：从源码构建
 
@@ -77,10 +77,16 @@ cd nanokey
 swift test
 ./scripts/build-app.sh
 ditto dist/NanoKey.app /Applications/NanoKey.app
+mkdir -p ~/.local/bin
+ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
 open /Applications/NanoKey.app
 ```
 
-再按上面第 3 步建立软链接。升级时先退出 App，删掉旧的 `/Applications/NanoKey.app` 再放入新版本，然后重新打开。有新的正式版时，NanoKey 会在屏幕右上角提醒，每 30 天最多一次，不会自动下载或安装。
+### 应用内一键自更新
+
+- **自动提醒与手动检查**：有新的正式版时，NanoKey 会在屏幕右上角以不抢焦点的面板提醒（每 30 天最多一次）；也可以随时在菜单栏点「检查更新…」立即检查（绕过 30 天冷却）。
+- **Ed25519 验签一键替换**：点击「立即更新并重启」后，NanoKey 会先下载 `.zip` 与 `.zip.sig`，在**解压前**用内置公钥校验 `.zip` 原始字节的 Ed25519 签名，再核验目录结构、零软链、全架构 hardened runtime 代码签名与版本号，最后先在同目录暂存并通过复核才退出替换并后台重启。若目标目录无写权限或被「系统设置 → 隐私与安全性 → App 管理」拦截，NanoKey 会保留当前运行进程与内存授权，并提示前往下载页安装 `.pkg` 或放行后重试。
+- **更新重启的影响**：重启会清空当前内存中的免弹授权（包括 7 天授权），**主密钥与密钥库配置不受影响**；由于安装包无开发者签名，快速填密的自动粘贴可能需要到「系统设置 → 隐私与安全性 → 辅助功能」重新允许一次。正在进行审批、快速填密或初始化时不会中断当前窗口。
 
 ### 首次使用
 
@@ -378,10 +384,11 @@ nanokey/
 │   └── nanokey/                   # 命令行客户端
 ├── Tests/NanoKeyTests/            # 单元测试与真实 sops/age 端到端测试
 ├── scripts/
-│   ├── build-app.sh               # 构建并签名，--universal 产出发行包
+│   ├── build-app.sh               # 构建并签名，--universal 产出 .zip/.sha256/.pkg
+│   ├── sign-release.swift         # 离线 Ed25519 签名与验签（仅从 stdin 读私钥）
 │   └── generate-icon.swift        # 绘制应用图标
 ├── docs/images/
-└── .github/workflows/release.yml  # 推送版本标签后自动发布
+└── .github/workflows/release.yml  # 推送版本标签后验签并自动发布 .zip/.sha256/.sig/.pkg
 ```
 
 **发版步骤**：
@@ -415,7 +422,11 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 
 ## 隐私承诺、本地数据与彻底卸载
 
-NanoKey 没有遥测、统计或崩溃上报。唯一的网络请求是检查新版本：App 启动约 10 秒后和此后每 24 小时，匿名读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号；距上次提醒不满 30 天时不请求。离线、限流或请求失败时没有任何提示。命令行工具不联网。
+NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新：
+
+- **定期与手动检查更新**：App 启动约 10 秒后和此后每 24 小时，匿名通过无 Cookie / 无缓存的 HTTPS 读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号（距上次自动提醒不满 30 天时不请求；离线、限流或请求失败时静默无提示）。点击菜单「检查更新…」时会立即检查。
+- **用户主动触发下载**：仅在你点击「立即更新并重启」后，才通过 HTTPS 从官方 GitHub 域名白名单（`github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）下载 `.zip` 与 `.zip.sig`，并在解压前以内置公钥校验 Ed25519 签名。
+- **私有仓库过渡回退**：仅当匿名 HTTPS 返回 HTTP `404` 时，才会探测固定路径（`/opt/homebrew/bin/gh`、`/usr/local/bin/gh`）调用本机已登录的 `gh` CLI 获取发布信息或下载发行包，下载结果同样执行完整 Ed25519 与代码签名预检；仓库公开后自动全程匿名直连。NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。命令行工具 `nanokey` 永不联网。
 
 本地数据都在 `~/Library/Application Support/NanoKey/`：
 

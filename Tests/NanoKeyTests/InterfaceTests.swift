@@ -170,7 +170,7 @@ final class MenuTests: XCTestCase {
         config.defaultVaultDir = "/Users/demo/vaults"
         return config
     }()
-    private let bottom = ["密钥与密钥库", "偏好设置", "NanoKey v9.9.9", "退出 NanoKey"]
+    private let bottom = ["密钥与密钥库", "偏好设置", "NanoKey v9.9.9", "检查更新…", "退出 NanoKey"]
 
     func testStructureInEveryState() throws {
         fill(.uninitialized)
@@ -185,9 +185,10 @@ final class MenuTests: XCTestCase {
 
         fill(.locked)
         XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "查看调用日志…"] + bottom)
-        XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false, false, true, false, false, true, false, false])
+        XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false, false, true, false, false, true, false, false, false])
         XCTAssertEqual(try item("退出").keyEquivalent, "q")
         XCTAssertFalse(try item("NanoKey v").isEnabled)
+        XCTAssertTrue(try item("检查更新…").isEnabled)
         assertIsTidy(menu)
     }
 
