@@ -40,31 +40,31 @@ The app and the command line are currently in Chinese only.
 
 Requires **macOS 14 (Sonoma) or later** on a **Mac with a Secure Enclave**: any Apple silicon Mac, or an Intel Mac with a T2 chip. Without Touch ID, you approve with your login password.
 
-### Option 1: Download a release (recommended)
+### Option 1: Download the `.pkg` installer (recommended, no dragging)
 
-1. Download `NanoKey-v*-macos-universal.zip` and its `.sha256` from [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest), then verify them in the download folder:
-
-   ```sh
-   shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
-   ```
-
-2. Unzip and drag `NanoKey.app` into `/Applications`.
-3. Install the dependencies and link the command-line tool into your `PATH`:
+1. Install the encryption dependencies:
 
    ```sh
    brew install sops age
-   mkdir -p ~/.local/bin
-   ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
    ```
 
-   **Link it, never copy it.** The app and the command line verify each other's signatures, and a copied `nanokey` does not work.
+2. Download `NanoKey-v*-macos-universal.pkg` from [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest).
+3. **First launch of an unnotarized package**: releases are not notarized by Apple, so macOS blocks the installer at first.
+   - **macOS 15 (Sequoia) and later**: double-click the `.pkg` once (dismiss the warning), then open **System Settings → Privacy & Security**, scroll to the bottom, click **Open Anyway**, and authenticate with your login password.
+   - **macOS 14 (Sonoma)**: either use **System Settings → Privacy & Security → Open Anyway**, or Control-click the `.pkg` and choose **Open**.
+   - Terminal alternative after confirming the source: `xattr -d com.apple.quarantine NanoKey-v*-macos-universal.pkg && open NanoKey-v*-macos-universal.pkg`.
+4. Follow the installer wizard (installing to `/Applications` prompts once for administrator approval). The installer automatically:
+   - Installs `NanoKey.app` into `/Applications/NanoKey.app` and sets ownership to the active desktop user so future in-app updates do not require administrator prompts;
+   - Creates `~/.local/bin/nanokey -> /Applications/NanoKey.app/Contents/Helpers/nanokey` as the desktop user (leaving any existing regular file or symlink pointing elsewhere untouched);
+   - Launches NanoKey in the background without stealing focus.
 
-4. **First launch**: releases are not notarized by Apple, so macOS blocks them at first. Once the source and checksum are confirmed, click **Open Anyway** at the bottom of **System Settings → Privacy & Security**, or clear the download attributes. Do the latter as well if `nanokey` is still blocked in the terminal:
+   Make sure `~/.local/bin` is in your `PATH`. **Never copy the `nanokey` binary**: the app and CLI verify each other's signatures, so always invoke `Helpers/nanokey` through a symlink.
 
-   ```sh
-   xattr -cr /Applications/NanoKey.app
-   open /Applications/NanoKey.app
-   ```
+GitHub Releases also publishes `NanoKey-v*-macos-universal.zip`, `.zip.sha256`, and `.zip.sig` (Ed25519 signature) if you prefer manual verification:
+
+```sh
+shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
+```
 
 ### Option 2: Build from source
 
@@ -77,10 +77,16 @@ cd nanokey
 swift test
 ./scripts/build-app.sh
 ditto dist/NanoKey.app /Applications/NanoKey.app
+mkdir -p ~/.local/bin
+ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
 open /Applications/NanoKey.app
 ```
 
-Then create the link from step 3 above. To upgrade, quit the app, delete the old `/Applications/NanoKey.app`, put the new one in place and reopen it. When a new stable release is out, NanoKey says so in the top right corner of the screen, at most once every 30 days. It never downloads or installs anything by itself.
+### In-app Ed25519-verified self-update
+
+- **Automatic reminder & manual check**: when a newer stable release is available, NanoKey displays a non-activating panel in the top right corner (at most once every 30 days). You can also click 「检查更新…」 (Check for Updates…) in the menu bar at any time to bypass the 30-day cooldown.
+- **Verified replacement**: clicking 「立即更新并重启」 (Update & Restart) downloads the `.zip` and `.zip.sig`, verifies the raw `.zip` bytes with the built-in Ed25519 public key **before** extraction, checks bundle layout, zero symlinks, hardened-runtime code signatures across architectures, and version metadata, and stages `.NanoKey.app.new.<pid>` in the target directory before exiting and relaunching. If writing to `/Applications` is denied (missing write permission or macOS **App Management** TCC), NanoKey keeps the running daemon and in-memory grants intact and prompts you to install via `.pkg` or allow NanoKey under **System Settings → Privacy & Security → App Management**.
+- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected**. Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling NanoKey under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
 
 ### First use
 
@@ -319,10 +325,10 @@ nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vau
 ## Releasing
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
-2. Run the Release workflow by hand on `main`. It tests, packages and verifies without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The workflow runs again and publishes the GitHub Release.
+2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
+3. When it passes, push the matching tag, e.g. `git tag v0.8.0 && git push origin v0.8.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
-`./scripts/build-app.sh --universal` builds the same package locally and needs the full Xcode.
+`./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 
 ## Security Boundaries
 
@@ -342,7 +348,11 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 ## Privacy & Uninstalling
 
-No telemetry, analytics or crash reporting. The only network request is the update check: about 10 seconds after launch and every 24 hours from then on, the app anonymously reads the latest release of this repository from GitHub, sending nothing but its own version number. It makes no request within 30 days of the last reminder, and says nothing when offline, rate-limited or unsuccessful. The command-line tool never goes online.
+No telemetry, analytics or crash reporting. Network access is limited to software updates:
+
+- **Periodic and manual update checks**: about 10 seconds after launch and every 24 hours from then on, the app anonymously queries the latest release of this repository from GitHub over ephemeral HTTPS (no cookies, no cache, no credentials), sending only its own version number. Automatic checks make no request within 30 days of the last reminder and stay silent on failure; choosing 「检查更新…」 checks immediately.
+- **User-initiated downloads**: only when you click 「立即更新并重启」 does the app download `.zip` and `.zip.sig` over HTTPS from the official GitHub host allowlist (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) and verify the Ed25519 signature before extraction.
+- **Private-repository 404 fallback**: only when anonymous HTTPS returns HTTP `404` does the app probe fixed paths (`/opt/homebrew/bin/gh`, `/usr/local/bin/gh`) to invoke a locally authenticated `gh` CLI; downloaded archives still undergo the exact same Ed25519 and code-signature verification. Once the repository is public, everything runs over anonymous HTTPS. NanoKey itself never invokes `/usr/bin/security` or touches the login keychain. The `nanokey` CLI never goes online.
 
 Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
 

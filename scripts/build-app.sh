@@ -100,8 +100,153 @@ echo "Built $app (v${version})"
 
 if $universal; then
     zip_name="NanoKey-v${version}-macos-universal.zip"
-    rm -f "dist/${zip_name}" "dist/${zip_name}.sha256"
+    pkg_name="NanoKey-v${version}-macos-universal.pkg"
+    rm -f "dist/${zip_name}" "dist/${zip_name}.sha256" "dist/${pkg_name}"
     ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${zip_name}"
     (cd dist && shasum -a 256 "$zip_name" > "${zip_name}.sha256")
-    echo "Packaged dist/${zip_name} and dist/${zip_name}.sha256"
+
+    pkg_work="$(mktemp -d)"
+    trap 'rm -rf "$pkg_work"' EXIT
+
+    mkdir -p "$pkg_work/root" "$pkg_work/scripts"
+    ditto "$app" "$pkg_work/root/NanoKey.app"
+
+    pkgbuild --analyze --root "$pkg_work/root" "$pkg_work/components.plist" >/dev/null
+    plutil -replace 0.BundleIsRelocatable -bool NO "$pkg_work/components.plist"
+    plutil -replace 0.BundleHasStrictIdentifier -bool YES "$pkg_work/components.plist"
+    plutil -replace 0.BundleIsVersionChecked -bool YES "$pkg_work/components.plist"
+    plutil -replace 0.BundleOverwriteAction -string upgrade "$pkg_work/components.plist"
+
+    cat > "$pkg_work/scripts/preinstall" <<'PREINSTALL'
+#!/bin/sh
+set -u
+APP="/Applications/NanoKey.app"
+BIN="$APP/Contents/MacOS/NanoKey"
+log() { echo "NanoKey preinstall: $*"; }
+[ "${3:-/}" = "/" ] || { log "not the running system, skip"; exit 0; }
+user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null) || user=
+case "$user" in ''|root|loginwindow|_*) log "no desktop user"; exit 0 ;; esac
+uid=$(/usr/bin/id -u "$user" 2>/dev/null) || uid=
+case "$uid" in ''|*[!0-9]*) log "no uid"; exit 0 ;; esac
+[ "$uid" -ge 500 ] || { log "system account"; exit 0; }
+
+pids=""
+for p in $(/usr/bin/pgrep -x -u "$uid" NanoKey 2>/dev/null || true); do
+    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+    if [ "$comm" = "$BIN" ]; then
+        /bin/kill -TERM "$p" 2>/dev/null || true
+        pids="$pids $p"
+    fi
+done
+
+if [ -n "$pids" ]; then
+    i=0
+    while [ "$i" -lt 50 ]; do
+        alive=0
+        for p in $pids; do
+            if /bin/kill -0 "$p" 2>/dev/null; then
+                alive=1
+                break
+            fi
+        done
+        [ "$alive" -eq 0 ] && break
+        /bin/sleep 0.1
+        i=$((i + 1))
+    done
+fi
+exit 0
+PREINSTALL
+    chmod 755 "$pkg_work/scripts/preinstall"
+
+    cat > "$pkg_work/scripts/postinstall" <<'POSTINSTALL'
+#!/bin/sh
+set -u
+APP="/Applications/NanoKey.app"
+log() { echo "NanoKey postinstall: $*"; }
+[ "${3:-/}" = "/" ] || { log "not the running system, skip"; exit 0; }
+user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null) || user=
+case "$user" in ''|root|loginwindow|_*) log "no desktop user"; exit 0 ;; esac
+uid=$(/usr/bin/id -u "$user" 2>/dev/null) || uid=
+case "$uid" in ''|*[!0-9]*) log "no uid"; exit 0 ;; esac
+[ "$uid" -ge 500 ] || { log "system account"; exit 0; }
+home=$(/usr/bin/dscl -plist /Search -read "/Users/$user" NFSHomeDirectory 2>/dev/null |
+    /usr/bin/plutil -extract 'dsAttrTypeStandard:NFSHomeDirectory.0' raw -o - - 2>/dev/null) || home=
+case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
+[ -d "$home" ] && [ "$(/usr/bin/stat -f '%u' "$home")" = "$uid" ] || { log "home missing or not owned by user"; exit 0; }
+/usr/sbin/chown -R "$uid" "$APP" || log "chown failed"
+# Everything under the user's home runs as the user to prevent symlink privilege escalation.
+/usr/bin/sudo -u "$user" -H /bin/sh -c '
+    target=$1; link=$2/.local/bin/nanokey
+    /bin/mkdir -p "$2/.local/bin" || exit 0
+    if [ -L "$link" ]; then
+        case "$(/usr/bin/readlink "$link")" in
+            "$target") exit 0 ;;
+            */NanoKey.app/Contents/Helpers/nanokey) /bin/ln -sfn "$target" "$link" ;;
+            *) echo "$link points elsewhere, left alone" ;;
+        esac
+    elif [ -e "$link" ]; then echo "$link exists, left alone"
+    else /bin/ln -s "$target" "$link"; fi
+' sh "$APP/Contents/Helpers/nanokey" "$home" || log "link failed"
+/bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
+exit 0
+POSTINSTALL
+    chmod 755 "$pkg_work/scripts/postinstall"
+
+    pkgbuild \
+        --root "$pkg_work/root" \
+        --component-plist "$pkg_work/components.plist" \
+        --scripts "$pkg_work/scripts" \
+        --identifier com.fatoncn.nanokey \
+        --version "$base_version" \
+        --install-location /Applications \
+        "$pkg_work/raw-component.pkg" >/dev/null
+
+    # Strip AppleDouble (._*) entries caused by macOS com.apple.provenance from Bom and Payload,
+    # and sync PackageInfo's numberOfFiles to the cleaned entry count.
+    pkgutil --expand "$pkg_work/raw-component.pkg" "$pkg_work/expanded"
+    lsbom "$pkg_work/expanded/Bom" | grep -v '/\._' > "$pkg_work/bom.list"
+    mkbom -i "$pkg_work/bom.list" "$pkg_work/expanded/Bom.new"
+    mv "$pkg_work/expanded/Bom.new" "$pkg_work/expanded/Bom"
+    (cd "$pkg_work/root" && find . ! -name '._*' | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c) > "$pkg_work/expanded/Payload"
+    file_count="$(awk 'END { print NR }' "$pkg_work/bom.list")"
+    sed -i '' -E "s/numberOfFiles=\"[0-9]+\"/numberOfFiles=\"${file_count}\"/" "$pkg_work/expanded/PackageInfo"
+    pkgutil --flatten "$pkg_work/expanded" "$pkg_work/NanoKey-component.pkg"
+
+    cat > "$pkg_work/distribution.xml" <<DIST
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>NanoKey v${version}</title>
+    <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.fatoncn.nanokey"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.fatoncn.nanokey" visible="false">
+        <pkg-ref id="com.fatoncn.nanokey"/>
+    </choice>
+    <pkg-ref id="com.fatoncn.nanokey" version="${base_version}" onConclusion="none">NanoKey-component.pkg</pkg-ref>
+</installer-gui-script>
+DIST
+
+    productbuild \
+        --distribution "$pkg_work/distribution.xml" \
+        --package-path "$pkg_work" \
+        "dist/${pkg_name}" >/dev/null
+
+    if pkgutil --payload-files "dist/${pkg_name}" | grep -q '/\._'; then
+        echo "Unexpected AppleDouble (._*) entries found in dist/${pkg_name}" >&2
+        exit 1
+    fi
+    pkgutil --expand-full "dist/${pkg_name}" "$pkg_work/verify"
+    codesign --verify --deep --strict --all-architectures "$pkg_work/verify/NanoKey-component.pkg/Payload/NanoKey.app"
+
+    echo "Packaged dist/${zip_name}, dist/${zip_name}.sha256, and dist/${pkg_name}"
 fi

@@ -4,6 +4,22 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] - 2026-12-28
+
+升级后已有的主密钥、密钥库和偏好设置原样可用。首次升级到 v0.8.0 可直接下载 `.pkg` 免拖拽安装；之后的新版本支持在应用内一键验签更新。
+
+### 新增
+
+- **`.pkg` 免拖拽安装包**：GitHub Release 额外提供 `NanoKey-v*-macos-universal.pkg`，自动安装到 `/Applications/NanoKey.app`、配置属主以支持后续免管理员授权自更新、创建 `~/.local/bin/nanokey` 软链接，并在后台静默启动不抢焦点。
+- **应用内 Ed25519 验签一键自更新**：
+  - 发版流程对 `.zip` 原始字节生成离线 Ed25519 签名（`.zip.sig`），客户端内置发版公钥，在解压前先完成签名校验，并执行包结构、零软链、全架构 hardened runtime 代码签名、`Info.plist` 元数据及退出前同目录暂存等 9 步严格预检。
+  - 右上角不抢焦点的更新提醒新增「立即更新并重启」主按钮，并写明更新重启会清空内存中已有免弹授权（主密钥与密钥库配置不受影响，快速填密的自动粘贴可能需重新允许辅助功能）。
+  - 菜单栏在版本信息与「退出 NanoKey」之间新增「检查更新…」，手动检查绕过 30 天冷却并展示非抢焦点状态提示。
+  - 匿名 HTTPS 优先，仅在匿名请求返回 HTTP `404`（私有仓库过渡期）时回退调用固定路径的 `gh` CLI，下载结果同样执行完整 Ed25519 与代码签名预检。
+- **优雅退出与残留清理**：
+  - 进程收到 `SIGTERM` 时经 `DispatchSource` 触发 `NSApp.terminate(nil)` 清理剪贴板与套接字，且不向 `sops` 或业务子进程传递 `SIG_IGN`。
+  - 启动后在后台自动将同目录遗留的 `.NanoKey.app.old.*` 与已退出进程的陈旧 `.NanoKey.app.new.*` 移入废纸篓。
+
 ## [0.7.0] - 2026-12-28
 
 升级时请同时替换 App 和命令行工具，并重启 App。**在多台设备上同步密钥库时，请先全部升级再填写名称**：v0.5.0 到 v0.6.1 不认识新的 `meta` 字段，会停止读写该密钥库。已有的主密钥、密钥库和授权设置原样可用。
@@ -210,6 +226,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.8.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.7.0
 [0.6.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.1
 [0.6.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.0
