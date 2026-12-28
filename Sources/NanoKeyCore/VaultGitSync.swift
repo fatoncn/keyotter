@@ -38,24 +38,68 @@ public struct VaultPush: Equatable, Sendable {
     }
 }
 
-/// How the repository of a vault directory compares with its remote, when there is something to say about it.
+/// How a vault directory compares with its remote, as far as known without asking it: new commits there go unnoticed.
 public struct VaultSyncStatus: Codable, Equatable, Sendable {
+    public enum Place: String, Codable, Sendable {
+        /// Nobody has looked yet.
+        case unknown
+        /// No top level of a repository.
+        case notGit
+        /// A repository, but with nowhere to push the current branch to.
+        case noRemote
+        case remote
+    }
+
+    public enum State: Sendable { case checking, localNotGit, localNoRemote, pushing, failed, pending, synced }
+
     public let vaultName: String
+    public let place: Place
     public let unpushed: Int
     public let isPushing: Bool
     public let failure: String?
 
-    public init(vaultName: String, unpushed: Int, isPushing: Bool = false, failure: String? = nil) {
+    public init(vaultName: String, place: Place = .remote, unpushed: Int = 0, isPushing: Bool = false, failure: String? = nil) {
         self.vaultName = vaultName
+        self.place = place
         self.unpushed = unpushed
         self.isPushing = isPushing
         self.failure = failure
     }
 
+    /// A failure stays one until it is made up for, also while that is being tried.
+    public var state: State {
+        if failure != nil { return .failed }
+        if isPushing { return .pushing }
+        switch place {
+        case .unknown: return .checking
+        case .notGit: return .localNotGit
+        case .noRemote: return .localNoRemote
+        case .remote: return unpushed > 0 ? .pending : .synced
+        }
+    }
+
     public var note: String {
-        let count = unpushed > 0 ? "\(unpushed) 个提交未推送" : nil
-        let state = isPushing ? "正在推送" : failure
-        return [count, state].compactMap { $0 }.joined(separator: "，")
+        switch state {
+        case .checking: "检查中…"
+        case .localNotGit: "仅本地（未初始化 Git）"
+        case .localNoRemote: "仅本地（未绑定远端仓库）"
+        case .pushing: "正在推送…"
+        case .failed: (failure ?? "") + (unpushed > 0 ? "（\(unpushed) 个提交待推送）" : "") + (isPushing ? "，正在推送…" : "")
+        case .pending: "有 \(unpushed) 个提交待推送"
+        case .synced: "已与远端同步"
+        }
+    }
+
+    /// All of them in a few words. What needs the user comes first.
+    public static func headline(_ all: [VaultSyncStatus]) -> String {
+        let with = { (state: State) in all.filter { $0.state == state } }
+        let (failed, pending, synced) = (with(.failed), with(.pending), with(.synced))
+        if let first = failed.first { return failed.count == 1 ? "\(first.vaultName) 同步失败" : "\(failed.count) 个库同步失败" }
+        if !with(.pushing).isEmpty { return "正在推送…" }
+        if let first = pending.first { return pending.count == 1 ? "\(first.vaultName) 待推送（\(first.unpushed)）" : "\(pending.count) 个库待推送" }
+        if all.isEmpty || !with(.checking).isEmpty { return "检查中…" }
+        if synced.isEmpty { return "未绑定远端仓库" }
+        return synced.count == all.count ? "已全部同步" : "\(synced.count)/\(all.count) 已同步（\(all.count - synced.count) 个仅本地）"
     }
 }
 
@@ -306,6 +350,8 @@ public struct VaultRepository: Sendable {
         let upstream = try answer(["config", "--get-all", "branch.\(name).remote"]).last
         if upstream == "." { return nil }
         if let upstream, let branch = try answer(["config", "--get-all", "branch.\(name).merge"]).first {
+            // An address may stand in place of a name.
+            guard try upstream.contains(where: "/:".contains) || !answer(["config", "--get-all", "remote.\(upstream).url"]).isEmpty else { return nil }
             return Remote(name: upstream, branch: branch, tracking: try answer(["for-each-ref", "--format=%(upstream)", reference]).first ?? "")
         }
         guard try !answer(["config", "--get", "remote.origin.url"]).isEmpty else { return nil }
@@ -319,10 +365,10 @@ public struct VaultRepository: Sendable {
         return result.status == 0 ? result.output.split(separator: "\n").map(String.init) : []
     }
 
-    /// Commits that the remote does not have, as far as known without asking it.
-    public func unpushedCount() throws -> Int {
-        guard let branch = try currentBranch(), let remote = try remote(of: branch), try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0
-        else { return 0 }
+    /// Commits that the remote does not have, as far as known without asking it. Nil when there is no place to push them to.
+    public func unpushedCount() throws -> Int? {
+        guard let branch = try currentBranch(), let remote = try remote(of: branch) else { return nil }
+        guard try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 else { return 0 }
         let isKnown = try !remote.tracking.isEmpty && git(["rev-parse", "--quiet", "--verify", remote.tracking]).status == 0
         let result = try git(["rev-list", "--count", "HEAD"] + (isKnown ? ["^" + remote.tracking] : ["--not", "--remotes=" + remote.name]))
         guard result.status == 0, let count = Int(result.output.trimmingCharacters(in: .newlines)) else {
@@ -378,9 +424,10 @@ public struct VaultRepository: Sendable {
 }
 
 /// Commits what the app or the CLI wrote and pushes it in the background. A write that is done stays done, whatever
-/// happens here: problems are only remembered, for the menu and `nanokey status`.
+/// happens here: how it went is only remembered, for the menu and `nanokey status`.
 public final class VaultGitSync: @unchecked Sendable {
     private struct State: Equatable {
+        var place = VaultSyncStatus.Place.unknown
         /// Writes that could not be committed, and why.
         var uncommitted: [VaultChange] = []
         var commitFailure: String?
@@ -391,8 +438,11 @@ public final class VaultGitSync: @unchecked Sendable {
         /// They keep their branch, so that trying again does not publish another one.
         var failed: [FailedPush] = []
 
+        /// Not being able to look must not pass for being in step.
+        var readFailure: String?
+
         /// A commit that is missing matters more, and pushing does not bring it back.
-        var failure: String? { commitFailure ?? failed.last?.reason }
+        var failure: String? { commitFailure ?? failed.last?.reason ?? readFailure }
     }
 
     private struct FailedPush: Equatable {
@@ -417,9 +467,25 @@ public final class VaultGitSync: @unchecked Sendable {
 
     func statuses(_ config: NanoKeyConfig) -> [VaultSyncStatus] {
         let states = lock.withLock { self.states }
-        return config.allVaults.compactMap { vault in
-            guard let state = states[Self.root(of: vault)], state.failure != nil || state.unpushed > 0 else { return nil }
-            return VaultSyncStatus(vaultName: vault.name, unpushed: state.unpushed, isPushing: state.isPushing, failure: state.failure)
+        return config.allVaults.map { vault in
+            let state = states[Self.root(of: vault)] ?? State()
+            return VaultSyncStatus(vaultName: vault.name, place: state.place, unpushed: state.unpushed, isPushing: state.isPushing, failure: state.failure)
+        }
+    }
+
+    /// Runs git, so not to be called with `lock` held. What it returns only takes down the result.
+    private static func look(at repository: VaultRepository?, _ root: String) -> (inout State) -> Void {
+        guard let repository else {
+            // One that is there but cannot be read is no reason to call the directory a plain one.
+            guard VaultRepository.mayExist(in: root) else { return { $0 = State(place: .notGit) } }
+            return { $0.readFailure = "无法读取 Git 仓库" }
+        }
+        do {
+            let count = try repository.unpushedCount()
+            return { ($0.place, $0.unpushed, $0.readFailure) = (count == nil ? .noRemote : .remote, count ?? 0, nil) }
+        } catch {
+            let reason = error.localizedDescription
+            return { $0.readFailure = reason }
         }
     }
 
@@ -464,11 +530,11 @@ public final class VaultGitSync: @unchecked Sendable {
                 failure = error.localizedDescription
             }
         }
-        let unpushed = try? repository.unpushedCount()
+        let look = Self.look(at: repository, root)
         update(root) {
             $0.uncommitted += failed
             $0.commitFailure = failure
-            $0.unpushed = unpushed ?? $0.unpushed
+            look(&$0)
         }
         return push
     }
@@ -485,9 +551,9 @@ public final class VaultGitSync: @unchecked Sendable {
             while let push = nextPush(root) {
                 var failure: String?
                 do { try repository.push(push, timeout: pushTimeout) } catch { failure = error.localizedDescription }
-                let unpushed = try? repository.unpushedCount()
+                let look = Self.look(at: repository, root)
                 update(root) {
-                    $0.unpushed = unpushed ?? $0.unpushed
+                    look(&$0)
                     $0.failed.removeAll { $0.push.hasSameTarget(as: push) }
                     if let failure { $0.failed.append(FailedPush(push: push, reason: failure)) }
                 }
@@ -510,10 +576,7 @@ public final class VaultGitSync: @unchecked Sendable {
         guard let vault = config.allVaults.first(where: { $0.name == vaultName }) else { return }
         let root = Self.root(of: vault)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            guard let repository = VaultRepository(root, environment: environment) else {
-                update(root) { $0 = State() }
-                return
-            }
+            guard let repository = VaultRepository(root, environment: environment) else { return update(root, Self.look(at: nil, root)) }
             turn.withLock {
                 let committed = commit([], in: repository, root)
                 var (pushes, isComplete) = lock.withLock { (states[root]?.failed.map(\.push) ?? [], states[root]?.uncommitted.isEmpty != false) }
@@ -531,17 +594,16 @@ public final class VaultGitSync: @unchecked Sendable {
     func refresh(_ config: NanoKeyConfig) {
         for vault in config.allVaults {
             let root = Self.root(of: vault)
-            guard let repository = VaultRepository(root, environment: environment) else {
-                if lock.withLock({ states[root] != nil }) { update(root) { $0 = State() } }
-                continue
-            }
-            guard let unpushed = try? repository.unpushedCount() else { continue }
-            let failed = lock.withLock { states[root]?.failed ?? [] }
-            let settled = failed.filter { (try? repository.isPending($0.push)) == false }
+            let before = lock.withLock { states[root] ?? State() }
+            let repository = VaultRepository(root, environment: environment)
+            let look = Self.look(at: repository, root)
+            let settled = before.failed.filter { (try? repository?.isPending($0.push)) == false }
             update(root) {
-                $0.unpushed = unpushed
+                // A commit or a push came in between and has looked by itself, later than this.
+                guard $0 == before else { return }
                 $0.failed.removeAll(where: settled.contains)
                 if $0.uncommitted.isEmpty { $0.commitFailure = nil }
+                look(&$0)
             }
         }
     }

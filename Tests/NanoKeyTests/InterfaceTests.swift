@@ -180,7 +180,7 @@ final class MenuTests: XCTestCase {
         assertIsTidy(menu)
         // `config` variables can be filled without a master key.
         fill(.uninitialized, config: demoConfig)
-        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "初始化新密钥…", "导入恢复码…"] + bottom)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "初始化新密钥…", "导入恢复码…", "云同步：检查中…"] + bottom)
         XCTAssertEqual(titles(try vaults()), ["默认密钥库：default", "在访达中打开 default：/Users/demo/vaults", "设置 default 密钥库目录…", "清除 default 目录"])
         assertIsTidy(menu)
 
@@ -200,7 +200,7 @@ final class MenuTests: XCTestCase {
         for (count, submenuTitle) in cases {
             fill(.unlocked, grants: grants(count), config: demoConfig)
             let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
-            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle] + bottom)
+            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle, "云同步：检查中…"] + bottom)
             let more = try submenu(submenuTitle)
             XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（清内存）"], "nothing from the first level again")
             XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])
@@ -296,19 +296,46 @@ final class MenuTests: XCTestCase {
         XCTAssertFalse(try item("清除", in: vaults()).isEnabled)
     }
 
-    func testRepositoriesOutOfStepOfferARetry() throws {
-        fill(config: demoConfig, syncs: [
-            .init(vaultName: "default", unpushed: 2, failure: "推送失败：无法连接远端"), .init(vaultName: "work", unpushed: 1, isPushing: true)
-        ])
-        let menu = try vaults()
-        XCTAssertEqual(titles(menu).dropFirst().prefix(4), [
-            "default：2 个提交未推送，推送失败：无法连接远端", "重试推送同步", "work：1 个提交未推送，正在推送", "重试推送同步"
-        ])
-        XCTAssertFalse(try item("default：2", in: menu).isEnabled)
-        let retries = menu.items.filter { $0.title == "重试推送同步" }
-        XCTAssertEqual(retries.map(\.isEnabled), [true, false])
-        XCTAssertEqual(retries.map { $0.representedObject as? String }, ["default", "work"])
+    func testCloudSync() throws {
+        let everyState: [(sync: VaultSyncStatus, note: String, retry: String?)] = [
+            (.init(vaultName: "a", place: .unknown), "检查中…", nil),
+            (.init(vaultName: "b", place: .notGit), "仅本地（未初始化 Git）", nil),
+            (.init(vaultName: "c", place: .noRemote), "仅本地（未绑定远端仓库）", nil),
+            (.init(vaultName: "d", unpushed: 1, isPushing: true), "正在推送…", nil),
+            (.init(vaultName: "e", unpushed: 2, failure: "推送失败：无法连接远端"), "推送失败：无法连接远端（2 个提交待推送）", "重试同步 e"),
+            (.init(vaultName: "f", isPushing: true, failure: "提交失败：x"), "提交失败：x，正在推送…", "重试同步 f"),
+            (.init(vaultName: "g", unpushed: 3), "有 3 个提交待推送", "立即推送 g"),
+            (.init(vaultName: "h"), "已与远端同步", nil)
+        ]
+        fill(config: demoConfig, syncs: everyState.map(\.sync))
+        var menu = try submenu("云同步")
+        XCTAssertEqual(titles(menu), everyState.flatMap { ["\($0.sync.vaultName)：\($0.note)", $0.retry].compactMap { $0 } } + ["刷新同步状态"])
+        for item in menu.items where item.title.contains("：") { XCTAssertFalse(item.isEnabled, item.title) }
+        let retries = menu.items.filter { $0.representedObject != nil }
+        XCTAssertEqual(retries.map(\.isEnabled), [true, false, true])
+        XCTAssertEqual(retries.map { $0.representedObject as? String }, ["e", "f", "g"])
+        XCTAssertTrue(try item("刷新同步状态", in: menu).isEnabled)
         assertIsTidy(self.menu)
+        let order = titles(self.menu)
+        XCTAssertEqual(order.firstIndex { $0.hasPrefix("云同步") }.map { order[$0 + 1] }, "密钥与密钥库")
+        XCTAssertFalse(titles(try vaults()).contains { $0.contains("同步") || $0.contains("推送") }, "only in one place")
+
+        let title = { [self] (names: String) throws -> String in
+            fill(config: demoConfig, syncs: everyState.map(\.sync).filter { names.contains($0.vaultName) })
+            return try item("云同步").title
+        }
+        for (names, headline) in [
+            ("abcdegh", "e 同步失败"), ("defgh", "2 个库同步失败"), ("abcdgh", "正在推送…"), ("abcgh", "g 待推送（3）"),
+            ("abch", "检查中…"), ("bc", "未绑定远端仓库"), ("bch", "1/3 已同步（2 个仅本地）"), ("h", "已全部同步"), ("", "检查中…")
+        ] { XCTAssertEqual(try title(names), "云同步：" + headline, names) }
+        fill(config: demoConfig, syncs: ["x", "y"].map { .init(vaultName: $0, unpushed: 1) })
+        XCTAssertEqual(try item("云同步").title, "云同步：2 个库待推送")
+
+        fill(config: demoConfig)
+        menu = try submenu("云同步")
+        XCTAssertEqual(titles(menu), ["刷新同步状态"])
+        fill()
+        XCTAssertFalse(titles(self.menu).contains { $0.contains("云同步") }, "no vault, nothing to sync")
     }
 
     func testPreferences() throws {

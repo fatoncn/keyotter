@@ -162,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("初始化新密钥…", #selector(showGenerate), to: menu)
             add("导入恢复码…", #selector(showImport), to: menu)
         }
+        if !config.allVaults.isEmpty { addSync(status.syncs, to: addSubmenu("云同步：" + VaultSyncStatus.headline(status.syncs), to: menu)) }
         addKeysAndVaults(status, config, to: addSubmenu("密钥与密钥库", to: menu))
         addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
         add("查看调用日志…", #selector(showAuditLog), to: addSubmenu("其他", to: menu))
@@ -203,6 +204,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// On the first level, so that nobody takes a vault for pushed that is not.
+    private func addSync(_ syncs: [VaultSyncStatus], to menu: NSMenu) {
+        for sync in syncs {
+            addNote("\(sync.vaultName)：\(sync.note)", to: menu)
+            guard sync.state == .failed || sync.state == .pending else { continue }
+            let item = add((sync.state == .failed ? "重试同步 " : "立即推送 ") + sync.vaultName, #selector(retrySync), to: menu)
+            item.representedObject = sync.vaultName
+            item.isEnabled = !sync.isPushing
+        }
+        if !syncs.isEmpty { menu.addItem(.separator()) }
+        add("刷新同步状态", #selector(refreshSync), to: menu)
+    }
+
     /// Without a master key only the vault directories are left: creating the first key is offered one level up.
     private func addKeysAndVaults(_ status: AgentStatus, _ config: NanoKeyConfig, to menu: NSMenu) {
         let keys = status.keys
@@ -211,13 +225,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
         }
         if !keys.isEmpty { menu.addItem(.separator()) }
-        for sync in status.syncs {
-            addNote("\(sync.vaultName)：\(sync.note)", to: menu)
-            let item = add("重试推送同步", #selector(retrySync), to: menu)
-            item.representedObject = sync.vaultName
-            item.isEnabled = !sync.isPushing
-        }
-        if !status.syncs.isEmpty { menu.addItem(.separator()) }
         if let current = config.effectiveDefaultVault {
             let choices = addSubmenu("默认密钥库：\(current.name)", to: menu)
             for vault in config.allVaults {
@@ -345,6 +352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let name = sender.representedObject as? String else { return }
         service.retrySync(vaultName: name)
     }
+
+    @objc private func refreshSync() { service.refreshSync() }
 
     @objc private func clearVaultDirectory() { updateConfig { $0.defaultVaultDir = nil } }
     @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }

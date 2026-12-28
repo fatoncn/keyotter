@@ -376,7 +376,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
         let changed = try cli("status").stdout
-        XCTAssertTrue(changed.contains("密钥库 default（默认）：\(vaults) · 主密钥 default\n默认预选时长：30 分钟\n默认预选范围：仅本次\n"), changed)
+        XCTAssertTrue(changed.contains("密钥库 default（默认）：\(vaults) · 主密钥 default\n云同步 default：仅本地（未初始化 Git）\n默认预选时长：30 分钟\n默认预选范围：仅本次\n"), changed)
 
         XCTAssertEqual(try cli("config", "--clear-vault-dir", "--default-scope", "session").status, 0)
         XCTAssertNil(service.config.defaultVaultDir)

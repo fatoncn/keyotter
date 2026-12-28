@@ -142,7 +142,7 @@ final class VaultRepositoryTests: GitTestCase {
         try makeRepository(work)
         try write("1", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
-        XCTAssertEqual(try repository.unpushedCount(), 0, "nowhere to push")
+        XCTAssertNil(try repository.unpushedCount(), "nowhere to push")
         XCTAssertNoThrow(try repository.push())
 
         try git("init", "--quiet", "--bare", bare)
@@ -166,7 +166,7 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertEqual(try subjects(bare).count, 1)
 
         try git("checkout", "--quiet", "--detach")
-        XCTAssertEqual(try repository.unpushedCount(), 0, "no branch to push to")
+        XCTAssertNil(try repository.unpushedCount(), "no branch to push to")
         XCTAssertNoThrow(try repository.push())
     }
 
@@ -203,7 +203,7 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertEqual(try git("config", "branch.draft.remote"), ".")
         try write("2", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
-        XCTAssertEqual(try repository.unpushedCount(), 0)
+        XCTAssertNil(try repository.unpushedCount())
         try repository.push()
         XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
 
@@ -311,6 +311,8 @@ final class VaultGitSyncTests: GitTestCase {
         try service.start()
     }
 
+    private var sync: VaultSyncStatus { service.status.syncs.first { $0.vaultName == "work" }! }
+
     private func nanokey(_ arguments: String..., input: String = "", line: UInt = #line) throws {
         let output = try start(Self.cliPath, arguments, input: input, environment: environment)()
         XCTAssertEqual(output.status, 0, output.stderr, line: line)
@@ -374,9 +376,9 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try files(), ["M .nanokey.json", "D conf.yaml"])
         XCTAssertEqual(try subjects().prefix(2), ["nanokey: risk conf.yaml (FLAG)", "nanokey: risk conf.yaml (MODE)"])
         XCTAssertEqual(try subjects().count, count + 5)
-        try waitUntil("the last push") { try subjects(bare) == subjects() && service.status.syncs.isEmpty }
+        try waitUntil("the last push") { try subjects(bare) == subjects() && sync.state == .synced }
         XCTAssertFalse(try git("log", "--patch", "--format=%B", in: bare).contains(canary))
-        XCTAssertFalse(try cli("status").stdout.contains("Git 同步"))
+        XCTAssertTrue(try cli("status").stdout.contains("\n云同步 default：仅本地（未初始化 Git）\n云同步 work：已与远端同步\n"))
         XCTAssertEqual(try git("status", "--short"), "?? notes.txt")
     }
 
@@ -394,7 +396,47 @@ final class VaultGitSyncTests: GitTestCase {
         }
         XCTAssertEqual(try subjects(outer), [])
         XCTAssertEqual(try git("status", "--short", in: outer), "?? vaults/", "nothing staged")
-        XCTAssertEqual(service.status.syncs, [])
+        waitUntil("both") { service.status.syncs.map(\.state) == [.localNotGit, .localNotGit] }
+    }
+
+    /// Whatever may pass for being in step with a remote, but is not.
+    func testEveryVaultHasAState() throws {
+        try setUpBothKeys()
+        try makeRepository(work)
+        try startService()
+        let expect = { [self] (state: VaultSyncStatus.State, note: String, line: UInt) in
+            service.refreshSync()
+            waitUntil(note, line: line) { sync.state == state && sync.note == note }
+            XCTAssertEqual(service.status.syncs.map(\.vaultName), ["default", "work"], line: line)
+            let output = try cli("status").stdout
+            XCTAssertTrue(output.contains("\n云同步 work：\(note)\n"), output, line: line)
+        }
+        try expect(.localNoRemote, "仅本地（未绑定远端仓库）", #line)
+        try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: "v")
+        try expect(.localNoRemote, "仅本地（未绑定远端仓库）", #line)
+        // Known by name only.
+        try git("config", "branch.main.remote", "team")
+        try git("config", "branch.main.merge", "refs/heads/main")
+        try expect(.localNoRemote, "仅本地（未绑定远端仓库）", #line)
+        try git("init", "--quiet", "--bare", "--initial-branch=main", bare)
+        try git("config", "remote.team.url", bare)
+        try expect(.pending, "有 1 个提交待推送", #line)
+        service.retrySync(vaultName: "work")
+        try waitUntil("the push") { try subjects(bare).count == 1 }
+        // Nothing is fetched for this remote, so only the address tells where the commits are.
+        try git("config", "remote.team.fetch", "+refs/heads/*:refs/remotes/team/*")
+        try git("fetch", "--quiet", "team")
+        try expect(.synced, "已与远端同步", #line)
+        try git("config", "branch.main.remote", ".")
+        try expect(.localNoRemote, "仅本地（未绑定远端仓库）", #line)
+        let config = try String(contentsOfFile: work + "/.git/config", encoding: .utf8)
+        try write("[", to: work + "/.git/config")
+        try expect(.failed, "无法读取 Git 仓库", #line)
+        service.retrySync(vaultName: "work")
+        try expect(.failed, "无法读取 Git 仓库", #line)
+        try write(config, to: work + "/.git/config")
+        try git("config", "branch.main.remote", "team")
+        try expect(.synced, "已与远端同步", #line)
     }
 
     func testAnUnreachableRemoteLosesNothingAndCanBeRetried() throws {
@@ -404,13 +446,13 @@ final class VaultGitSyncTests: GitTestCase {
         // Without the app nobody waits for the push.
         try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: canary)
         try startService()
-        waitUntil("noticed at launch") { service.status.syncs.map(\.unpushed) == [1] }
+        waitUntil("noticed at launch") { sync.state == .pending && sync.unpushed == 1 }
         try nanokey("set", "-v", "work", "--file", "a.yaml", "ONE", input: canary + "-2")
         XCTAssertEqual(try subjects().count, 2)
-        let failed = [VaultSyncStatus(vaultName: "work", unpushed: 2, failure: "推送失败：找不到远端仓库")]
-        waitUntil("the failure") { service.status.syncs == failed }
+        let failed = VaultSyncStatus(vaultName: "work", unpushed: 2, failure: "推送失败：找不到远端仓库")
+        waitUntil("the failure") { sync == failed }
         let status = try cli("status")
-        XCTAssertTrue(status.stdout.contains("\nGit 同步 work：2 个提交未推送，推送失败：找不到远端仓库\n"), status.stdout)
+        XCTAssertTrue(status.stdout.contains("\n云同步 work：推送失败：找不到远端仓库（2 个提交待推送）\n"), status.stdout)
         XCTAssertEqual(status.status, 0)
 
         XCTAssertEqual(rename(bare + "-away", bare), 0)
@@ -418,11 +460,11 @@ final class VaultGitSyncTests: GitTestCase {
             let delegate = AppDelegate(service: service, pasteboard: NSPasteboard.withUniqueName())
             let menu = NSMenu()
             delegate.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
-            let vaults = try XCTUnwrap(menu.items.first { $0.title == "密钥与密钥库" }?.submenu)
-            let retry = try XCTUnwrap(vaults.items.first { $0.title == "重试推送同步" })
+            let syncs = try XCTUnwrap(menu.items.first { $0.title == "云同步：work 同步失败" }?.submenu)
+            let retry = try XCTUnwrap(syncs.items.first { $0.title == "重试同步 work" })
             _ = (retry.target as? NSObject)?.perform(try XCTUnwrap(retry.action), with: retry)
         }
-        waitUntil("the retry") { service.status.syncs.isEmpty }
+        waitUntil("the retry") { sync.state == .synced }
         XCTAssertEqual(try subjects(bare), try subjects())
     }
 
@@ -449,20 +491,20 @@ final class VaultGitSyncTests: GitTestCase {
             XCTAssertEqual(try subjects(bare).count, count - 1, "waits for its turn")
             close(fd)
             try checkRemote(count, #line)
-            waitUntil("the end of the push") { service?.status.syncs.contains(where: \.isPushing) != true }
+            waitUntil("the end of the push") { service == nil || !sync.isPushing }
             try checkRemote(count, #line)
             try git("checkout", "--quiet", "main")
         }
 
         XCTAssertEqual(rename(bare, bare + "-away"), 0)
         try nanokey("set", "-v", "work", "--file", "a3.yaml", "--name", "x", "ONE", input: "v")
-        waitUntil("the failure") { service.status.syncs.first?.failure != nil }
+        waitUntil("the failure") { sync.failure != nil }
         try commitDraft()
         XCTAssertTrue(try cli("status").stdout.contains("推送失败：找不到远端仓库"), "still known on the other branch")
         XCTAssertEqual(rename(bare + "-away", bare), 0)
         service.retrySync(vaultName: "work")
         try checkRemote(3, #line)
-        waitUntil("the end of the retry") { service.status.syncs.first.map { !$0.isPushing && $0.failure == nil } ?? true }
+        waitUntil("the end of the retry") { !sync.isPushing && sync.failure == nil }
         try checkRemote(3, #line)
     }
 
@@ -478,8 +520,8 @@ final class VaultGitSyncTests: GitTestCase {
         let retry = { [self] in
             service.retrySync(vaultName: "work")
             usleep(1_500_000)
-            waitUntil("the end of the retry") { !service.status.syncs.contains(where: \.isPushing) }
-            XCTAssertEqual(service.status.syncs.map(\.failure), [failure])
+            waitUntil("the end of the retry") { !sync.isPushing }
+            XCTAssertEqual(sync.failure, failure)
             XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
         }
         let onDraft = { [self] in
@@ -500,7 +542,7 @@ final class VaultGitSyncTests: GitTestCase {
         try git("checkout", "--quiet", "main")
         XCTAssertEqual(rename(bare, bare + "-away"), 0)
         try nanokey("set", "-v", "work", "--file", "b.yaml", "--name", "x", "ONE", input: "v")
-        waitUntil("the failed push") { service.status.syncs.first.map { !$0.isPushing && $0.failure?.hasPrefix("推送失败") == true } == true }
+        waitUntil("the failed push") { !sync.isPushing && sync.failure?.hasPrefix("推送失败") == true }
         try write("", to: lockFile)
         try nanokey("set", "-v", "work", "--file", "b.yaml", "ONE", input: "w")
         XCTAssertEqual(unlink(lockFile), 0)
@@ -541,11 +583,11 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(offline.stderr, "nanokey: 已写入，但 Git 同步没有完成：提交失败：另一个 Git 操作正在进行\n")
         try startService()
         try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: canary)
-        XCTAssertEqual(service.status.syncs, [VaultSyncStatus(vaultName: "work", unpushed: 0, failure: "提交失败：另一个 Git 操作正在进行")])
-        XCTAssertTrue(try cli("status").stdout.contains("Git 同步 work：提交失败"), "looking again does not forget it")
+        XCTAssertEqual(sync, VaultSyncStatus(vaultName: "work", failure: "提交失败：另一个 Git 操作正在进行"))
+        XCTAssertTrue(try cli("status").stdout.contains("云同步 work：提交失败"), "looking again does not forget it")
         XCTAssertEqual(unlink(work + "/.git/index.lock"), 0)
         service.retrySync(vaultName: "work")
-        try waitUntil("the retry") { try service.status.syncs.isEmpty && !subjects(bare).isEmpty }
+        try waitUntil("the retry") { try sync.state == .synced && !subjects(bare).isEmpty }
         XCTAssertEqual(try subjects(bare), ["nanokey: set a.yaml (ONE)"])
     }
 
@@ -558,11 +600,11 @@ final class VaultGitSyncTests: GitTestCase {
         try waitUntil("the first push") { try subjects(bare).count == 1 }
         try write("", to: work + "/.git/refs/heads/main.lock")
         try nanokey("risk", "-v", "work", "--file", "a.yaml", "ONE", "config")
-        XCTAssertEqual(service.status.syncs, [VaultSyncStatus(vaultName: "work", unpushed: 0, failure: "提交失败：另一个 Git 操作正在进行")])
+        XCTAssertEqual(sync, VaultSyncStatus(vaultName: "work", failure: "提交失败：另一个 Git 操作正在进行"))
         XCTAssertTrue(try git("status", "--short").contains("D  a.yaml"), "staged")
         XCTAssertEqual(unlink(work + "/.git/refs/heads/main.lock"), 0)
         service.retrySync(vaultName: "work")
-        try waitUntil("the retry") { try service.status.syncs.isEmpty && subjects(bare).count == 2 }
+        try waitUntil("the retry") { try sync.state == .synced && subjects(bare).count == 2 }
         XCTAssertEqual(try files(), ["M .nanokey.json", "D a.yaml"])
         XCTAssertEqual(try git("status", "--short"), "")
         XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".nanokey.json")
@@ -634,7 +676,7 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try contents(), before.files)
         XCTAssertEqual(try git("status", "--short"), before.status)
         XCTAssertEqual(try git("rev-parse", "HEAD"), before.head)
-        XCTAssertEqual(service.status.syncs, [], "nothing to make up for")
+        XCTAssertNil(sync.failure, "nothing to make up for")
 
         // It also is one half when only the settings are ignored, and none when both are.
         try git("rm", "--quiet", "--cached", ".nanokey.json")
@@ -688,7 +730,7 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try files(), ["M .nanokey.json", "A b.yaml"])
         try nanokey("set", "-v", "work", "--file", "b.yaml", "ONE", input: "new")
         XCTAssertEqual(try files(), ["M b.yaml"])
-        try waitUntil("both pushes") { try service.status.syncs.isEmpty && subjects(bare).count == 6 }
+        try waitUntil("both pushes") { try sync.state == .synced && subjects(bare).count == 6 }
 
         // After a restart and without the rule, `dev.env` still is `config` everywhere, until it is moved as a whole.
         service.stop()
@@ -723,7 +765,7 @@ final class VaultGitSyncTests: GitTestCase {
         }
         for finish in running { XCTAssertEqual(finish().status, 0) }
         XCTAssertEqual(try git("status", "--short"), "")
-        try waitUntil("all of them") { try service.status.syncs.isEmpty && subjects(bare) == subjects() }
+        try waitUntil("all of them") { try sync.state == .synced && subjects(bare) == subjects() }
         XCTAssertGreaterThan(try subjects(bare).count, 0)
     }
 }

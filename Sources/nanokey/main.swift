@@ -664,7 +664,7 @@ func showStatus() throws {
     for vault in config.allVaults {
         print("密钥库 \(vault.name)\(vault.name == preferred ? "（默认）" : "")：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
     }
-    for sync in status.syncs { print("Git 同步 \(sync.vaultName)：\(sync.note)") }
+    for sync in status.syncs { print("云同步 \(sync.vaultName)：\(sync.note)") }
     print("默认预选时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {

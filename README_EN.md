@@ -154,14 +154,16 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 **Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk` or `meta` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
 
 - Only the vault file and `.nanokey.json` that were written are committed. Each is committed as a whole, including changes of your own in it that were not committed yet. Staged, modified and untracked files at **other paths** stay as they are.
-- A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one. After a failed commit, 「重试推送同步」 commits to the branch that is checked out then and pushes it; if the commit fails again, that branch is not pushed.
+- A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one. After a failed commit, 「重试同步 <name>」 (retry) commits to the branch that is checked out then and pushes it; if the commit fails again, that branch is not pushed.
 - When the current branch tracks another local branch, or no branch is checked out, writes are committed but not pushed.
 - Files excluded by `.gitignore` are never forced in. They are left out, and the rest of the write is committed as usual.
 - Switching a variable between `config` and an encrypted level changes both of these files. When `.gitignore` excludes only one of them, `risk` and `set --risk` refuse to switch and change nothing, because the remote would lose the variable. Adjust `.gitignore` first.
 - Commit messages look like `nanokey: set webapp/dev.yaml (API_TOKEN)` and never hold a value or the text of `--reason`.
 - These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them and leaves the rest to you.
-- Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. 「密钥与密钥库」 in the menu and `nanokey status` show what went wrong, 「重试推送同步」 tries again, and the next write pushes earlier commits of the same branch as well.
-- Known limitation: when the commit itself fails while the app is not running, the CLI says so once on stderr. Starting or restarting the app does not make up for it: run `git add` and `git commit` in the vault directory yourself.
+- Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. The next write pushes earlier commits of the same branch as well.
+- 「云同步：…」 (cloud sync) in the menu sums up how things stand, such as 「已全部同步」 (everything is synced) or 「work 同步失败」 (work failed). Open it for the state of each vault directory, with 「重试同步 <name>」 after a failure and 「立即推送 <name>」 (push now) for commits that wait. `nanokey status` lists them as well.
+- 「已与远端同步」 (synced) means that every commit of the current local branch was pushed. It does not look for new commits at the remote.
+- Known limitation: when the commit itself fails while the app is not running, the CLI says so once on stderr. Starting or restarting the app does not make up for it, and 「云同步」 does not show it: run `git add` and `git commit` in the vault directory yourself.
 - New commits at the remote are never merged for you: run `git pull` yourself.
 - Without a remote nothing is pushed. A vault directory somewhere below the top level of another repository is left alone.
 
@@ -314,7 +316,7 @@ unset SOPS_AGE_KEY
 ## Command Reference
 
 ```sh
-nanokey status                                  # state, master keys, vault directories, active grants
+nanokey status                                  # state, master keys, vault directories and their sync state, active grants
 nanokey list                                    # or -v <directory>, or --all
 nanokey recipient                               # public key; or --key <key>, or -v <directory>
 nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]; --desc adds names

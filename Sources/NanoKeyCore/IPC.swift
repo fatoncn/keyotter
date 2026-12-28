@@ -77,7 +77,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
     /// Every master key, the default one first.
     public let keys: [Key]
     public let grants: [Grant]
-    /// The vault directories whose repository is not in step with its remote.
+    /// Every vault directory, in the order of `NanoKeyConfig.allVaults`.
     public var syncs: [VaultSyncStatus] = []
 }
 
