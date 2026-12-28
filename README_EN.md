@@ -128,7 +128,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥与密钥库」 can also create or import further master keys, show each vault directory in Finder, and copy public keys, which are not secrets and need no Touch ID.
 
-While grants are active, the menu lists the first 2. Click one to revoke it, or hover over it for the full variable names and path. All grants and 「收回全部免弹授权（清内存）」 (revoke everything) are under 「授权管理与收回」 (manage and revoke grants), which reads 「更多授权与收回（共 N 条）」 when there are more than 2.
+While grants are active, the menu lists the first 2. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
 
 ## Best Practices
 

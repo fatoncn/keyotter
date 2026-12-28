@@ -193,16 +193,47 @@ final class MenuTests: XCTestCase {
     }
 
     func testTheFirstLevelShowsTwoGrantsAtMost() throws {
-        for (count, submenuTitle) in [(1, "授权管理与收回"), (2, "授权管理与收回"), (4, "更多授权与收回（共 4 条）")] {
+        let cases = [(1, "授权管理与收回"), (2, "授权管理与收回"), (3, "更多授权与收回（另 1 条）"), (4, "更多授权与收回（另 2 条）")]
+        for (count, submenuTitle) in cases {
             fill(.unlocked, grants: grants(count), config: demoConfig)
             let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
             XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…", "查看调用日志…"] + rows.prefix(2) + [submenuTitle] + bottom)
-            let all = try submenu(submenuTitle)
-            XCTAssertEqual(titles(all), rows + ["收回全部免弹授权（清内存）"])
-            XCTAssertEqual(all.items.prefix(count).map { $0.representedObject as? String }, (0..<count).map { "\($0)" })
-            XCTAssertEqual(try item("收回全部", in: all).keyEquivalent, "l")
-            XCTAssertEqual(try item("收回全部", in: all).keyEquivalentModifierMask, .command)
+            let more = try submenu(submenuTitle)
+            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（清内存）"], "nothing from the first level again")
+            XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])
+            let ids = { (menu: NSMenu) in menu.items.compactMap { $0.representedObject as? String } }
+            XCTAssertEqual(ids(menu), (0..<min(count, 2)).map { "\($0)" })
+            XCTAssertEqual(ids(more), (0..<count).dropFirst(2).map { "\($0)" })
+            XCTAssertEqual(try item("收回全部", in: more).keyEquivalent, "l")
+            XCTAssertEqual(try item("收回全部", in: more).keyEquivalentModifierMask, .command)
             assertIsTidy(menu)
+        }
+        fill(.unlocked, config: demoConfig)
+        XCTAssertFalse(titles(menu).contains { $0.contains("授权管理") || $0.contains("更多授权") })
+        assertIsTidy(menu)
+    }
+
+    func testCommandLReachesBothFormsOfTheSubmenu() throws {
+        _ = NSApplication.shared  // dispatches key equivalents
+        var template = Array("/private/tmp/nk-XXXXXX".utf8CString)
+        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let service = AgentService(
+            store: KeyStore(directory: directory), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false }
+        )
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let delegate = AppDelegate(service: service, pasteboard: pasteboard)
+        // Built here and handed to the menu directly: nothing is typed.
+        let commandL = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
+            characters: "l", charactersIgnoringModifiers: "l", isARepeat: false, keyCode: 37
+        ))
+        for count in 1...4 {
+            fill(.unlocked, grants: grants(count), config: demoConfig, delegate: delegate)
+            let generation = service.currentLockGeneration
+            XCTAssertTrue(menu.performKeyEquivalent(with: commandL), "\(count)")
+            XCTAssertEqual(service.currentLockGeneration, generation + 1, "\(count)")
         }
     }
 
@@ -217,9 +248,9 @@ final class MenuTests: XCTestCase {
             )
         }
         fill(.unlocked, grants: grants, config: demoConfig)
-        let all = try submenu("更多授权与收回")
-        let rows = (menu.items + all.items).filter { $0.representedObject is String }
-        XCTAssertEqual(rows.count, 6)
+        let more = try submenu("更多授权与收回")
+        let rows = (menu.items + more.items).filter { $0.representedObject is String }
+        XCTAssertEqual(rows.count, 4)
         for row in rows {
             XCTAssertLessThanOrEqual(row.title.count, 48, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
