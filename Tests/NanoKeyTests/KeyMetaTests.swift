@@ -477,6 +477,35 @@ final class KeyMetaWindowTests: XCTestCase {
         XCTAssertEqual(origin(300, 900), NSPoint(x: 10, y: 60), "the buttons are at the bottom")
     }
 
+    /// The whole content is in the window, down to the buttons, which come last.
+    private func assertFits(_ panel: NSPanel, _ host: NSHostingController<ApprovalView>, maximum: CGFloat, line: UInt = #line) {
+        let content = panel.contentRect(forFrameRect: panel.frame).size
+        let needed = host.sizeThatFits(in: NSSize(width: 520, height: CGFloat.greatestFiniteMagnitude))
+        XCTAssertEqual(content.width, 520, line: line)
+        XCTAssertGreaterThan(content.height, 400, line: line)
+        XCTAssertEqual(content.height, needed.height, accuracy: 1, line: line)
+        XCTAssertEqual(host.view.frame.size, content, line: line)
+        XCTAssertLessThanOrEqual(panel.frame.height, maximum, line: line)
+    }
+
+    /// Without `sizingOptions` SwiftUI never resizes the window, like macOS 15 before it is presented.
+    func testWindowIsSizedWithoutWaitingForSwiftUI() throws {
+        let style: NSWindow.StyleMask = [.titled, .closable, .utilityWindow]
+        let titleBar = NSPanel.frameRect(forContentRect: .zero, styleMask: style).height
+        for maximum: CGFloat in [620, 720, 900] {
+            let host = NSHostingController(rootView: ApprovalView(request: request(try vaults(5, 9)), maximumHeight: maximum - titleBar) { _ in })
+            host.sizingOptions = []
+            let panel = NSPanel(contentViewController: host)
+            panel.styleMask = style
+            panel.setContentSize(NSSize(width: 1, height: 1))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            XCTAssertEqual(panel.contentLayoutRect, NSRect(x: 0, y: 0, width: 1, height: 1), "nothing else resizes it")
+            ApprovalWindow.fit(panel, to: host)
+            assertFits(panel, host, maximum: maximum)
+            XCTAssertFalse(panel.isVisible)
+        }
+    }
+
     func testRealWindowFitsTheScreen() throws {
         let queue = ApprovalQueue()
         let window = ApprovalWindow(queue: queue) {}
@@ -487,8 +516,8 @@ final class KeyMetaWindowTests: XCTestCase {
         while shown == nil, Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
         let panel = try XCTUnwrap(shown)
         XCTAssertFalse(panel.isVisible)
-        XCTAssertEqual(panel.contentLayoutRect.width, 520)
-        XCTAssertLessThanOrEqual(panel.frame.height, NSScreen.main?.visibleFrame.height ?? 720)
+        let host = try XCTUnwrap(panel.contentViewController as? NSHostingController<ApprovalView>)
+        assertFits(panel, host, maximum: NSScreen.main?.visibleFrame.height ?? 720)
         queue.onPresent?(nil)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     }

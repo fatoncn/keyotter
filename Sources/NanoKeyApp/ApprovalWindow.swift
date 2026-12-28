@@ -37,8 +37,10 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         let style: NSWindow.StyleMask = [.titled, .closable, .utilityWindow]
         let titleBar = NSPanel.frameRect(forContentRect: .zero, styleMask: style).height
         let view = ApprovalView(request: request, maximumHeight: Self.screen.height - titleBar) { [queue] in queue.decide(request.id, $0) }
-        let panel = NSPanel(contentViewController: NSHostingController(rootView: view))
+        let host = NSHostingController(rootView: view)
+        let panel = NSPanel(contentViewController: host)
         panel.styleMask = style
+        Self.fit(panel, to: host)
         panel.title = "NanoKey"
         panel.level = .modalPanel
         panel.hidesOnDeactivate = false
@@ -49,6 +51,11 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         panel.center()
         self.panel = panel
         present(panel)
+    }
+
+    /// A new panel is one point wide until SwiftUI resizes it, which on macOS 15 may be after it has been centered and presented.
+    static func fit(_ panel: NSPanel, to host: NSHostingController<some View>) {
+        panel.setContentSize(host.sizeThatFits(in: NSSize(width: ApprovalView.width, height: .greatestFiniteMagnitude)))
     }
 
     private static var screen: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720) }
