@@ -352,6 +352,18 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try subjects(bare), try subjects())
     }
 
+    func testTheInternalPushTakesNothingElse() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "--allow-empty", "-m", "first")
+        for extra in ["extra", "--force"] {
+            let output = try start(Self.cliPath, ["--internal-git-push", "work", extra], environment: environment)()
+            XCTAssertEqual(output.status, 2, output.stderr)
+            XCTAssertTrue(output.stderr.contains("有多余或无法识别的参数"), output.stderr)
+        }
+        XCTAssertEqual(try git("for-each-ref", in: bare), "")
+    }
+
     func testAFailedCommitIsRememberedAndRetried() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)

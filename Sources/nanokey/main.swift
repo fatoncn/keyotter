@@ -742,8 +742,9 @@ func main(_ arguments: [String]) throws {
         let key = try client().fetchSopsKey(nonce: options.positional("编号"))
         try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
     case "--internal-git-push":
-        let vault = try KeyStore.standard.loadConfig().vault(named: options.positional("密钥库"))
-        try VaultRepository(vault.path)?.push()
+        let name = try options.positional("密钥库")
+        try options.finish()
+        try VaultRepository(KeyStore.standard.loadConfig().vault(named: name).path)?.push()
     case "help", "--help", "-h": print(usage)
     default: throw UsageError(message: "未知命令")
     }
