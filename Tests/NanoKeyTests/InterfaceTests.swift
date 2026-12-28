@@ -171,23 +171,25 @@ final class MenuTests: XCTestCase {
         config.defaultVaultDir = "/Users/demo/vaults"
         return config
     }()
-    private let bottom = ["密钥与密钥库", "偏好设置", "NanoKey v9.9.9", "检查更新…", "退出 NanoKey"]
+    private let bottom = ["密钥与密钥库", "偏好设置", "其他", "NanoKey v9.9.9", "检查更新…", "退出 NanoKey"]
 
     func testStructureInEveryState() throws {
         fill(.uninitialized)
-        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "初始化新密钥…", "导入恢复码…"] + bottom)
         XCTAssertEqual(titles(try vaults()), ["设置 default 密钥库目录…", "清除 default 目录"])
         assertIsTidy(menu)
         // `config` variables can be filled without a master key.
         fill(.uninitialized, config: demoConfig)
-        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
+        XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "初始化新密钥…", "导入恢复码…"] + bottom)
         XCTAssertEqual(titles(try vaults()), ["默认密钥库：default", "在访达中打开 default：/Users/demo/vaults", "设置 default 密钥库目录…", "清除 default 目录"])
         assertIsTidy(menu)
 
         fill(.locked)
-        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…", "查看调用日志…"] + bottom)
-        XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false, false, true, false, false, true, false, false, false])
+        XCTAssertEqual(titles(menu), ["受保护中 · 无活动免弹授权", "快速填密…"] + bottom)
+        XCTAssertEqual(menu.items.map(\.isSeparatorItem), [false, true, false, true, false, false, false, true, false, false, false])
         XCTAssertEqual(try item("退出").keyEquivalent, "q")
+        XCTAssertEqual(titles(try submenu("其他")), ["查看调用日志…"])
+        XCTAssertEqual(try item("查看调用日志…", in: submenu("其他")).action, NSSelectorFromString("showAuditLog"))
         XCTAssertFalse(try item("NanoKey v").isEnabled)
         XCTAssertTrue(try item("检查更新…").isEnabled)
         assertIsTidy(menu)
@@ -198,7 +200,7 @@ final class MenuTests: XCTestCase {
         for (count, submenuTitle) in cases {
             fill(.unlocked, grants: grants(count), config: demoConfig)
             let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
-            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…", "查看调用日志…"] + rows.prefix(2) + [submenuTitle] + bottom)
+            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle] + bottom)
             let more = try submenu(submenuTitle)
             XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（清内存）"], "nothing from the first level again")
             XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])

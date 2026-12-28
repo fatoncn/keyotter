@@ -149,9 +149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         // `config` variables need no master key.
-        if isInitialized || !config.allVaults.isEmpty { addQuickFill(hotKey, to: menu) }
-        add("查看调用日志…", #selector(showAuditLog), to: menu)
-        menu.addItem(.separator())
+        if isInitialized || !config.allVaults.isEmpty {
+            addQuickFill(hotKey, to: menu)
+            menu.addItem(.separator())
+        }
 
         if !status.grants.isEmpty {
             addGrants(status.grants, in: config.allVaults, to: menu)
@@ -163,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         addKeysAndVaults(status, config, to: addSubmenu("密钥与密钥库", to: menu))
         addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
+        add("查看调用日志…", #selector(showAuditLog), to: addSubmenu("其他", to: menu))
         menu.addItem(.separator())
         addNote(version, to: menu)
         add("检查更新…", #selector(checkForUpdates), to: menu)
