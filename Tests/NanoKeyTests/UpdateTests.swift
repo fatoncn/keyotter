@@ -157,8 +157,6 @@ final class UpdateReminderTests: XCTestCase {
 
     private func environment(
         _ transport: @escaping UpdateChecker.Transport,
-        ghPaths: [String] = [],
-        ghRunner: UpdateChecker.GHRunner? = nil,
         installUpdate: (@Sendable (AvailableUpdate) async throws -> Void)? = nil
     ) -> UpdateEnvironment {
         UpdateEnvironment(
@@ -166,8 +164,6 @@ final class UpdateReminderTests: XCTestCase {
             now: { self.now },
             sleep: { _ in throw CancellationError() },
             transport: transport,
-            ghPaths: ghPaths,
-            ghRunner: ghRunner,
             present: {
                 self.presented.append($0)
             },

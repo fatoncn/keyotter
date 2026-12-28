@@ -104,23 +104,14 @@ public enum SelfUpdateError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Download outcome distinguishing HTTP 404 (eligible for `gh` fallback) from other errors.
-public enum AssetDownloadResult: Sendable {
-    case success(Data)
-    case notFound
-}
-
 public struct SelfUpdateDependencies: Sendable {
-    public typealias HTTPDownloader = @Sendable (_ url: URL, _ maxBytes: Int) async throws -> AssetDownloadResult
-    public typealias GHAssetDownloader = @Sendable (_ tag: String, _ zipName: String, _ sigName: String, _ ghPaths: [String]) async throws -> (zip: Data, sig: Data)
+    public typealias HTTPDownloader = @Sendable (_ url: URL, _ maxBytes: Int) async throws -> Data
 
     public var targetAppURL: URL
     public var currentVersion: SemVer?
     public var publicKeyBase64: String
     public var isBusy: @Sendable () -> Bool
     public var httpDownload: HTTPDownloader
-    public var ghPaths: [String]
-    public var ghDownload: GHAssetDownloader
     public var openExecutable: String
     public var mvExecutable: String
     public var maxWaitTenths: Int
@@ -133,8 +124,6 @@ public struct SelfUpdateDependencies: Sendable {
         publicKeyBase64: String = SelfUpdater.releasePublicKeyBase64,
         isBusy: @escaping @Sendable () -> Bool = { false },
         httpDownload: @escaping HTTPDownloader = { try await SelfUpdater.defaultHTTPDownload(url: $0, maxBytes: $1) },
-        ghPaths: [String] = UpdateChecker.defaultGHPaths,
-        ghDownload: @escaping GHAssetDownloader = { try await SelfUpdater.defaultGHDownload(tag: $0, zipName: $1, sigName: $2, ghPaths: $3) },
         openExecutable: String = "/usr/bin/open",
         mvExecutable: String = "/bin/mv",
         maxWaitTenths: Int = 150,
@@ -146,8 +135,6 @@ public struct SelfUpdateDependencies: Sendable {
         self.publicKeyBase64 = publicKeyBase64
         self.isBusy = isBusy
         self.httpDownload = httpDownload
-        self.ghPaths = ghPaths
-        self.ghDownload = ghDownload
         self.openExecutable = openExecutable
         self.mvExecutable = mvExecutable
         self.maxWaitTenths = maxWaitTenths
@@ -220,56 +207,15 @@ public enum SelfUpdater {
         return try await delegate.run(request: request, in: session)
     }
 
-    public static func defaultHTTPDownload(url: URL, maxBytes: Int) async throws -> AssetDownloadResult {
+    public static func defaultHTTPDownload(url: URL, maxBytes: Int) async throws -> Data {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue("NanoKey-Updater", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await downloadResponse(for: request, maxBytes: maxBytes, timeout: 60)
         guard let http = response as? HTTPURLResponse else {
             throw SelfUpdateError.downloadFailed("无效的 HTTP 响应")
         }
-        if http.statusCode == 200 { return .success(data) }
-        if http.statusCode == 404 { return .notFound }
-        throw SelfUpdateError.downloadFailed("HTTP \(http.statusCode)")
-    }
-
-    public static func defaultGHDownload(
-        tag: String,
-        zipName: String,
-        sigName: String,
-        ghPaths: [String]
-    ) async throws -> (zip: Data, sig: Data) {
-        guard UpdateChecker.isValidReleaseTag(tag) else {
-            throw SelfUpdateError.invalidReleaseTag(tag)
-        }
-        guard let gh = UpdateChecker.locateGH(in: ghPaths) else {
-            throw SelfUpdateError.downloadFailed("匿名下载返回 404，且未找到已安装的 gh CLI")
-        }
-        return try await Task.detached(priority: .userInitiated) {
-            let dir = try makeSecureTempDirectory(prefix: "nk-gh-")
-            defer { try? FileManager.default.removeItem(at: dir) }
-            do {
-                _ = try Subprocess(
-                    gh,
-                    [
-                        "release", "download", tag,
-                        "--repo", UpdateChecker.repositorySlug,
-                        "--dir", dir.path,
-                        "--pattern", zipName,
-                        "--pattern", sigName
-                    ],
-                    environment: UpdateChecker.ghEnvironment()
-                ).run(timeout: 60)
-            } catch {
-                throw SelfUpdateError.downloadFailed("通过 gh 下载更新失败：\(error.localizedDescription)")
-            }
-            let zipPath = dir.appendingPathComponent(zipName).path
-            let sigPath = dir.appendingPathComponent(sigName).path
-            guard let zipFile = try? RegularFile(path: zipPath, maximumSize: maxZipBytes),
-                  let sigFile = try? RegularFile(path: sigPath, maximumSize: maxSignatureBytes) else {
-                throw SelfUpdateError.downloadFailed("gh 下载的安装包或签名文件缺失或超过大小上限")
-            }
-            return (zipFile.data, sigFile.data)
-        }.value
+        guard http.statusCode == 200 else { throw SelfUpdateError.downloadFailed("HTTP \(http.statusCode)") }
+        return data
     }
 
     // MARK: 9-Step Strict Pre-flight & Safe Replacement
@@ -305,8 +251,9 @@ public enum SelfUpdater {
             throw SelfUpdateError.disallowedURL(sigURL.absoluteString)
         }
 
-        // Step 2: Fetch `.zip` and `.sig` (anonymous HTTPS first; ONLY HTTP 404 falls back to `gh`).
-        let (zipData, sigData) = try await fetchReleaseAssets(update: update, zipURL: zipURL, sigURL: sigURL, dependencies: dependencies)
+        // Step 2: Fetch `.zip` and `.sig` over anonymous HTTPS.
+        let sigData = try await dependencies.httpDownload(sigURL, maxSignatureBytes)
+        let zipData = try await dependencies.httpDownload(zipURL, maxZipBytes)
 
         // Step 3: Verify Ed25519 signature on raw `.zip` bytes BEFORE writing or extracting anything.
         try verifySignature(zipData: zipData, signatureBase64Data: sigData, publicKeyBase64: dependencies.publicKeyBase64)
@@ -393,27 +340,6 @@ public enum SelfUpdater {
         }
 
         dependencies.terminate()
-    }
-
-    private static func fetchReleaseAssets(
-        update: AvailableUpdate,
-        zipURL: URL,
-        sigURL: URL,
-        dependencies: SelfUpdateDependencies
-    ) async throws -> (Data, Data) {
-        let sigResult = try await dependencies.httpDownload(sigURL, maxSignatureBytes)
-        switch sigResult {
-        case .notFound:
-            return try await dependencies.ghDownload(update.tag, update.zipAssetName, update.signatureAssetName, dependencies.ghPaths)
-        case .success(let sigData):
-            let zipResult = try await dependencies.httpDownload(zipURL, maxZipBytes)
-            switch zipResult {
-            case .notFound:
-                return try await dependencies.ghDownload(update.tag, update.zipAssetName, update.signatureAssetName, dependencies.ghPaths)
-            case .success(let zipData):
-                return (zipData, sigData)
-            }
-        }
     }
 
     // MARK: Verification Helpers

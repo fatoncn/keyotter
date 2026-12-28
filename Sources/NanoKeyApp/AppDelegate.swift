@@ -128,6 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         let status = service.status
         showIcon(for: status)
+        // For the next time: running git would hold up the menu.
+        service.refreshSync()
         // Tries again if another app held the combination before.
         applyHotKeyPreference()
         fill(
@@ -147,9 +149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         // `config` variables need no master key.
-        if isInitialized || !config.allVaults.isEmpty { addQuickFill(hotKey, to: menu) }
-        add("查看调用日志…", #selector(showAuditLog), to: menu)
-        menu.addItem(.separator())
+        if isInitialized || !config.allVaults.isEmpty {
+            addQuickFill(hotKey, to: menu)
+            menu.addItem(.separator())
+        }
 
         if !status.grants.isEmpty {
             addGrants(status.grants, in: config.allVaults, to: menu)
@@ -159,8 +162,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("初始化新密钥…", #selector(showGenerate), to: menu)
             add("导入恢复码…", #selector(showImport), to: menu)
         }
-        addKeysAndVaults(status.keys, config, to: addSubmenu("密钥与密钥库", to: menu))
+        if !config.allVaults.isEmpty { addSync(status.syncs, to: addSubmenu("云同步：" + VaultSyncStatus.headline(status.syncs), to: menu)) }
+        addKeysAndVaults(status, config, to: addSubmenu("密钥与密钥库", to: menu))
         addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
+        add("查看调用日志…", #selector(showAuditLog), to: addSubmenu("其他", to: menu))
         menu.addItem(.separator())
         addNote(version, to: menu)
         add("检查更新…", #selector(checkForUpdates), to: menu)
@@ -199,20 +204,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// On the first level, so that nobody takes a vault for pushed that is not.
+    private func addSync(_ syncs: [VaultSyncStatus], to menu: NSMenu) {
+        for sync in syncs {
+            addNote("\(sync.vaultName)：\(sync.note)", to: menu)
+            guard sync.state == .failed || sync.state == .pending else { continue }
+            let item = add((sync.state == .failed ? "重试同步 " : "立即推送 ") + sync.vaultName, #selector(retrySync), to: menu)
+            item.representedObject = sync.vaultName
+            item.isEnabled = !sync.isPushing
+        }
+        if !syncs.isEmpty { menu.addItem(.separator()) }
+        add("刷新同步状态", #selector(refreshSync), to: menu)
+    }
+
     /// Without a master key only the vault directories are left: creating the first key is offered one level up.
-    private func addKeysAndVaults(_ keys: [AgentStatus.Key], _ config: NanoKeyConfig, to menu: NSMenu) {
+    private func addKeysAndVaults(_ status: AgentStatus, _ config: NanoKeyConfig, to menu: NSMenu) {
+        let keys = status.keys
         for key in keys {
             let title = keys.map(\.name) == [KeyStore.defaultName] ? "复制公钥（age1…）" : "复制公钥：\(key.name)（age1…）"
             add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
         }
         if !keys.isEmpty { menu.addItem(.separator()) }
+        if let current = config.effectiveDefaultVault {
+            let choices = addSubmenu("默认密钥库：\(current.name)", to: menu)
+            for vault in config.allVaults {
+                let item = add("\(vault.name)：\(DisplayText.path(vault.path))", #selector(chooseDefaultVault), to: choices)
+                item.representedObject = vault.name
+                item.state = vault.name == current.name ? .on : .off
+            }
+            choices.addItem(.separator())
+            addNote("不写 -v 时，读取和运行用它；多个密钥库时写入仍要指明", to: choices)
+        }
         for vault in config.allVaults {
             let item = add("在访达中打开 \(vault.name)：\(DisplayText.path(vault.path))", #selector(revealVaultDirectory), to: menu)
             item.representedObject = vault.path
             item.toolTip = "主密钥 \(vault.key)"
         }
-        add("选择默认密钥库目录…", #selector(chooseVaultDirectory), to: menu)
-        add("清除默认目录", #selector(clearVaultDirectory), to: menu).isEnabled = config.defaultVaultDir != nil
+        add("设置 default 密钥库目录…", #selector(chooseVaultDirectory), to: menu)
+        add("清除 default 目录", #selector(clearVaultDirectory), to: menu).isEnabled = config.defaultVaultDir != nil
         guard !keys.isEmpty else { return }
         menu.addItem(.separator())
         add("新建其他主密钥…", #selector(showGenerateNamed), to: menu)
@@ -313,6 +342,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showError("无法打开密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
         }
     }
+
+    @objc private func chooseDefaultVault(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        updateConfig { try $0.chooseDefaultVault(name) }
+    }
+
+    @objc private func retrySync(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        service.retrySync(vaultName: name)
+    }
+
+    @objc private func refreshSync() { service.refreshSync() }
 
     @objc private func clearVaultDirectory() { updateConfig { $0.defaultVaultDir = nil } }
     @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }

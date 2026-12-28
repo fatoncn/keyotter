@@ -90,9 +90,12 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
     public static let standardScope = GrantScope.project
 
     /// The vault directory named "default", which belongs to the master key named "default".
-    public var defaultVaultDir: String?
+    public var defaultVaultDir: String? { didSet { forgetMissingDefaultVault() } }
     /// Further vault directories. Use `allVaults` to read them together with the default one.
     public private(set) var vaults: [VaultBinding]?
+    /// The name of the vault directory to read from and run with when nothing else says which. Any of them, not only the
+    /// one named "default". Use `effectiveDefaultVault` to read it.
+    public var defaultVault: String?
     /// The duration preselected in the approval window. Use `grantDuration` to read it.
     public var grantDurationSeconds: Int?
     /// Use `preselectedScope` to read it.
@@ -109,6 +112,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
         defaultVaultDir = try values.decodeIfPresent(String.self, forKey: .defaultVaultDir)
         // Unlike a preference, a lost binding could send a secret to the wrong key, so damage is an error.
         vaults = try values.decodeIfPresent([VaultBinding].self, forKey: .vaults)
+        defaultVault = try? values.decode(String.self, forKey: .defaultVault)
         grantDurationSeconds = (try? values.decode(Int.self, forKey: .grantDurationSeconds))
             .flatMap(GrantDuration.init(rawValue:))?.rawValue
         defaultScope = try? values.decode(GrantScope.self, forKey: .defaultScope)
@@ -128,10 +132,28 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
         return [standard].compactMap { $0 } + (vaults ?? [])
     }
 
+    /// The chosen one, or else the one named "default", or else the first. Nil only when there is none at all.
+    public var effectiveDefaultVault: VaultBinding? {
+        let all = allVaults
+        return all.first { $0.name == defaultVault } ?? all.first { $0.name == KeyStore.defaultName } ?? all.first
+    }
+
+    public mutating func chooseDefaultVault(_ name: String) throws {
+        let names = allVaults.map(\.name)
+        guard names.contains(name) else {
+            throw NanoKeyError("没有名为「\(DisplayText.plain(name))」的密钥库，可选的密钥库：\(names.isEmpty ? "无" : names.joined(separator: "、"))")
+        }
+        defaultVault = name
+    }
+
+    private mutating func forgetMissingDefaultVault() {
+        if !allVaults.contains(where: { $0.name == defaultVault }) { defaultVault = nil }
+    }
+
     public func vault(named name: String) throws -> VaultBinding {
         if let vault = allVaults.first(where: { $0.name == name }) { return vault }
         throw NanoKeyError(name == KeyStore.defaultName
-            ? "还没有设置默认保险库目录：nanokey config --vault-dir <目录>"
+            ? "还没有设置 default 密钥库目录：nanokey config --vault-dir <目录>"
             : "没有名为「\(DisplayText.plain(name))」的密钥库，可用 nanokey status 查看已绑定的密钥库")
     }
 
@@ -142,7 +164,7 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
 
     /// Never changes an existing binding: its files would suddenly belong to another key.
     public mutating func bind(_ vault: VaultBinding) throws {
-        guard vault.name != KeyStore.defaultName else { throw NanoKeyError("「default」是默认密钥库的名称，请用 nanokey config --vault-dir <目录> 设置") }
+        guard vault.name != KeyStore.defaultName else { throw NanoKeyError("「default」是保留的密钥库名称，请用 nanokey config --vault-dir <目录> 设置") }
         if let existing = vaults?.first(where: { $0.name == vault.name }) {
             guard existing != vault else { return }
             throw NanoKeyError("密钥库「\(vault.name)」已绑定到 \(DisplayText.plain(existing.path))（主密钥 \(existing.key)），请先解除：nanokey config --unbind-vault \(vault.name)")
@@ -159,10 +181,11 @@ public struct NanoKeyConfig: Codable, Equatable, Sendable {
     }
 
     public mutating func unbind(_ name: String) throws {
-        guard name != KeyStore.defaultName else { throw NanoKeyError("默认密钥库请用 nanokey config --clear-vault-dir 清除") }
+        guard name != KeyStore.defaultName else { throw NanoKeyError("default 密钥库请用 nanokey config --clear-vault-dir 清除") }
         _ = try vault(named: name)
         vaults?.removeAll { $0.name == name }
         if vaults?.isEmpty == true { vaults = nil }
+        forgetMissingDefaultVault()
     }
 
     func validate() throws {

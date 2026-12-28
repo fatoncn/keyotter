@@ -249,11 +249,11 @@ public struct KeyStore: Sendable {
     // MARK: Paths
 
     /// The vault directory that `-p/-e`, `list` and relative `--file` paths refer to: the named one, else the one
-    /// around the current directory, else the default one.
+    /// around the current directory, else the one the user prefers.
     public func selectedVault(_ name: String?) throws -> VaultBinding? {
         let config = try loadConfig()
         if let name { return try config.vault(named: name) }
-        return canonicalPath(".").flatMap(config.vault(containing:)) ?? config.allVaults.first { $0.name == Self.defaultName }
+        return canonicalPath(".").flatMap(config.vault(containing:)) ?? config.effectiveDefaultVault
     }
 
     /// Refuses a write that does not say where it goes, as soon as there is more than one vault directory or master
@@ -290,7 +290,7 @@ public struct KeyStore: Sendable {
             throw NanoKeyError("项目名和环境名只能包含字母、数字、_ 和 -，且不能以 - 开头：\(DisplayText.plain(name))")
         }
         guard let vault else {
-            throw NanoKeyError("使用 -p/-e 前，请先设置默认保险库目录：nanokey config --vault-dir <目录>")
+            throw NanoKeyError("使用 -p/-e 前，请先设置密钥库目录：nanokey config --vault-dir <目录>")
         }
         let candidates = try Self.vaultExtensions.map { try Self.path("\(project)/\(environment).\($0)", inside: vault) }
         if let existing = candidates.first(where: { access($0, F_OK) == 0 }) { return existing }
@@ -312,7 +312,7 @@ public struct KeyStore: Sendable {
 
     private static func root(of vault: VaultBinding) throws -> String {
         if let root = canonicalPath(vault.path) { return root }
-        throw NanoKeyError((vault.name == defaultName ? "默认保险库目录" : "密钥库「\(vault.name)」的目录") + "不存在：\(vault.path)")
+        throw NanoKeyError("密钥库「\(vault.name)」的目录不存在：\(vault.path)")
     }
 
     /// Joins the two, following links and `..` as far as the path exists, and refuses to leave the directory.
@@ -327,7 +327,7 @@ public struct KeyStore: Sendable {
         }
         // `..` below a directory that does not exist has no meaning worth guessing.
         guard let resolved = canonicalPath(existing), DisplayText.isPath(resolved, inside: root), !missing.contains("..") else {
-            throw NanoKeyError("保险库不在\(vault.name == defaultName ? "默认目录" : "密钥库「\(vault.name)」的目录")内：\(DisplayText.plain(relative))。要使用其他位置，请写成 ./、../、~/ 或 / 开头的路径")
+            throw NanoKeyError("保险库不在密钥库「\(vault.name)」的目录内：\(DisplayText.plain(relative))。要使用其他位置，请写成 ./、../、~/ 或 / 开头的路径")
         }
         return path
     }

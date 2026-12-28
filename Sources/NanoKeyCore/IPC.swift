@@ -8,6 +8,8 @@ public enum AgentRequest: Codable, Sendable {
     case set(file: String, key: String, value: String, meta: MetaChange?, risk: RiskLevel?, hints: RequestHints)
     /// Only needed when the master key is: to lower a level, or to move a `config` variable into an existing vault.
     case risk(file: String, change: RiskChange, hints: RequestHints)
+    /// The CLI wrote these files itself, which leaves committing and pushing them.
+    case sync(VaultChange)
     case revoke(id: String?)
     case lock
     /// Answered with a raw frame holding the key, or by closing the connection.
@@ -75,6 +77,8 @@ public struct AgentStatus: Codable, Equatable, Sendable {
     /// Every master key, the default one first.
     public let keys: [Key]
     public let grants: [Grant]
+    /// Every vault directory, in the order of `NanoKeyConfig.allVaults`.
+    public var syncs: [VaultSyncStatus] = []
 }
 
 /// Length-prefixed frames (4-byte big-endian length, then the body).

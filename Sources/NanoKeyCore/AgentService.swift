@@ -20,6 +20,7 @@ public final class AgentService: @unchecked Sendable {
     private let now: () -> TimeInterval
     private let broker = SopsKeyBroker()
     private let writeLock = NSLock()
+    private let gitSync: VaultGitSync
 
     private let lock = NSLock()
     private var policy: SessionPolicyStore
@@ -48,7 +49,7 @@ public final class AgentService: @unchecked Sendable {
     init(
         store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool,
         approvalTimeout: TimeInterval, now: @escaping () -> TimeInterval,
-        readChain: @escaping @Sendable (pid_t) -> [ProcessNode]
+        readChain: @escaping @Sendable (pid_t) -> [ProcessNode], gitSync: VaultGitSync = VaultGitSync()
     ) {
         self.store = store
         self.sealer = sealer
@@ -57,17 +58,20 @@ public final class AgentService: @unchecked Sendable {
         self.approvalTimeout = approvalTimeout
         self.readChain = readChain
         self.now = now
+        self.gitSync = gitSync
         policy = SessionPolicyStore(now: now)
     }
 
     public func start() throws {
         try store.prepareDirectory()
+        gitSync.onChange = { [weak self] in self?.onChange?() }
         server = try SocketServer(path: store.socketPath) { [weak self] in self?.serve($0) }
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 15, repeating: 15)
         timer.setEventHandler { [weak self] in self?.refresh() }
         timer.resume()
         expiryTimer = timer
+        refreshSync()
     }
 
     public func stop() {
@@ -79,7 +83,7 @@ public final class AgentService: @unchecked Sendable {
     // MARK: State
 
     public var status: AgentStatus {
-        let keys = masterKeys()
+        let (keys, syncs) = (masterKeys(), gitSync.statuses(config))
         return lock.withLock {
             let now = now()
             let grants = policy.active.map {
@@ -92,7 +96,7 @@ public final class AgentService: @unchecked Sendable {
             return AgentStatus(
                 state: state,
                 keys: keys.map { .init(name: $0.name, recipient: $0.recipient, isUnlocked: unlockedKeys[$0.name] != nil) },
-                grants: grants
+                grants: grants, syncs: syncs
             )
         }
     }
@@ -214,6 +218,19 @@ public final class AgentService: @unchecked Sendable {
         return keys
     }
 
+    // MARK: Git
+
+    /// Looks at the repositories of the vault directories again, in the background.
+    public func refreshSync() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            gitSync.refresh(config)
+        }
+    }
+
+    /// Commits and pushes what failed before. Returns at once.
+    public func retrySync(vaultName: String) { gitSync.retry(vaultName, config) }
+
     // MARK: Requests
 
     private func serve(_ fd: Int32) {
@@ -232,7 +249,12 @@ public final class AgentService: @unchecked Sendable {
         let action: AuditAction
         switch request {
         case .status, .sopsKey:
+            gitSync.refresh(config)
             try? Frame.send(AgentResponse.status(status), to: fd)
+            return
+        case .sync(let change):
+            gitSync.record(change, config)
+            try? Frame.send(AgentResponse.done, to: fd)
             return
         case .run: action = .read
         case .set: action = .write
@@ -252,7 +274,7 @@ public final class AgentService: @unchecked Sendable {
 
     private func respond(to request: AgentRequest, from peer: Peer, on fd: Int32, _ record: AuditRecord) throws -> AgentResponse {
         switch request {
-        case .status, .sopsKey: throw NanoKeyError("内部请求")
+        case .status, .sopsKey, .sync: throw NanoKeyError("内部请求")
         case .lock:
             lockDown { $0.removeAll() }
             record.save()
@@ -341,11 +363,13 @@ public final class AgentService: @unchecked Sendable {
         let chain = try callerChain(peer)
         let storesPlainText = record.event.risk == .config
         if storesPlainText, known.file?.keys.contains(key) != true {
-            return try levels.saveConfig(key, value, meta: meta, log: record.requireConfigAccess)
+            try levels.saveConfig(key, value, meta: meta, log: record.requireConfigAccess)
+            return gitSync.record(VaultChange(.set, vault: path, key: key, touchesFile: false, touchesSettings: true), config)
         }
         guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let change = risk.map { RiskChange(key: key, level: $0) }
+        if storesPlainText || (isConfig && change != nil) { try gitSync.requireMovable(path, config) }
         let lowered = change.flatMap { levels.lowered(by: $0, keys: vault.keys) }
         let shownRisk = max(levels.level(of: key), risk ?? .standard, .standard)
         let request = ApprovalRequest(
@@ -354,13 +378,23 @@ public final class AgentService: @unchecked Sendable {
             keyName: masterKey.name, recipient: masterKey.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
+        // A step that fails after the value is stored does not take it back.
+        var isStored = false
+        defer {
+            if isStored {
+                let touchesSettings = storesPlainText || isConfig || risk != nil || !meta.isEmpty
+                gitSync.record(VaultChange(.set, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings), config)
+            }
+        }
         _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
             if storesPlainText {
                 try moveToConfig(key, meta, in: path, levels, masterKey, secret, config) { _ in value }
+                isStored = true
                 return [:]
             }
             if isConfig, let change {
                 try moveFromConfig(change, value, meta, in: path, levels, masterKey, secret, config)
+                isStored = true
                 return [:]
             }
             // The value is never stored under a lower level than the user chose, even if one of the two steps fails.
@@ -373,6 +407,7 @@ public final class AgentService: @unchecked Sendable {
                 guard levels.isConfigurable, !meta.isEmpty else { return try store() }
                 try levels.saveMeta(meta, of: key, after: store) { Self.restore(current.file) }
             }
+            isStored = true
             dropOutdatedGrants(for: path, config: config)
             if let change, let lowered { try levels.apply(change, approved: lowered) }
             return [:]
@@ -412,6 +447,8 @@ public final class AgentService: @unchecked Sendable {
         _ config: NanoKeyConfig, value: (VaultFile) throws -> String
     ) throws {
         try writeLock.withLock {
+            // Again: the rules may have changed while the user was asked.
+            try gitSync.requireMovable(path, config)
             let current = try reload(path, config, masterKey).file
             let value = try value(current)
             try SopsAdapter.validate(key: key, value: value)
@@ -427,6 +464,8 @@ public final class AgentService: @unchecked Sendable {
     ) throws {
         guard let key = change.key else { return }
         try writeLock.withLock {
+            // Again: the rules may have changed while the user was asked.
+            try gitSync.requireMovable(path, config)
             let current = try reload(path, config, masterKey).file
             try levels.moveFromConfig(change, meta: meta) {
                 try sops.update(current, key: key, value: value, secret: secret, broker: broker)
@@ -469,9 +508,18 @@ public final class AgentService: @unchecked Sendable {
             guard value == nil else { return }
             guard known.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
         }
+        if toConfig || value != nil { try gitSync.requireMovable(known.path, config) }
         let lowered = levels.lowered(by: change, keys: known.file?.keys ?? [])
+        var isStored = false
+        defer {
+            if isStored {
+                let touchesFile = toConfig || value != nil
+                gitSync.record(VaultChange(.risk, vault: known.path, key: change.key, touchesFile: touchesFile, touchesSettings: true), config)
+            }
+        }
         if value == nil, lowered == nil {
             try levels.apply(change)
+            isStored = true
             return record.save()
         }
         guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
@@ -487,6 +535,7 @@ public final class AgentService: @unchecked Sendable {
             )
             _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
                 try moveFromConfig(change, value, in: vault.path, levels, masterKey, secret, config)
+                isStored = true
                 return [:]
             }
             return record.save()
@@ -506,6 +555,7 @@ public final class AgentService: @unchecked Sendable {
             } else {
                 try levels.apply(change, approved: approved)
             }
+            isStored = true
             return [:]
         }
         record.save()

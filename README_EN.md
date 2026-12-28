@@ -118,7 +118,8 @@ All of them are in the menu bar menu: the vault directory under 「密钥与密�
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
-| 默认密钥库 (default vault directory) | Choose, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
+| 默认密钥库 (preferred vault directory) | Any bound vault directory | `nanokey config --default-vault <name>` |
+| default 密钥库目录 (the directory named `default`) | Set, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
 | 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default) | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
@@ -150,6 +151,22 @@ Layer shared and project secrets; for duplicate names the `-p/-e` vault wins:
 nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
+**Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk` or `meta` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
+
+- Only the vault file and `.nanokey.json` that were written are committed. Each is committed as a whole, including changes of your own in it that were not committed yet. Staged, modified and untracked files at **other paths** stay as they are.
+- A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one. After a failed commit, 「重试同步 <name>」 (retry) commits to the branch that is checked out then and pushes it; if the commit fails again, that branch is not pushed.
+- When the current branch tracks another local branch, or no branch is checked out, writes are committed but not pushed.
+- Files excluded by `.gitignore` are never forced in. They are left out, and the rest of the write is committed as usual.
+- Switching a variable between `config` and an encrypted level changes both of these files. When `.gitignore` excludes only one of them, `risk` and `set --risk` refuse to switch and change nothing, because the remote would lose the variable. Adjust `.gitignore` first.
+- Commit messages look like `nanokey: set webapp/dev.yaml (API_TOKEN)` and never hold a value or the text of `--reason`.
+- These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them and leaves the rest to you.
+- Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. The next write pushes earlier commits of the same branch as well.
+- 「云同步：…」 (cloud sync) in the menu sums up how things stand, such as 「已全部同步」 (everything is synced) or 「work 同步失败」 (work failed). Open it for the state of each vault directory, with 「重试同步 <name>」 after a failure and 「立即推送 <name>」 (push now) for commits that wait. `nanokey status` lists them as well.
+- 「已与远端同步」 (synced) means that every commit of the current local branch was pushed. It does not look for new commits at the remote.
+- Known limitation: when the commit itself fails while the app is not running, the CLI says so once on stderr. Starting or restarting the app does not make up for it, and 「云同步」 does not show it: run `git add` and `git commit` in the vault directory yourself.
+- New commits at the remote are never merged for you: run `git pull` yourself.
+- Without a remote nothing is pushed. A vault directory somewhere below the top level of another repository is left alone.
+
 Keep the repository private: SOPS encrypts values only, so **file names and variable names stay readable**, and so do the values of `config` variables.
 
 ### 2. Keep personal and work secrets apart: two keys, two repositories
@@ -168,9 +185,9 @@ nanokey list --all                 # default:webapp/dev.yaml, work:api/dev.yaml 
 nanokey recipient --key work       # the public key
 ```
 
-- Your existing master key and default directory stay as they are; both are named `default`.
-- **Writes must say where they go.** With more than one vault directory or master key, `set` needs `-v <directory>`, even `-v default`, or a `--file` path starting with `/`, `~/`, `./` or `../`. Otherwise it fails, lists the directories to choose from and writes nothing.
-- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the default directory.
+- Your existing master key and vault directory stay as they are; both are named `default`.
+- **Writes must say where they go.** With more than one vault directory or master key, `set` needs `-v <directory>`, even for the preferred one, or a `--file` path starting with `/`, `~/`, `./` or `../`. Otherwise it fails, lists the directories to choose from and writes nothing.
+- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the preferred directory. That can be any of them: choose it under 「密钥与密钥库 → 默认密钥库」 in the menu or with `nanokey config --default-vault work`.
 - Each directory uses only its own key: new files in `~/work-secrets` are always encrypted to `work`, and files that belong to another key are refused.
 - One `run` uses one master key, and a grant for one side never opens the other.
 - Bind a repository you have already cloned with `nanokey config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
@@ -299,7 +316,7 @@ unset SOPS_AGE_KEY
 ## Command Reference
 
 ```sh
-nanokey status                                  # state, master keys, vault directories, active grants
+nanokey status                                  # state, master keys, vault directories and their sync state, active grants
 nanokey list                                    # or -v <directory>, or --all
 nanokey recipient                               # public key; or --key <key>, or -v <directory>
 nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]; --desc adds names
@@ -310,13 +327,14 @@ nanokey run -p webapp -e dev -- <command>       # inject and run
 nanokey revoke --all                            # or --id <grant>
 nanokey log                                     # calls logged on this Mac; or --limit <n>, --json
 nanokey lock                                    # revoke everything and wipe the key
-nanokey config --vault-dir ~/vaults             # or --clear-vault-dir
+nanokey config --vault-dir ~/vaults             # the directory named default; or --clear-vault-dir
+nanokey config --default-vault work             # the one to read from and run with when there is no -v
 nanokey config --grant-ttl 30m --default-scope once
 nanokey init --key work --vault-dir ~/work-secrets             # or import
 nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
 
-- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set`, `meta`, `risk` and `run`. Without it, the one around the working directory is used, or else the default one. With more than one vault directory or master key, `set` and changes with `meta` or `risk` do not fall back and need `-v` or an explicit `--file` path.
+- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set`, `meta`, `risk` and `run`. Without it, the one around the working directory is used, or else the preferred one. With more than one vault directory or master key, `set` and changes with `meta` or `risk` do not fall back and need `-v` or an explicit `--file` path.
 - **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
 - **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
 - **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
@@ -348,11 +366,12 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 
 ## Privacy & Uninstalling
 
-No telemetry, analytics or crash reporting. Network access is limited to software updates:
+No telemetry, analytics or crash reporting. Network access is limited to software updates and to pushing vault directories to the Git remotes you configured:
 
 - **Periodic and manual update checks**: about 10 seconds after launch and every 24 hours from then on, the app anonymously queries the latest release of this repository from GitHub over ephemeral HTTPS (no cookies, no cache, no credentials), sending only its own version number. Automatic checks make no request within 30 days of the last reminder and stay silent on failure; choosing 「检查更新…」 checks immediately.
 - **User-initiated downloads**: only when you click 「立即更新并重启」 does the app download `.zip` and `.zip.sig` over HTTPS from the official GitHub host allowlist (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) and verify the Ed25519 signature before extraction.
-- **Private-repository 404 fallback**: only when anonymous HTTPS returns HTTP `404` does the app probe fixed paths (`/opt/homebrew/bin/gh`, `/usr/local/bin/gh`) to invoke a locally authenticated `gh` CLI; downloaded archives still undergo the exact same Ed25519 and code-signature verification. Once the repository is public, everything runs over anonymous HTTPS. NanoKey itself never invokes `/usr/bin/security` or touches the login keychain. The `nanokey` CLI never goes online.
+- **Pushing vault directories**: when a vault directory is itself a Git repository with a remote, a write runs `/usr/bin/git` to push it, from the CLI if the app is not running. Your own Git and SSH configuration takes care of signing in, and a credential helper in it may read the login keychain; NanoKey itself never invokes `/usr/bin/security` or touches it. Apart from that, the `nanokey` CLI never goes online.
+- **System proxy**: all of this uses the proxy from System Settings, except for Git over SSH, which follows your SSH configuration.
 
 Local data lives in `~/Library/Application Support/NanoKey/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
 
