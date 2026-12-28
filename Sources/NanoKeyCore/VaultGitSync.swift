@@ -87,14 +87,14 @@ struct GitCommand {
 
     /// Waits for git itself, not for the end of its output: a helper that stays behind, such as a shared SSH
     /// connection, may keep that open for hours. After `timeout`, git and everything it started are terminated.
-    func run(_ arguments: [String], in directory: String, input: String? = nil, timeout: TimeInterval) throws -> Result {
+    func run(_ arguments: [String], in directory: String, timeout: TimeInterval) throws -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.path)
         process.arguments = ["-C", directory] + arguments
         process.environment = environment
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        let (stdin, pipes) = (Pipe(), [Pipe(), Pipe()])
-        process.standardInput = input == nil ? FileHandle.nullDevice : stdin
+        let pipes = [Pipe(), Pipe()]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipes[0]
         process.standardError = pipes[1]
         let exited = DispatchSemaphore(value: 0)
@@ -103,12 +103,6 @@ struct GitCommand {
         // `Process` puts every child into a group of its own. Looked up now, because the number is of no use once git is gone.
         let pid = process.processIdentifier
         let target = getpgid(pid) == pid ? -pid : pid
-        if let input {
-            // A few paths at most, which always fit into the pipe.
-            _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-            try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
-            try? stdin.fileHandleForWriting.close()
-        }
 
         let descriptors = pipes.map(\.fileHandleForReading.fileDescriptor)
         // They close these when they go.
@@ -236,9 +230,7 @@ public struct VaultRepository: Sendable {
     private func isExcluded(_ path: String) throws -> Bool {
         if try isListed(path, ["ls-files"]) { return false }
         // Does not know literal paths, but takes one that starts with "./" as it is.
-        let ignored = try GitCommand(environment).run(
-            ["check-ignore", "--quiet", "--stdin", "-z"], in: root, input: "./" + path + "\0", timeout: Self.localTimeout
-        )
+        let ignored = try GitCommand(environment).run(["check-ignore", "--quiet", "--", "./" + path], in: root, timeout: Self.localTimeout)
         guard ignored.status == 0 || ignored.status == 1 else { throw Self.commitFailure(ignored) }
         return ignored.status == 0
     }
@@ -416,7 +408,7 @@ public final class VaultGitSync: @unchecked Sendable {
     /// By canonical vault directory.
     private var states: [String: State] = [:]
     /// Held from a commit until its push is in line, so that an older one never replaces a newer one there.
-    private var turns: [String: NSLock] = [:]
+    private let turn = NSLock()
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment, pushTimeout: TimeInterval = VaultRepository.pushTimeout) {
         self.environment = environment
@@ -444,15 +436,6 @@ public final class VaultGitSync: @unchecked Sendable {
         if isChanged { onChange?() }
     }
 
-    private func inTurn(_ root: String, _ body: () -> Void) {
-        let turn = lock.withLock {
-            let turn = turns[root] ?? NSLock()
-            turns[root] = turn
-            return turn
-        }
-        turn.withLock(body)
-    }
-
     func requireMovable(_ vault: String, _ config: NanoKeyConfig) throws {
         try VaultRepository.requireMovable(vault, config, environment: environment)
     }
@@ -462,7 +445,7 @@ public final class VaultGitSync: @unchecked Sendable {
         guard let vault = config.vault(containing: change.vault) else { return }
         let root = Self.root(of: vault)
         guard let repository = VaultRepository(root, environment: environment) else { return }
-        inTurn(root) { push([commit([change], in: repository, root)].compactMap { $0 }, repository, root) }
+        turn.withLock { push([commit([change], in: repository, root)].compactMap { $0 }, repository, root) }
     }
 
     /// Commits earlier writes that failed as well.
@@ -531,7 +514,7 @@ public final class VaultGitSync: @unchecked Sendable {
                 update(root) { $0 = State() }
                 return
             }
-            inTurn(root) {
+            turn.withLock {
                 let committed = commit([], in: repository, root)
                 var (pushes, isComplete) = lock.withLock { (states[root]?.failed.map(\.push) ?? [], states[root]?.uncommitted.isEmpty != false) }
                 do {
