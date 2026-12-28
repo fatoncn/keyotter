@@ -337,6 +337,11 @@ final class SetupWindowTests: MultiKeyTestCase {
         XCTAssertEqual(try SopsAdapter().recipient(for: SopsAdapter.masterKey(in: Data(code.utf8))), try store.load("mine")?.recipient)
         XCTAssertEqual(try store.loadConfig().defaultVault, "mine")
 
+        // A folder dialog that answers only now changes nothing.
+        model.choose(directory: work)
+        model.edit(name: "other")
+        XCTAssertEqual([model.name, model.directory], ["mine", personal])
+
         // The menu brings the code back instead of replacing it.
         let current = shown
         window.show(.attach)
@@ -345,6 +350,55 @@ final class SetupWindowTests: MultiKeyTestCase {
         shown.close()
         XCTAssertNil(model.recoveryCode)
         XCTAssertFalse(window.isOpen)
+    }
+
+    func testTheFolderDialogClosesWithTheForm() throws {
+        let model = try show(.create)
+        var dismissed = 0
+        let open = { model.dismissPanel = { dismissed += 1 } }
+        model.choose(directory: personal)
+        open()
+        model.submit()
+        XCTAssertNotNil(model.recoveryCode)
+        XCTAssertEqual(dismissed, 1)
+        shown.close()
+        XCTAssertEqual(dismissed, 1, "only once")
+        let other = try show(.attach)
+        other.dismissPanel = { dismissed += 1 }
+        shown.close()
+        XCTAssertEqual(dismissed, 2)
+        model.choose(directory: work)
+        XCTAssertEqual(model.name, "personal-secrets")
+    }
+
+    func testLongErrorsScroll() throws {
+        let model = try show(.attach)
+        let secret = try SopsAdapter().generateMasterKey()
+        // A folder name of 255 bytes on each of several levels makes for a very long message.
+        let path = work + "/" + Array(repeating: String(repeating: "x", count: 180), count: 4).joined(separator: "/")
+        try write("{", to: path + "/a.json")
+        model.choose(directory: work)
+        model.recoveryInput = try secret.text
+        let before = shown.frame
+        model.submit()
+        settle()
+        XCTAssertGreaterThan(try XCTUnwrap(model.error).count, 700)
+        assertFits()
+        XCTAssertEqual(shown.frame.height, before.height + 14 + 120, accuracy: 1, "the limit and the space above it")
+        XCTAssertEqual(shown.frame.maxY, before.maxY, accuracy: 1)
+
+        // On a screen that is lower than that, the title bar matters most.
+        let host = try XCTUnwrap(shown.contentViewController as? NSHostingController<SetupView>)
+        let screen = NSRect(x: 0, y: 40, width: 800, height: 300)
+        SetupWindow.fit(shown, to: host, on: screen)
+        XCTAssertEqual(shown.frame.height, 300)
+        XCTAssertEqual(shown.frame.maxY, screen.maxY)
+        shown.close()
+    }
+
+    private func write(_ text: String, to path: String) throws {
+        try makeDirectory((path as NSString).deletingLastPathComponent)
+        try text.write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     func testAttachingAVault() throws {
@@ -370,6 +424,8 @@ final class SetupWindowTests: MultiKeyTestCase {
             XCTAssertNil(model.error)
             XCTAssertTrue(model.isAttached)
             XCTAssertEqual(model.recoveryInput, "")
+            model.choose(directory: work)
+            XCTAssertEqual(model.name, name, "what is there, not what was chosen since")
             XCTAssertLessThan(shown.frame.height, height, "the last page is short")
             assertFits()
             shown.close()

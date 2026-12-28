@@ -24,6 +24,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         model?.onResize = nil
+        model?.stopChoosing()
         model?.forgetSecrets()
         (window, model) = (nil, nil)
     }
@@ -59,11 +60,14 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     }
 
     /// Gives the window the height that its content needs now. The title bar stays where it is, unless the window would leave the screen.
-    static func fit(_ window: NSWindow, to host: NSHostingController<SetupView>) {
+    /// - Parameter screen: what the window may cover; by default, that of its own screen.
+    static func fit(_ window: NSWindow, to host: NSHostingController<SetupView>, on screen: NSRect? = nil) {
         let size = host.sizeThatFits(in: NSSize(width: SetupView.width, height: .greatestFiniteMagnitude))
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        let screen = screen ?? window.screen?.visibleFrame ?? ApprovalWindow.screen
+        frame.size.height = min(frame.height, screen.height)
         frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
-        if let screen = window.screen?.visibleFrame { frame.origin = ApprovalWindow.origin(of: frame, on: screen) }
+        frame.origin = ApprovalWindow.origin(of: frame, on: screen)
         window.setFrame(frame, display: true)
     }
 }
@@ -88,6 +92,10 @@ final class SetupModel: ObservableObject {
     @Published private(set) var isAttached = false { didSet { onResize?() } }
     @Published private(set) var error: String? { didSet { onResize?() } }
     private var hasEditedName = false
+    /// Whether the vault is there. What is shown of it no longer changes.
+    private var isDone = false
+    /// Closes the folder dialog, which does not block the window and so can outlive the form.
+    var dismissPanel: (() -> Void)?
 
     init(mode: Mode, service: AgentService) {
         self.mode = mode
@@ -100,23 +108,26 @@ final class SetupModel: ObservableObject {
     }
 
     func choose(directory path: String) {
+        guard !isDone else { return }
         directory = path
         if !hasEditedName { name = KeyStore.suggestedName(forDirectory: path) }
     }
 
     /// Text fields also report the text they were given, which is not an edit.
     func edit(name: String) {
-        guard name != self.name else { return }
+        guard !isDone, name != self.name else { return }
         (self.name, hasEditedName) = (name, true)
     }
 
     func submit() {
-        guard canSubmit, let directory else { return }
+        guard !isDone, canSubmit, let directory else { return }
+        stopChoosing()
         do {
             switch mode {
             case .create:
                 let secret = try service.createVault(name: name, directory: directory)
                 defer { secret.wipe() }
+                isDone = true
                 recoveryCode = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
             case .attach:
                 var data = Data(recoveryInput.utf8)
@@ -124,6 +135,7 @@ final class SetupModel: ObservableObject {
                 let secret = try SopsAdapter.masterKey(in: data)
                 defer { secret.wipe() }
                 try service.attachVault(with: secret, name: name, directory: directory)
+                isDone = true
                 recoveryInput = ""
                 isAttached = true
             }
@@ -131,6 +143,12 @@ final class SetupModel: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    func stopChoosing() {
+        let dismiss = dismissPanel
+        dismissPanel = nil
+        dismiss?()
     }
 
     func forgetSecrets() {
@@ -165,7 +183,12 @@ struct SetupView: View {
             } else {
                 form
             }
-            if let error = model.error { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
+            if let error = model.error {
+                let text = Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                // It can quote paths and names from the directory.
+                CappedHeight(maximum: 120) { ViewThatFits(in: .vertical) { text; ScrollView { text } } }
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(18)
@@ -211,12 +234,14 @@ struct SetupView: View {
     }
 
     private func chooseDirectory() {
+        model.stopChoosing()
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = model.mode == .create
         panel.message = model.mode == .create ? "选择或新建存放保险库文件的目录" : "选择已有的密钥库目录"
         panel.prompt = "选择"
+        model.dismissPanel = { [weak panel] in panel?.cancel(nil) }
         // Not modal: approval requests have to stay answerable while it is open.
         panel.begin { [model] in
             if $0 == .OK, let path = panel.url?.path { model.choose(directory: path) }
