@@ -58,6 +58,25 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
     }
 
+    /// `import` must not read the recovery code either, and nothing of the kind may become a name or a directory.
+    func testAnOptionIsNotTheValueOfAnother() throws {
+        let vault = directory + "/vault"
+        for command in ["init", "import"] {
+            for arguments in [
+                ["-v", "--key", "--vault-dir", vault], ["--vault-dir", vault, "--vault", "--vault"], ["--vault-dir", vault, "--key", "-v"],
+                ["-v", "-work", "--vault-dir", vault], ["-v", "work", "--vault-dir", "--vault-dir"], ["-v", "work", "--vault-dir", "--key"],
+                ["--vault-dir", "-v", "work"], ["-v", "work", "--vault-dir", "--"], ["-v", "work", "--vault-dir", "--help"], ["-v", "work", "--vault-dir"]
+            ] {
+                let output = try start(Self.cliPath, [command] + arguments, input: fakeKey, directory: directory)()
+                XCTAssertEqual(output.status, 2, "\(command) \(arguments)")
+                XCTAssertFalse(output.stderr.contains("恢复码："), "\(command) \(arguments)")
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        // Spelled as a path it is one, which gets as far as the recovery code.
+        XCTAssertEqual(try cli("import", "-v", "work", "--vault-dir", "./-v", input: "x", in: directory).status, 1)
+    }
+
     /// Creating a user-presence key needs a login password on the machine, which hosted CI runners may lack.
     private func skipUnlessKeysCanBeSealed() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")

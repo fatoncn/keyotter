@@ -244,6 +244,9 @@ func readSecret(prompt: String) throws -> Data {
 func newVault(_ options: inout Options, _ command: String) throws -> (name: String, directory: String) {
     let (vault, key) = (try options.value("--vault", short: "-v"), try options.value("--key"))
     let directory = try options.value("--vault-dir")
+    // An option in the place of a value means that the value was forgotten.
+    guard ![vault, key].contains(where: { $0?.hasPrefix("-") == true }) else { throw UsageError(message: "-v 缺少取值") }
+    guard directory?.hasPrefix("-") != true else { throw UsageError(message: "--vault-dir 缺少取值；目录名以 - 开头时，请写成 ./-…") }
     try options.finish()
     guard vault == nil || key == nil || vault == key else { throw UsageError(message: "-v 和 --key 指定了不同的名称，请只用 -v <密钥库>") }
     guard let name = vault ?? key, !name.isEmpty, let directory, !directory.isEmpty else {
