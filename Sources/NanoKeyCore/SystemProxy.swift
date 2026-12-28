@@ -2,8 +2,8 @@ import CFNetwork
 import Darwin
 import Foundation
 
-/// The proxy from System Settings, for tools that only know the usual variables. `URLSession` uses it by itself, but
-/// `gh` and `git` do not, and an app started from the Finder has none of these variables to pass on.
+/// The proxy from System Settings, for `git`, which only knows the usual variables. `URLSession` uses it by itself, but
+/// an app started from the Finder has none of these variables to pass on.
 enum SystemProxy {
     static func environment() -> [String: String] {
         environment(CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:])

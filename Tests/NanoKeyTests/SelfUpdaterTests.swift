@@ -385,9 +385,10 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         }
     }
 
-    // MARK: - 3. Anonymous 200 vs 404 gh Fallback & Tag Validation
+    // MARK: - 3. Release Query & Tag Validation
 
-    func testAnonymous200SkipsGHAnd404FallsBackToInjectableGH() async throws {
+    func testReleaseQueryTakesOneAnonymousRequest() async throws {
+        let download = "https://github.com/fatoncn/nanokey/releases/download/v0.8.0/NanoKey-v0.8.0-macos-universal.zip"
         let releaseJSON = Data("""
         {
           "tag_name": "v0.8.0",
@@ -395,130 +396,34 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
           "draft": false,
           "prerelease": false,
           "assets": [
-            {"name": "NanoKey-v0.8.0-macos-universal.zip", "browser_download_url": "https://github.com/fatoncn/nanokey/releases/download/v0.8.0/NanoKey-v0.8.0-macos-universal.zip"},
-            {"name": "NanoKey-v0.8.0-macos-universal.zip.sig", "browser_download_url": "https://github.com/fatoncn/nanokey/releases/download/v0.8.0/NanoKey-v0.8.0-macos-universal.zip.sig"}
+            {"name": "NanoKey-v0.8.0-macos-universal.zip", "browser_download_url": "\(download)"},
+            {"name": "NanoKey-v0.8.0-macos-universal.zip.sig", "browser_download_url": "\(download).sig"}
           ]
         }
         """.utf8)
-
-        let fakeGH = URL(fileURLWithPath: directory).appendingPathComponent("fake-gh")
-        let fakeGHScript = """
-        #!/bin/sh
-        if [ "$1" = "api" ]; then
-          cat <<'JSON'
-        \(String(decoding: releaseJSON, as: UTF8.self))
-        JSON
-          exit 0
-        fi
-        exit 1
-        """
-        try Data(fakeGHScript.utf8).write(to: fakeGH)
-        XCTAssertEqual(chmod(fakeGH.path, 0o755), 0)
-
-        let ghCalls = Recorder<[String]>()
-        let transport200: UpdateChecker.Transport = { req in
-            (releaseJSON, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
-        let result200 = await UpdateChecker.checkForUpdate(
-            from: SemVer("0.7.0")!,
-            transport: transport200,
-            ghPaths: [fakeGH.path],
-            ghRunner: { _, args, _ in
-                ghCalls.append(args)
-                return releaseJSON
+        for status in [200, 404, 500] {
+            let requests = Recorder<URLRequest>()
+            let result = await UpdateChecker.checkForUpdate(from: SemVer("0.7.0")!) { request in
+                requests.append(request)
+                return (releaseJSON, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
             }
-        )
-        guard case .available(let u200) = result200 else { return XCTFail("Expected available: \(result200)") }
-        XCTAssertFalse(u200.viaGHFallback)
-        XCTAssertTrue(ghCalls.values.isEmpty, "HTTP 200 must never call gh")
-
-        // HTTP 500 must NOT call gh
-        let transport500: UpdateChecker.Transport = { req in
-            (Data(), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
-        }
-        let result500 = await UpdateChecker.checkForUpdate(
-            from: SemVer("0.7.0")!,
-            transport: transport500,
-            ghPaths: [fakeGH.path],
-            ghRunner: { _, args, _ in
-                ghCalls.append(args)
-                return releaseJSON
+            XCTAssertEqual(requests.values.count, 1)
+            XCTAssertNil(requests.values[0].value(forHTTPHeaderField: "Authorization"))
+            if status == 200 {
+                guard case .available(let update) = result else { return XCTFail("Expected available: \(result)") }
+                XCTAssertEqual(update.zipURL?.absoluteString, download)
+                XCTAssertTrue(update.supportsSelfUpdate)
+            } else {
+                XCTAssertEqual(result, .failed("检查更新失败（HTTP \(status)）"))
             }
-        )
-        guard case .failed = result500 else { return XCTFail("Expected failed") }
-        XCTAssertTrue(ghCalls.values.isEmpty, "HTTP 500 must never call gh")
-
-        // HTTP 404 falls back to the real executable fake-gh script
-        let transport404: UpdateChecker.Transport = { req in
-            (Data(), HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
         }
-        let result404 = await UpdateChecker.checkForUpdate(
-            from: SemVer("0.7.0")!,
-            transport: transport404,
-            ghPaths: [fakeGH.path]
-        )
-        guard case .available(let u404) = result404 else { return XCTFail("Expected gh fallback available: \(result404)") }
-        XCTAssertTrue(u404.viaGHFallback)
-        XCTAssertEqual(u404.version, SemVer("0.8.0"))
-
-        // Failing fake gh returns .failed cleanly
-        let failingGH = URL(fileURLWithPath: directory).appendingPathComponent("failing-gh")
-        try Data("#!/bin/sh\nexit 4\n".utf8).write(to: failingGH)
-        XCTAssertEqual(chmod(failingGH.path, 0o755), 0)
-        let failedResult = await UpdateChecker.checkForUpdate(
-            from: SemVer("0.7.0")!,
-            transport: transport404,
-            ghPaths: [failingGH.path]
-        )
-        guard case .failed = failedResult else { return XCTFail("Expected failed when gh fails") }
     }
 
-    func testGHDownloadFallbackValidatesTagAndWorksWithFakeGH() async throws {
-        // Invalid tags rejected before invoking gh
+    func testOnlyPlainVersionTagsAreAccepted() {
         for badTag in ["", "0.8.0", "-v0.8.0", "--help", "v0.8.0-beta.1", "v01.0.0", "vv0.8.0", "v0.8.0;rm"] {
             XCTAssertFalse(UpdateChecker.isValidReleaseTag(badTag), badTag)
-            do {
-                _ = try await SelfUpdater.defaultGHDownload(
-                    tag: badTag,
-                    zipName: "NanoKey-v0.8.0-macos-universal.zip",
-                    sigName: "NanoKey-v0.8.0-macos-universal.zip.sig",
-                    ghPaths: []
-                )
-                XCTFail("Expected invalid tag rejection for \(badTag)")
-            } catch let error as SelfUpdateError {
-                XCTAssertEqual(error, .invalidReleaseTag(badTag))
-            }
         }
         XCTAssertTrue(UpdateChecker.isValidReleaseTag("v0.8.0"))
-
-        // Real fake-gh download script verifying args & file loading
-        let fakeGH = URL(fileURLWithPath: directory).appendingPathComponent("fake-gh-dl")
-        let script = """
-        #!/bin/sh
-        dir=""
-        while [ $# -gt 0 ]; do
-          if [ "$1" = "--dir" ]; then
-            dir="$2"
-            shift 2
-          else
-            shift
-          fi
-        done
-        printf 'ZIPBYTES' > "$dir/NanoKey-v0.8.0-macos-universal.zip"
-        printf 'SIGBYTES' > "$dir/NanoKey-v0.8.0-macos-universal.zip.sig"
-        exit 0
-        """
-        try Data(script.utf8).write(to: fakeGH)
-        XCTAssertEqual(chmod(fakeGH.path, 0o755), 0)
-
-        let (zip, sig) = try await SelfUpdater.defaultGHDownload(
-            tag: "v0.8.0",
-            zipName: "NanoKey-v0.8.0-macos-universal.zip",
-            sigName: "NanoKey-v0.8.0-macos-universal.zip.sig",
-            ghPaths: [fakeGH.path]
-        )
-        XCTAssertEqual(String(decoding: zip, as: UTF8.self), "ZIPBYTES")
-        XCTAssertEqual(String(decoding: sig, as: UTF8.self), "SIGBYTES")
     }
 
     // MARK: - 4. Pre-Flight Rejection Matrix
@@ -543,9 +448,8 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
                     currentVersion: SemVer(current),
                     publicKeyBase64: pub,
                     httpDownload: { url, _ in
-                        url.pathExtension == "sig" ? .success(sig) : .success(zip)
+                        url.pathExtension == "sig" ? sig : zip
                     },
-                    ghPaths: [],
                     launchHelper: false,
                     terminate: { terminated.append(true) }
                 )
@@ -627,8 +531,7 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
             currentVersion: SemVer("0.7.0"),
             publicKeyBase64: pub,
             isBusy: { true },
-            httpDownload: { url, _ in url.pathExtension == "sig" ? .success(sig) : .success(zip) },
-            ghPaths: [],
+            httpDownload: { url, _ in url.pathExtension == "sig" ? sig : zip },
             launchHelper: false,
             terminate: { terminated.append(true) }
         )
@@ -648,9 +551,8 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
             isBusy: { !busyState.values.isEmpty },
             httpDownload: { url, _ in
                 if url.pathExtension != "sig" { busyState.append(true) }
-                return url.pathExtension == "sig" ? .success(sig) : .success(zip)
+                return url.pathExtension == "sig" ? sig : zip
             },
-            ghPaths: [],
             launchHelper: false,
             terminate: { terminated.append(true) }
         )
@@ -680,8 +582,7 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
             targetAppURL: target,
             currentVersion: SemVer("0.7.0"),
             publicKeyBase64: pub,
-            httpDownload: { url, _ in url.pathExtension == "sig" ? .success(sig) : .success(zip) },
-            ghPaths: [],
+            httpDownload: { url, _ in url.pathExtension == "sig" ? sig : zip },
             launchHelper: false,
             terminate: { terminated.append(true) }
         )
@@ -1048,33 +949,39 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
 
     // MARK: - 9. End-to-End Successful Pre-Flight + Staging
 
-    func testPerformUpdateSucceedsEndToEndWithGHFallback() async throws {
+    func testPerformUpdateSucceedsEndToEndAndStopsWhenADownloadFails() async throws {
         let key = Curve25519.Signing.PrivateKey()
         let pub = key.publicKey.rawRepresentation.base64EncodedString()
         let (zip, sig) = try buildSignedArchive(key: key, options: BundleOptions(shortVersion: "0.8.0"))
         let target = try makeInstalledTarget(version: "0.7.0")
-
-        let ghUsed = Recorder<String>()
-        let terminated = Recorder<Bool>()
-        let deps = SelfUpdateDependencies(
-            targetAppURL: target,
-            currentVersion: SemVer("0.7.0"),
-            publicKeyBase64: pub,
-            httpDownload: { _, _ in .notFound },
-            ghPaths: [],
-            ghDownload: { tag, zipName, sigName, _ in
-                ghUsed.append("\(tag):\(zipName):\(sigName)")
-                return (zip, sig)
-            },
-            launchHelper: false,
-            terminate: { terminated.append(true) }
-        )
-
-        try await SelfUpdater.performUpdate(makeUpdate(), dependencies: deps)
-        XCTAssertEqual(ghUsed.values.count, 1)
-        XCTAssertEqual(terminated.values, [true])
-
         let stagedSibling = target.deletingLastPathComponent().appendingPathComponent(".NanoKey.app.new.\(getpid())")
+        let terminated = Recorder<Bool>()
+        let update = { (missing: String?) in
+            try await SelfUpdater.performUpdate(self.makeUpdate(), dependencies: SelfUpdateDependencies(
+                targetAppURL: target,
+                currentVersion: SemVer("0.7.0"),
+                publicKeyBase64: pub,
+                httpDownload: { url, _ in
+                    if url.pathExtension == missing { throw SelfUpdateError.downloadFailed("HTTP 404") }
+                    return url.pathExtension == "sig" ? sig : zip
+                },
+                launchHelper: false,
+                terminate: { terminated.append(true) }
+            ))
+        }
+        for missing in ["sig", "zip"] {
+            do {
+                try await update(missing)
+                XCTFail("Expected failure without .\(missing)")
+            } catch let error as SelfUpdateError {
+                XCTAssertEqual(error, .downloadFailed("HTTP 404"))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stagedSibling.path))
+        }
+        XCTAssertEqual(terminated.values, [])
+
+        try await update(nil)
+        XCTAssertEqual(terminated.values, [true])
         XCTAssertTrue(FileManager.default.fileExists(atPath: stagedSibling.path))
     }
 }

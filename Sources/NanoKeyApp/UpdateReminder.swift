@@ -8,8 +8,6 @@ struct UpdateEnvironment {
     var now: () -> Date = { Date() }
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     var transport: UpdateChecker.Transport = UpdateChecker.gitHub
-    var ghPaths: [String] = UpdateChecker.defaultGHPaths
-    var ghRunner: UpdateChecker.GHRunner? = nil
     /// Neither activates NanoKey nor takes the keyboard from the app in front.
     var present: (NSPanel) -> Void = { $0.orderFrontRegardless() }
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -72,9 +70,7 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
         guard let current, isDue, !isInstalling,
               let update = await UpdateChecker.fetchUpdate(
                 from: current,
-                transport: environment.transport,
-                ghPaths: environment.ghPaths,
-                ghRunner: environment.ghRunner
+                transport: environment.transport
               ),
               // The request took a while. Without a reminder on the screen, nothing is recorded and the next check tries again.
               !Task.isCancelled, isDue, !isBusy(), !isInstalling else { return }
@@ -110,9 +106,7 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
         )
         let result = await UpdateChecker.checkForUpdate(
             from: current,
-            transport: environment.transport,
-            ghPaths: environment.ghPaths,
-            ghRunner: environment.ghRunner
+            transport: environment.transport
         )
         guard !Task.isCancelled else { return }
         switch result {
@@ -191,7 +185,6 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
 
     private func defaultInstaller() -> @Sendable (AvailableUpdate) async throws -> Void {
         let current = self.current
-        let ghPaths = environment.ghPaths
         let terminate = environment.terminate
         let busyCheck: @Sendable () -> Bool = { [weak self] in
             guard let self else { return true }
@@ -207,7 +200,6 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
                 targetAppURL: Bundle.main.bundleURL,
                 currentVersion: current,
                 isBusy: busyCheck,
-                ghPaths: ghPaths,
                 terminate: terminate
             )
             try await Task.detached(priority: .userInitiated) {

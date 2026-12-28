@@ -42,13 +42,8 @@ final class SystemProxyTests: XCTestCase {
         XCTAssertEqual(SystemProxy.environment(all)["no_proxy"], expected)
     }
 
-    func testToolsGetTheProxyAndNothingElseChanges() {
+    func testGitGetsTheProxyButNothingElseFromOutside() {
         let proxy = SystemProxy.environment(settings("HTTPS"))
-        let gh = UpdateChecker.ghEnvironment(proxy: proxy)
-        XCTAssertEqual(gh["HTTPS_PROXY"], "http://127.0.0.1:8080")
-        XCTAssertEqual(gh.filter { proxy[$0.key] == nil }, UpdateChecker.ghEnvironment(proxy: [:]))
-        XCTAssertEqual(UpdateChecker.ghEnvironment(), UpdateChecker.ghEnvironment(proxy: SystemProxy.environment()), "of this Mac")
-
         let source = [
             "HOME": "/h", "USER": "u", "LOGNAME": "u", "SSH_AUTH_SOCK": "/s", "PATH": "/evil", "GIT_DIR": "/x", "GIT_SSH_COMMAND": "x",
             "HTTPS_PROXY": "http://user:secret@other", "SECRET": "x"

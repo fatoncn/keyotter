@@ -437,9 +437,8 @@ NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新
 
 - **定期与手动检查更新**：App 启动约 10 秒后和此后每 24 小时，匿名通过无 Cookie / 无缓存的 HTTPS 读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号（距上次自动提醒不满 30 天时不请求；离线、限流或请求失败时静默无提示）。点击菜单「检查更新…」时会立即检查。
 - **用户主动触发下载**：仅在你点击「立即更新并重启」后，才通过 HTTPS 从官方 GitHub 域名白名单（`github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）下载 `.zip` 与 `.zip.sig`，并在解压前以内置公钥校验 Ed25519 签名。
-- **私有仓库过渡回退**：仅当匿名 HTTPS 返回 HTTP `404` 时，才会探测固定路径（`/opt/homebrew/bin/gh`、`/usr/local/bin/gh`）调用本机已登录的 `gh` CLI 获取发布信息或下载发行包，下载结果同样执行完整 Ed25519 与代码签名预检；仓库公开后自动全程匿名直连。NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。
-- **推送密钥库**：密钥库目录本身是 Git 仓库且配置了远端时，写入后调用 `/usr/bin/git` 推送，App 没有运行时由命令行工具推送。身份验证完全由你的 Git 和 SSH 配置完成，其中的凭据助手可能读取登录钥匙串。除此之外，命令行工具 `nanokey` 不联网。
-- **系统代理**：以上访问都遵循「系统设置」里的代理。`gh` 不支持只配置了 SOCKS 的情况。
+- **推送密钥库**：密钥库目录本身是 Git 仓库且配置了远端时，写入后调用 `/usr/bin/git` 推送，App 没有运行时由命令行工具推送。身份验证完全由你的 Git 和 SSH 配置完成，其中的凭据助手可能读取登录钥匙串；NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。除此之外，命令行工具 `nanokey` 不联网。
+- **系统代理**：以上访问都遵循「系统设置」里的代理；Git 经 SSH 推送时除外，由你的 SSH 配置决定。
 
 本地数据都在 `~/Library/Application Support/NanoKey/`：
 
