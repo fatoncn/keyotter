@@ -6,9 +6,14 @@ import XCTest
 final class RecordingSealer: KeySealer {
     private let inner = InMemoryKeySealer()
     let recipients = Recorder<String>()
+    /// The recipients of the keys that were sealed.
+    let seals = Recorder<String>()
     let reasons = Recorder<String>()
 
-    func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
+    func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey {
+        seals.append(recipient)
+        return try inner.seal(secret, recipient: recipient)
+    }
 
     func unseal(
         _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation

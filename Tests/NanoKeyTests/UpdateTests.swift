@@ -461,7 +461,7 @@ final class UpdateReminderTests: XCTestCase {
             XCTAssertNil(app.updateReminder.panel, "gone before NanoKey is activated")
             setup = $0
         }
-        app.setupWindow.show(.generate)
+        app.setupWindow.show(.create)
         XCTAssertNil(app.updateReminder.panel)
         XCTAssertTrue(app.setupWindow.isOpen)
         try XCTUnwrap(setup).close()
@@ -513,7 +513,7 @@ final class UpdateReminderTests: XCTestCase {
 
         var setup: NSWindow?
         app.setupWindow.present = { setup = $0 }
-        app.setupWindow.show(.importCode)
+        app.setupWindow.show(.attach)
         await assertGivesWay("setup")
         try XCTUnwrap(setup).close()
         XCTAssertFalse(app.isBusy)

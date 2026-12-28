@@ -94,8 +94,8 @@ final class QuickFillController: NSObject, NSWindowDelegate {
             do {
                 let index = try service.quickFillIndex()
                 let configs = VaultIndex(directory: index.directory, entries: index.entries.filter { $0.risk == .config }, vaultNames: index.vaultNames)
-                content = !onlyConfigs ? .index(index, recent: service.recentKeys)
-                    : configs.entries.isEmpty ? .failure("还没有主密钥，请先在 NanoKey 菜单栏里初始化。")
+                content = !onlyConfigs || index.vaultNames.isEmpty ? .index(index, recent: service.recentKeys)
+                    : configs.entries.isEmpty ? .failure("密钥库的主密钥还没有导入本机。\n请在 NanoKey 菜单栏的「密钥库 → 接入已有密钥库…」里导入。")
                     : .index(configs, recent: service.recentKeys)
             } catch {
                 content = .failure(error.localizedDescription)
@@ -276,7 +276,7 @@ final class QuickFillModel: ObservableObject {
         case .loading: break
         case .failure(let message): hint = message
         case .index(let index, _) where index.vaultNames.isEmpty:
-            hint = "还没有设置密钥库目录。\n请在 NanoKey 菜单栏的「密钥与密钥库 → 设置 default 密钥库目录…」里选择。"
+            hint = "还没有密钥库。\n请在 NanoKey 菜单栏里选择「新建密钥库…」或「接入已有密钥库…」。"
         case .index(let index, _) where index.entries.isEmpty:
             hint = "密钥库里还没有密钥。\n可以用 nanokey set 添加。"
         case .index(let index, let recent):

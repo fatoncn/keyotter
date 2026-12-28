@@ -9,7 +9,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let clipboard: SecureClipboard
     private let pasteboard: NSPasteboard
     private let hotKey: HotKeyManager
-    private var directoryPanel: NSOpenPanel?
     private var terminationSignal: TerminationSignalHandler?
     lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
     lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
@@ -64,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Whether an approval request, quick fill, a setup window, the call log or another dialog is waiting for the user.
     var isBusy: Bool {
-        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || auditLogWindow.isOpen || directoryPanel != nil
+        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || auditLogWindow.isOpen
             || NSApplication.shared.modalWindow != nil
     }
 
@@ -158,12 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addGrants(status.grants, in: config.allVaults, to: menu)
             menu.addItem(.separator())
         }
-        if !isInitialized {
-            add("初始化新密钥…", #selector(showGenerate), to: menu)
-            add("导入恢复码…", #selector(showImport), to: menu)
-        }
+        let isBlank = !isInitialized && config.allVaults.isEmpty
+        if isBlank { addSetup(to: menu) }
         if !config.allVaults.isEmpty { addSync(status.syncs, to: addSubmenu("云同步：" + VaultSyncStatus.headline(status.syncs), to: menu)) }
-        addKeysAndVaults(status, config, to: addSubmenu("密钥与密钥库", to: menu))
+        if !isBlank { addVaults(status, config, to: addSubmenu("密钥库", to: menu)) }
         addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
         add("查看调用日志…", #selector(showAuditLog), to: addSubmenu("其他", to: menu))
         menu.addItem(.separator())
@@ -217,14 +214,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("刷新同步状态", #selector(refreshSync), to: menu)
     }
 
-    /// Without a master key only the vault directories are left: creating the first key is offered one level up.
-    private func addKeysAndVaults(_ status: AgentStatus, _ config: NanoKeyConfig, to menu: NSMenu) {
-        let keys = status.keys
-        for key in keys {
-            let title = keys.map(\.name) == [KeyStore.defaultName] ? "复制公钥（age1…）" : "复制公钥：\(key.name)（age1…）"
-            add(title, #selector(copyRecipient), to: menu).representedObject = key.recipient
+    private func addSetup(to menu: NSMenu) {
+        add("新建密钥库…", #selector(showCreateVault), to: menu)
+        add("接入已有密钥库…", #selector(showAttachVault), to: menu)
+    }
+
+    private func addVaults(_ status: AgentStatus, _ config: NanoKeyConfig, to menu: NSMenu) {
+        for vault in config.allVaults {
+            // By the key it is bound to, which need not have its name. Another key's would encrypt to the wrong one.
+            guard let key = status.keys.first(where: { $0.name == vault.key }) else {
+                addNote("复制公钥：\(vault.name)（未导入主密钥）", to: menu)
+                continue
+            }
+            let item = add("复制公钥：\(vault.name)（age1…）", #selector(copyRecipient), to: menu)
+            item.representedObject = key.recipient
+            item.toolTip = "主密钥 \(key.name)"
         }
-        if !keys.isEmpty { menu.addItem(.separator()) }
+        for key in status.keys where !config.allVaults.contains(where: { $0.key == key.name }) {
+            let item = add("未绑定主密钥 \(key.name)（复制公钥）", #selector(copyRecipient), to: menu)
+            item.representedObject = key.recipient
+            item.toolTip = "它还没有密钥库目录，可在终端绑定：\(KeyStore.bindingCommand(forKey: key.name))"
+        }
+        menu.addItem(.separator())
         if let current = config.effectiveDefaultVault {
             let choices = addSubmenu("默认密钥库：\(current.name)", to: menu)
             for vault in config.allVaults {
@@ -240,12 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.representedObject = vault.path
             item.toolTip = "主密钥 \(vault.key)"
         }
-        add("设置 default 密钥库目录…", #selector(chooseVaultDirectory), to: menu)
-        add("清除 default 目录", #selector(clearVaultDirectory), to: menu).isEnabled = config.defaultVaultDir != nil
-        guard !keys.isEmpty else { return }
-        menu.addItem(.separator())
-        add("新建其他主密钥…", #selector(showGenerateNamed), to: menu)
-        add("导入其他恢复码…", #selector(showImportNamed), to: menu)
+        if !config.allVaults.isEmpty { menu.addItem(.separator()) }
+        addSetup(to: menu)
     }
 
     private func addPreferences(_ config: NanoKeyConfig, startsAtLogin: Bool, to menu: NSMenu) {
@@ -300,10 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showQuickFill() { quickFill.show() }
     @objc private func showAuditLog() { auditLogWindow.show() }
-    @objc private func showGenerate() { setupWindow.show(.generate) }
-    @objc private func showImport() { setupWindow.show(.importCode) }
-    @objc private func showGenerateNamed() { setupWindow.show(.generate, isNamed: true) }
-    @objc private func showImportNamed() { setupWindow.show(.importCode, isNamed: true) }
+    @objc private func showCreateVault() { setupWindow.show(.create) }
+    @objc private func showAttachVault() { setupWindow.show(.attach) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
     @objc private func lockNow() { service.lockNow() }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
@@ -314,26 +319,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let recipient = sender.representedObject as? String else { return }
         pasteboard.clearContents()
         pasteboard.setString(recipient, forType: .string)
-    }
-
-    @objc private func chooseVaultDirectory() {
-        updateReminder.dismiss()
-        NSApp.activate(ignoringOtherApps: true)
-        if let directoryPanel { return directoryPanel.makeKeyAndOrderFront(nil) }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.message = "选择存放保险库文件的目录"
-        panel.prompt = "选择"
-        panel.directoryURL = service.config.defaultVaultDir.map { URL(fileURLWithPath: $0) }
-        directoryPanel = panel
-        // Not modal: approval requests have to stay answerable while it is open.
-        panel.begin { [weak self] response in
-            self?.directoryPanel = nil
-            guard response == .OK, let path = panel.url?.path else { return }
-            self?.updateConfig { $0.defaultVaultDir = try KeyStore.existingVaultDirectory(path) }
-        }
     }
 
     @objc private func revealVaultDirectory(_ sender: NSMenuItem) {
@@ -355,7 +340,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshSync() { service.refreshSync() }
 
-    @objc private func clearVaultDirectory() { updateConfig { $0.defaultVaultDir = nil } }
     @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }
 
     @objc private func setDefaultScope(_ sender: NSMenuItem) {

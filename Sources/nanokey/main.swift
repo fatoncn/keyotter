@@ -6,7 +6,7 @@ let usage = """
 nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 
   nanokey status
-  nanokey init | import [--key <主密钥>] [--vault-dir <目录>]      新建或导入主密钥，可同时绑定同名密钥库
+  nanokey init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
   nanokey recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
   nanokey config [--default-vault <密钥库>] [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
@@ -240,11 +240,19 @@ func readSecret(prompt: String) throws -> Data {
     return buffer.withUnsafeBytes { Data($0.prefix(length)) }
 }
 
-/// The options of `init` and `import`.
-func newKey(_ options: inout Options) throws -> (name: String, directory: String?) {
-    let (name, directory) = (try options.value("--key"), try options.value("--vault-dir"))
+/// The options of `init` and `import`. `--key` is the earlier spelling of `-v`: the two share one name.
+func newVault(_ options: inout Options, _ command: String) throws -> (name: String, directory: String) {
+    let (vault, key) = (try options.value("--vault", short: "-v"), try options.value("--key"))
+    let directory = try options.value("--vault-dir")
+    // An option in the place of a value means that the value was forgotten.
+    guard ![vault, key].contains(where: { $0?.hasPrefix("-") == true }) else { throw UsageError(message: "-v 缺少取值") }
+    guard directory?.hasPrefix("-") != true else { throw UsageError(message: "--vault-dir 缺少取值；目录名以 - 开头时，请写成 ./-…") }
     try options.finish()
-    return (name ?? KeyStore.defaultName, directory)
+    guard vault == nil || key == nil || vault == key else { throw UsageError(message: "-v 和 --key 指定了不同的名称，请只用 -v <密钥库>") }
+    guard let name = vault ?? key, !name.isEmpty, let directory, !directory.isEmpty else {
+        throw UsageError(message: "\(command) 需要同时给出密钥库名称和目录：nanokey \(command) -v <密钥库> --vault-dir <目录>")
+    }
+    return (name, directory)
 }
 
 func describeBinding(of name: String) throws {
@@ -253,35 +261,32 @@ func describeBinding(of name: String) throws {
 }
 
 func initialize(_ options: inout Options) throws {
-    let (name, directory) = try newKey(&options)
+    let (name, directory) = try newVault(&options, "init")
     guard isatty(STDOUT_FILENO) != 0 else {
-        throw NanoKeyError("当前不是交互终端，不会输出恢复码。请从 NanoKey 菜单栏图标里选择「初始化」")
+        throw NanoKeyError("当前不是交互终端，不会输出恢复码。请从 NanoKey 菜单栏图标里选择「新建密钥库…」")
     }
-    let sops = SopsAdapter()
-    let secret = try sops.generateMasterKey()
-    let sealed = try KeyStore.standard.create(
-        secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: sops, name: name, vaultDirectory: directory
+    let (sealed, secret) = try KeyStore.standard.createVault(
+        name: name, directory: directory, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
     )
     // The recovery code comes first: nothing that could fail may stand in its way.
     print("主密钥 \(name) 已由安全隔区封存。公钥：\(sealed.recipient)\n")
-    print("恢复码只显示这一次，只对应主密钥 \(name)，请离线抄存；换机或重置后只能靠它解密：\n")
+    print("恢复码只显示这一次，只对应密钥库 \(name)，请离线抄存；换机或重置后只能靠它解密：\n")
     fflush(stdout)
     try secret.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
     print("\n")
-    if directory != nil { try describeBinding(of: name) }
+    try describeBinding(of: name)
 }
 
 func importKey(_ options: inout Options) throws {
-    let (name, directory) = try newKey(&options)
+    let (name, directory) = try newVault(&options, "import")
     var input = try readSecret(prompt: "恢复码（不回显）：")
     defer { input.wipe() }
     let secret = try SopsAdapter.masterKey(in: input)
-    let sealed = try KeyStore.standard.create(
-        secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter(),
-        name: name, vaultDirectory: directory
+    let sealed = try KeyStore.standard.attachVault(
+        secret: secret, name: name, directory: directory, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
     )
     print("主密钥 \(name) 已导入并由安全隔区封存。公钥：\(sealed.recipient)")
-    if directory != nil { try describeBinding(of: name) }
+    try describeBinding(of: name)
 }
 
 /// Public, so neither the agent nor an approval is involved.

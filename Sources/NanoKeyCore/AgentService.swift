@@ -109,6 +109,19 @@ public final class AgentService: @unchecked Sendable {
         onChange?()
     }
 
+    /// - Returns: the recovery code of the new master key, to be shown once.
+    public func createVault(name: String, directory: String) throws -> SecretBuffer {
+        let secret = try store.createVault(name: name, directory: directory, sealer: sealer, sops: sops).secret
+        onChange?()
+        return secret
+    }
+
+    /// Binds a directory that exists to the master key with this recovery code.
+    public func attachVault(with secret: SecretBuffer, name: String, directory: String) throws {
+        try store.attachVault(secret: secret, name: name, directory: directory, sealer: sealer, sops: sops)
+        onChange?()
+    }
+
     /// Seals a new master key and, with `vaultDirectory`, binds that directory to it.
     public func initialize(
         with secret: SecretBuffer, name: String = KeyStore.defaultName, vaultDirectory: String? = nil

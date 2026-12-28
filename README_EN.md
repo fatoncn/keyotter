@@ -90,15 +90,20 @@ open /Applications/NanoKey.app
 
 ### First use
 
-1. Click the key icon in the menu bar and choose 「初始化新密钥…」 (create a new key). **Write down the recovery code offline: it is shown once**, and it is the only way to decrypt after changing or resetting your Mac. If you already have one, choose 「导入恢复码…」 (import a recovery code).
-2. Set the default vault directory, store a secret and use it:
+A vault directory is a folder with a master key of its own, and both share one name.
+
+1. Click the key icon in the menu bar and choose 「新建密钥库…」 (new vault directory). Choose or create a folder for it, such as `~/vaults`, and check the name, which is suggested from the folder and can be anything like `personal` or `work`.
+2. Click 「创建并生成主密钥」 (create). **Write down the recovery code offline: it is shown once**, and it is the only way to decrypt after changing or resetting your Mac.
+3. Store a secret and use it:
 
    ```sh
-   mkdir -p ~/vaults
-   nanokey config --vault-dir ~/vaults
    nanokey set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN
    nanokey run -p webapp -e dev --reason 'integration tests' -- pnpm test:integration
    ```
+
+If you already have a vault directory and its recovery code, choose 「接入已有密钥库…」 (attach an existing one) instead; see [More devices and other platforms](#7-more-devices-and-other-platforms).
+
+The terminal works as well: `nanokey init -v personal --vault-dir ~/vaults` creates one and `nanokey import -v personal --vault-dir ~/vaults` attaches one. Both need the name and the directory. `init` shows the recovery code in an interactive terminal only; do not let an AI agent run it. The first vault directory becomes the preferred one.
 
 ### Quick fill
 
@@ -114,12 +119,12 @@ Copied secrets are marked so that clipboard managers following [nspasteboard.org
 
 ### Preferences
 
-All of them are in the menu bar menu: the vault directory under 「密钥与密钥库」 (keys and vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
+All of them are in the menu bar menu: the vault directories under 「密钥库」 (vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
 | 默认密钥库 (preferred vault directory) | Any bound vault directory | `nanokey config --default-vault <name>` |
-| default 密钥库目录 (the directory named `default`) | Set, clear | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
+| The directory named `default` | Set, clear; command line only | `nanokey config --vault-dir <dir>`, `--clear-vault-dir` |
 | 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default) | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
@@ -127,7 +132,7 @@ All of them are in the menu bar menu: the vault directory under 「密钥与密�
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
-「密钥与密钥库」 can also create or import further master keys, show each vault directory in Finder, and copy public keys, which are not secrets and need no Touch ID.
+「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key from an earlier version that has no directory yet appears as 「未绑定主密钥 <name>」. Give it one with `nanokey config --vault-dir <dir>` if it is named `default`, or else with `nanokey config --bind-vault <name> --vault-dir <dir>`.
 
 While grants are active, the menu lists the first 2. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
 
@@ -174,23 +179,23 @@ Keep the repository private: SOPS encrypts values only, so **file names and vari
 Put work secrets into a private repository at work, encrypted to a master key of its own. Each key has its own recovery code, so handing over or losing one does not affect the other.
 
 ```sh
-# Create a master key named "work" and bind ~/work-secrets to it
-nanokey init --key work --vault-dir ~/work-secrets
-# Or import an existing recovery code
-nanokey import --key work --vault-dir ~/work-secrets
+# Create a vault directory named "work" in ~/work-secrets, with a master key of the same name
+nanokey init -v work --vault-dir ~/work-secrets
+# Or attach an existing one with its recovery code
+nanokey import -v work --vault-dir ~/work-secrets
 
 nanokey set -v work -p api -e dev --name 'API token' API_TOKEN
 nanokey run -v work -p api -e dev -- pnpm dev
-nanokey list --all                 # default:webapp/dev.yaml, work:api/dev.yaml …
+nanokey list --all                 # personal:webapp/dev.yaml, work:api/dev.yaml …
 nanokey recipient --key work       # the public key
 ```
 
-- Your existing master key and vault directory stay as they are; both are named `default`.
+- 「新建密钥库…」 and 「接入已有密钥库…」 under 「密钥库」 in the menu do the same. Your existing vault directories stay as they are.
 - **Writes must say where they go.** With more than one vault directory or master key, `set` needs `-v <directory>`, even for the preferred one, or a `--file` path starting with `/`, `~/`, `./` or `../`. Otherwise it fails, lists the directories to choose from and writes nothing.
-- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the preferred directory. That can be any of them: choose it under 「密钥与密钥库 → 默认密钥库」 in the menu or with `nanokey config --default-vault work`.
+- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the preferred directory. That can be any of them: choose it under 「密钥库 → 默认密钥库」 in the menu or with `nanokey config --default-vault work`.
 - Each directory uses only its own key: new files in `~/work-secrets` are always encrypted to `work`, and files that belong to another key are refused.
 - One `run` uses one master key, and a grant for one side never opens the other.
-- Bind a repository you have already cloned with `nanokey config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
+- When the master key is already on this Mac and only lacks its directory, bind it with `nanokey config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
 
 ### 3. Rules for AI agents
 
@@ -296,7 +301,14 @@ nanokey keys -p webapp -e dev --desc                           # variable, name 
 
 ### 7. More devices and other platforms
 
-**A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`. Import further keys with `nanokey import --key <name> --vault-dir <dir>`.
+**A second Mac**: install NanoKey, clone the private repository and close it to other users. Then choose 「接入已有密钥库…」, select the folder and enter its recovery code, once for each vault directory.
+
+```sh
+git clone <private repository> ~/vaults
+chmod 700 ~/vaults       # NanoKey refuses a directory that is open to others
+```
+
+Before importing anything, NanoKey checks the structure of the SOPS metadata and the public-key recipients of the encrypted files in the directory. It refuses a recovery code that does not match every one of them, incomplete metadata, and anything it cannot read. Nothing is decrypted at this point, so whether the ciphertext itself is intact shows only when it is used. In turn, 「新建密钥库…」 refuses a directory that already holds encrypted files, because a new key could not open them. The check covers the first 500 `.yaml`, `.yml`, `.json` and `.env` files down to 8 levels, without hidden ones.
 
 **Linux servers and GitHub Actions**: NanoKey is not needed. Set `SOPS_AGE_KEY` and use plain `sops` on the same files:
 
@@ -330,7 +342,7 @@ nanokey lock                                    # revoke everything and wipe the
 nanokey config --vault-dir ~/vaults             # the directory named default; or --clear-vault-dir
 nanokey config --default-vault work             # the one to read from and run with when there is no -v
 nanokey config --grant-ttl 30m --default-scope once
-nanokey init --key work --vault-dir ~/work-secrets             # or import
+nanokey init -v work --vault-dir ~/work-secrets               # or import
 nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
 

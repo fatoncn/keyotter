@@ -58,7 +58,7 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         panel.setContentSize(host.sizeThatFits(in: NSSize(width: ApprovalView.width, height: .greatestFiniteMagnitude)))
     }
 
-    private static var screen: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720) }
+    static var screen: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720) }
 
     /// Opening the details makes the window grow, which must not push the buttons off the screen.
     func windowDidResize(_ notification: Notification) {

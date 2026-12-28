@@ -86,20 +86,14 @@ open /Applications/NanoKey.app
 
 - **自动提醒与手动检查**：有新的正式版时，NanoKey 会在屏幕右上角以不抢焦点的面板提醒（每 30 天最多一次）；也可以随时在菜单栏点「检查更新…」立即检查（绕过 30 天冷却）。
 - **Ed25519 验签一键替换**：点击「立即更新并重启」后，NanoKey 会先下载 `.zip` 与 `.zip.sig`，在**解压前**用内置公钥校验 `.zip` 原始字节的 Ed25519 签名，再核验目录结构、零软链、全架构 hardened runtime 代码签名与版本号，最后先在同目录暂存并通过复核才退出替换并后台重启。若目标目录无写权限或被「系统设置 → 隐私与安全性 → App 管理」拦截，NanoKey 会保留当前运行进程与内存授权，并提示前往下载页安装 `.pkg` 或放行后重试。
-- **更新重启的影响**：重启会清空当前内存中的免弹授权（包括 7 天授权），**主密钥与密钥库配置不受影响**；由于安装包无开发者签名，快速填密的自动粘贴可能需要到「系统设置 → 隐私与安全性 → 辅助功能」重新允许一次。正在进行审批、快速填密或初始化时不会中断当前窗口。
+- **更新重启的影响**：重启会清空当前内存中的免弹授权（包括 7 天授权），**主密钥与密钥库配置不受影响**；由于安装包无开发者签名，快速填密的自动粘贴可能需要到「系统设置 → 隐私与安全性 → 辅助功能」重新允许一次。正在进行审批、快速填密或新建、接入密钥库时不会中断当前窗口。
 
 ### 首次使用
 
-1. 点菜单栏的钥匙图标，选「初始化新密钥…」，把**只显示一次的恢复码离线抄存**。它是换机或重置后唯一的解密手段。已有恢复码就选「导入恢复码…」。
-2. 设置密钥库目录：
+一个密钥库就是一个目录加一把专属主密钥，两者同名。
 
-   ```sh
-   mkdir -p ~/vaults
-   nanokey config --vault-dir ~/vaults
-   ```
-
-   也可以在菜单栏的「密钥与密钥库 → 设置 default 密钥库目录…」里选择。
-
+1. 点菜单栏的钥匙图标，选「新建密钥库…」，选择或新建一个专用目录，例如 `~/vaults`，再确认名称。名称会按目录名预填，可以改成 `personal`、`work` 等。
+2. 点「创建并生成主密钥」，把**只显示一次的恢复码离线抄存**。它是换机或重置后唯一的解密手段。
 3. 存一个密钥，用起来：
 
    ```sh
@@ -107,7 +101,9 @@ open /Applications/NanoKey.app
    nanokey run -p webapp -e dev --reason '跑集成测试' -- pnpm test:integration
    ```
 
-`nanokey init` 和 `nanokey import` 也能初始化。`init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。
+已有密钥库和恢复码时，改选「接入已有密钥库…」，见[多台设备与其他平台](#7-多台设备与其他平台)。
+
+在终端里也可以完成：`nanokey init -v personal --vault-dir ~/vaults` 新建，`nanokey import -v personal --vault-dir ~/vaults` 接入，名称和目录都必填。`init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。第一个密钥库自动成为默认密钥库。
 
 ### 快速填密
 
@@ -123,12 +119,12 @@ open /Applications/NanoKey.app
 
 ### 偏好设置
 
-都在菜单栏里：密钥库在「密钥与密钥库」，其余在「偏好设置」。修改后对新的请求立即生效，已有授权不受影响。时长和范围只是预选，每次都可以在弹窗里改；资产类密钥和写入最长 2 小时，不受这里的设置影响。
+都在菜单栏里：密钥库在「密钥库」，其余在「偏好设置」。修改后对新的请求立即生效，已有授权不受影响。时长和范围只是预选，每次都可以在弹窗里改；资产类密钥和写入最长 2 小时，不受这里的设置影响。
 
 | 设置 | 可选值 | 命令行 |
 | --- | --- | --- |
 | 默认密钥库 | 任意一个已绑定的密钥库 | `nanokey config --default-vault <密钥库>` |
-| default 密钥库目录 | 设置、清除 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
+| 名为 `default` 的密钥库的目录 | 设置、清除，仅命令行 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
 | 默认预选时长 | 30 分钟、2 小时、8 小时、24 小时、7 天（默认） | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 | 仅本次、当前会话、当前项目（默认）、整个应用 | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键（⌥⌘K） | 开（默认）、关 | — |
@@ -138,7 +134,7 @@ open /Applications/NanoKey.app
 
 「其他 → 查看调用日志…」打开调用日志。
 
-「密钥与密钥库」里还可以新建或导入其他主密钥、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。
+「密钥库」里还可以新建或接入其他密钥库、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。早期版本留下的、还没有目录的主密钥显示为「未绑定主密钥 <名称>」，可以用 `nanokey config --vault-dir <目录>`（名为 `default` 时）或 `nanokey config --bind-vault <名称> --vault-dir <目录>` 给它绑定目录。
 
 有免弹授权时，菜单直接列出前 2 条，点按即可撤销，鼠标停留可看完整的变量名和路径。「收回全部免弹授权（清内存）」在「授权管理与收回」里；超过 2 条时，它显示为「更多授权与收回（另 N 条）」，并列出其余的授权。
 
@@ -201,26 +197,26 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 工作密钥放进工作的私有仓库，用另一把主密钥加密。两边的恢复码互相独立，交出或泄露一边不影响另一边。
 
 ```sh
-# 新建名为 work 的主密钥，同时把 ~/work-secrets 绑定为同名密钥库
-nanokey init --key work --vault-dir ~/work-secrets
-# 或者导入已有的恢复码
-nanokey import --key work --vault-dir ~/work-secrets
+# 新建名为 work 的密钥库：目录是 ~/work-secrets，主密钥同名
+nanokey init -v work --vault-dir ~/work-secrets
+# 或者用恢复码接入已有的密钥库
+nanokey import -v work --vault-dir ~/work-secrets
 ```
 
-恢复码同样只显示一次，请与个人的分开保存。原来的主密钥和密钥库不受影响，它们的名称都是 `default`。
+菜单「密钥库」里的「新建密钥库…」和「接入已有密钥库…」作用相同。恢复码同样只显示一次，请与个人的分开保存。原来的密钥库不受影响。
 
 ```sh
 nanokey set -v work -p api -e dev --name '接口令牌' API_TOKEN
 nanokey run -v work -p api -e dev -- pnpm dev
-nanokey list --all                 # default:webapp/dev.yaml、work:api/dev.yaml …
+nanokey list --all                 # personal:webapp/dev.yaml、work:api/dev.yaml …
 nanokey recipient --key work       # 公钥，发给同事用来加密文件
 ```
 
 - **写入必须说明写到哪里**：有多个密钥库或多把主密钥时，`set` 必须带 `-v <密钥库>`，存进默认密钥库也要写明；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。漏写会报错并列出可选的密钥库，不会写入任何文件。
-- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。默认密钥库可以是任意一个：在菜单「密钥与密钥库 → 默认密钥库」里勾选，或执行 `nanokey config --default-vault work`。
+- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。默认密钥库可以是任意一个：在菜单「密钥库 → 默认密钥库」里勾选，或执行 `nanokey config --default-vault work`。
 - 每个密钥库只用自己的主密钥：在 `~/work-secrets` 里新建的文件一定加密给 `work`，混进来的个人文件会被拒绝。
 - 一次 `run` 只能用一把主密钥。批准一边的授权，不会放行另一边。
-- 已经克隆好的仓库，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
+- 主密钥已在本机、只差目录时，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
 
 ### 3. 给 AI agent 的接入规则
 
@@ -326,7 +322,14 @@ nanokey keys -p webapp -e dev --desc                           # 变量名、名
 
 ### 7. 多台设备与其他平台
 
-**第二台 Mac**：安装 NanoKey，选「导入恢复码…」，克隆私有仓库，再执行 `nanokey config --vault-dir`。两台机器用同一把主密钥，各自由本机的安全隔区封存。其他主密钥用 `nanokey import --key <名称> --vault-dir <目录>` 逐把导入。
+**第二台 Mac**：安装 NanoKey，克隆私有仓库并收紧目录权限，再选「接入已有密钥库…」，选择这个目录并填写恢复码。每个密钥库各接入一次。两台机器用同一把主密钥，各自由本机的安全隔区封存。
+
+```sh
+git clone <私有仓库> ~/vaults
+chmod 700 ~/vaults       # 目录对其他用户开放时，NanoKey 会拒绝接入
+```
+
+接入前会核对目录里已有加密文件的 SOPS 元数据结构与公钥收件人：恢复码与其中任何一个文件不符、元数据不完整，或有内容读不了时，不会导入。这一步不解密，密文本身是否完整要到使用时才能验证。反过来，「新建密钥库…」会拒绝已有加密文件的目录，因为新主密钥打不开它们。核对范围是目录下 8 层以内的前 500 个 `.yaml`、`.yml`、`.json`、`.env` 文件，不含隐藏文件。
 
 **Linux 服务器和 GitHub Actions**：不需要 NanoKey，配置 `SOPS_AGE_KEY` 后用原生 `sops` 解密同一批文件：
 
@@ -366,7 +369,7 @@ unset SOPS_AGE_KEY
 | `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
 | `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除名为 `default` 的密钥库的目录 | 否 |
 | `nanokey config --default-vault <密钥库>` | 选择不写 `-v` 时读取和运行使用的密钥库 | 否 |
-| `nanokey init --key work --vault-dir <目录>`，或 `import` | 新建或导入另一把主密钥，并绑定同名密钥库 | 否 |
+| `nanokey init -v work --vault-dir <目录>`，或 `import` | 新建密钥库并生成主密钥，或用恢复码接入已有密钥库 | 否 |
 | `nanokey config --bind-vault <名称> --vault-dir <目录> [--key <主密钥>]` | 把目录绑定到已有的主密钥，`--key` 缺省与密钥库同名；用 `--unbind-vault <名称>` 解除 | 否 |
 | `nanokey config --grant-ttl 30m --default-scope once` | 设置默认预选的时长和范围，可与上一条合用 | 否 |
 
@@ -400,7 +403,7 @@ nanokey/
 ├── Sources/
 │   ├── CBSM/                      # 审计令牌相关的系统接口
 │   ├── NanoKeyCore/               # 主密钥封存、授权、进程核验、sops 对接
-│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、快速填密、初始化窗口、调用日志、新版本提醒
+│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、快速填密、新建与接入密钥库窗口、调用日志、新版本提醒
 │   └── nanokey/                   # 命令行客户端
 ├── Tests/NanoKeyTests/            # 单元测试与真实 sops/age 端到端测试
 ├── scripts/
