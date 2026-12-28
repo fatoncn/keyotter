@@ -258,8 +258,9 @@ final class VaultRepositoryTests: GitTestCase {
         let hook = work + "/.git/hooks/pre-push"
         try write("#!/bin/sh\nenv > \(directory)/environment\necho $$ > \(directory)/pid\nexec sleep 60\n", to: hook)
         XCTAssertEqual(chmod(hook, 0o755), 0)
+        // The system takes up to a second to start a program that was just written.
         var began = monotonicNow()
-        assertThrows("推送失败：超过 1 秒未完成，已终止") { try repository.push(timeout: 1) }
+        assertThrows("推送失败：超过 3 秒未完成，已终止") { try repository.push(timeout: 3) }
         XCTAssertLessThan(monotonicNow() - began, 8)
         let pid = try XCTUnwrap(pid_t(String(contentsOfFile: directory + "/pid", encoding: .utf8).trimmingCharacters(in: .newlines)))
         waitUntil("the hook is gone") { kill(pid, 0) != 0 }
@@ -270,7 +271,7 @@ final class VaultRepositoryTests: GitTestCase {
         // git and the hook go when asked. The child of the hook does not.
         XCTAssertEqual(unlink(directory + "/pid"), 0)
         try write("#!/bin/sh\n(trap '' TERM; exec sleep 60) &\necho $! > \(directory)/pid\nwait\n", to: hook)
-        assertThrows("推送失败：超过 1 秒未完成，已终止") { try repository.push(timeout: 1) }
+        assertThrows("推送失败：超过 3 秒未完成，已终止") { try repository.push(timeout: 3) }
         let stubborn = try XCTUnwrap(pid_t(String(contentsOfFile: directory + "/pid", encoding: .utf8).trimmingCharacters(in: .newlines)))
         defer { kill(stubborn, SIGKILL) }
         let killed = monotonicNow()
