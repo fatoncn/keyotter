@@ -535,19 +535,15 @@ public enum SelfUpdater {
 
     // MARK: Detached Replacement Script
 
-    static func replacementScript(
-        openExecutable: String = "/usr/bin/open",
-        mvExecutable: String = "/bin/mv",
-        maxWaitTenths: Int = 150
-    ) -> String {
-        let openCmd = shellSingleQuoted(openExecutable)
-        let mvCmd = shellSingleQuoted(mvExecutable)
+    static func replacementScript(maxWaitTenths: Int = 150) -> String {
         return """
         pid="$1"
         target="$2"
         new_app="$3"
         old_app="$4"
         staging="$5"
+        open_cmd="${6:-/usr/bin/open}"
+        mv_cmd="${7:-/bin/mv}"
 
         i=0
         while [ "$i" -lt \(max(1, maxWaitTenths)) ]; do
@@ -569,33 +565,38 @@ public enum SelfUpdater {
           exit 1
         fi
 
-        if ! \(mvCmd) "$target" "$old_app"; then
+        if ! "$mv_cmd" "$target" "$old_app"; then
           /bin/rm -rf "$new_app" 2>/dev/null || true
-          \(openCmd) -g "$target" 2>/dev/null || true
+          "$open_cmd" -g "$target" 2>/dev/null || true
           exit 1
         fi
 
-        if ! \(mvCmd) "$new_app" "$target"; then
-          \(mvCmd) "$old_app" "$target" 2>/dev/null || true
+        if ! "$mv_cmd" "$new_app" "$target"; then
+          "$mv_cmd" "$old_app" "$target" 2>/dev/null || true
           /bin/rm -rf "$new_app" 2>/dev/null || true
-          \(openCmd) -g "$target" 2>/dev/null || true
+          "$open_cmd" -g "$target" 2>/dev/null || true
           exit 1
         fi
 
+        opened=0
         attempt=0
         while [ "$attempt" -lt 3 ]; do
-          if \(openCmd) -g "$target" 2>/dev/null; then
+          if "$open_cmd" -g "$target" 2>/dev/null; then
+            opened=1
             break
           fi
           /bin/sleep 0.5
           attempt=$((attempt + 1))
         done
-        exit 0
-        """
-    }
 
-    private static func shellSingleQuoted(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        if [ "$opened" -eq 1 ]; then
+          exit 0
+        fi
+
+        /usr/bin/logger -t NanoKey.updater "relaunch failed after 3 attempts; backup retained" 2>/dev/null || true
+        printf 'NanoKey.updater: relaunch failed after 3 attempts; backup retained\\n' >&2
+        exit 1
+        """
     }
 
     @discardableResult
@@ -607,18 +608,16 @@ public enum SelfUpdater {
         stagingDirPath: String,
         openExecutable: String = "/usr/bin/open",
         mvExecutable: String = "/bin/mv",
-        maxWaitTenths: Int = 150
+        maxWaitTenths: Int = 150,
+        standardError: Any? = nil
     ) throws -> Process {
-        let script = replacementScript(
-            openExecutable: openExecutable,
-            mvExecutable: mvExecutable,
-            maxWaitTenths: maxWaitTenths
-        )
+        let script = replacementScript(maxWaitTenths: maxWaitTenths)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
             "-c", script, "sh",
-            String(oldPID), targetAppPath, newSiblingPath, oldBackupPath, stagingDirPath
+            String(oldPID), targetAppPath, newSiblingPath, oldBackupPath, stagingDirPath,
+            openExecutable, mvExecutable
         ]
         process.environment = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -627,7 +626,7 @@ public enum SelfUpdater {
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = standardError ?? FileHandle.nullDevice
         try process.run()
         return process
     }

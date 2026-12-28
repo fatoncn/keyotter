@@ -768,6 +768,92 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: newC.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: stagingC.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldC.path))
+
+        // (D) Relaunch succeeds on 3rd attempt -> exit 0
+        let dirD = URL(fileURLWithPath: directory).appendingPathComponent("swap retry ok")
+        try FileManager.default.createDirectory(at: dirD, withIntermediateDirectories: true)
+        let targetD = dirD.appendingPathComponent("NanoKey.app")
+        let newD = dirD.appendingPathComponent(".NanoKey.app.new.901")
+        let oldD = dirD.appendingPathComponent(".NanoKey.app.old.901")
+        let stagingD = dirD.appendingPathComponent("staging")
+        try FileManager.default.createDirectory(at: targetD, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newD, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingD, withIntermediateDirectories: true)
+        try Data("v0.7.0".utf8).write(to: targetD.appendingPathComponent("ver"))
+        try Data("v0.8.0".utf8).write(to: newD.appendingPathComponent("ver"))
+
+        let countFileD = dirD.appendingPathComponent("count")
+        let retryOpen = dirD.appendingPathComponent("retry open")
+        let retryScript = """
+        #!/bin/sh
+        c=0
+        if [ -f "\(countFileD.path)" ]; then c=$(cat "\(countFileD.path)"); fi
+        c=$((c + 1))
+        printf '%s' "$c" > "\(countFileD.path)"
+        [ "$c" -ge 3 ]
+        """
+        try Data(retryScript.utf8).write(to: retryOpen)
+        XCTAssertEqual(chmod(retryOpen.path, 0o755), 0)
+
+        let helperD = try SelfUpdater.launchReplacementHelper(
+            oldPID: shortChild.processIdentifier,
+            targetAppPath: targetD.path,
+            newSiblingPath: newD.path,
+            oldBackupPath: oldD.path,
+            stagingDirPath: stagingD.path,
+            openExecutable: retryOpen.path,
+            maxWaitTenths: 10
+        )
+        helperD.waitUntilExit()
+        XCTAssertEqual(helperD.terminationStatus, 0)
+        XCTAssertEqual(try String(contentsOf: countFileD, encoding: .utf8), "3")
+        XCTAssertEqual(try String(contentsOf: targetD.appendingPathComponent("ver"), encoding: .utf8), "v0.8.0")
+
+        // (E) Relaunch fails all 3 attempts -> exit 1, .old.<pid> backup retained, clean stderr without paths
+        let dirE = URL(fileURLWithPath: directory).appendingPathComponent("swap relaunch fail")
+        try FileManager.default.createDirectory(at: dirE, withIntermediateDirectories: true)
+        let targetE = dirE.appendingPathComponent("NanoKey.app")
+        let newE = dirE.appendingPathComponent(".NanoKey.app.new.902")
+        let oldE = dirE.appendingPathComponent(".NanoKey.app.old.902")
+        let stagingE = dirE.appendingPathComponent("staging")
+        try FileManager.default.createDirectory(at: targetE, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newE, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingE, withIntermediateDirectories: true)
+        try Data("v0.7.0".utf8).write(to: targetE.appendingPathComponent("ver"))
+        try Data("v0.8.0".utf8).write(to: newE.appendingPathComponent("ver"))
+
+        let countFileE = dirE.appendingPathComponent("count")
+        let failOpen = dirE.appendingPathComponent("fail open")
+        let failScript = """
+        #!/bin/sh
+        c=0
+        if [ -f "\(countFileE.path)" ]; then c=$(cat "\(countFileE.path)"); fi
+        c=$((c + 1))
+        printf '%s' "$c" > "\(countFileE.path)"
+        exit 1
+        """
+        try Data(failScript.utf8).write(to: failOpen)
+        XCTAssertEqual(chmod(failOpen.path, 0o755), 0)
+
+        let errPipe = Pipe()
+        let helperE = try SelfUpdater.launchReplacementHelper(
+            oldPID: shortChild.processIdentifier,
+            targetAppPath: targetE.path,
+            newSiblingPath: newE.path,
+            oldBackupPath: oldE.path,
+            stagingDirPath: stagingE.path,
+            openExecutable: failOpen.path,
+            maxWaitTenths: 10,
+            standardError: errPipe
+        )
+        helperE.waitUntilExit()
+        let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(helperE.terminationStatus, 1)
+        XCTAssertEqual(try String(contentsOf: countFileE, encoding: .utf8), "3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldE.path), "Backup .old.<pid> must be retained on relaunch failure")
+        XCTAssertEqual(try String(contentsOf: oldE.appendingPathComponent("ver"), encoding: .utf8), "v0.7.0")
+        XCTAssertTrue(errText.contains("NanoKey.updater: relaunch failed after 3 attempts; backup retained"))
+        XCTAssertFalse(errText.contains(directory), "Error log must not leak local paths")
     }
 
     // MARK: - 7. Non-Poisoning SIGTERM Signal Handling
