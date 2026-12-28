@@ -386,6 +386,7 @@ public struct VaultRepository: Sendable {
         if has(["permission denied", "authentication failed", "could not read username", "could not read password", "host key verification failed"]) {
             return "没有远端的访问权限"
         }
+        if has(["must have verified signatures", "commit must be signed"]) { return "远端要求提交签名，自动提交没有签名" }
         if has(["does not appear to be a git repository", "repository not found", "does not exist"]) { return "找不到远端仓库" }
         return "git 退出码 \(result.status)"
     }

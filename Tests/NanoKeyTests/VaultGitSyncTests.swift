@@ -236,6 +236,16 @@ final class VaultRepositoryTests: GitTestCase {
         try write("3", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：远端有新提交，请先拉取合并") }
+        try git("reset", "--quiet", "--hard", "HEAD~")
+        try git("pull", "--quiet")
+        try write("4", to: work + "/a.yaml")
+        XCTAssertTrue(try repository.commit(change()).isNew)
+        let hook = bare + "/hooks/pre-receive"
+        for (line, reason) in [("Commits must have verified signatures.", "远端要求提交签名，自动提交没有签名"), ("no canary today", "git 退出码 1")] {
+            try write("#!/bin/sh\necho '\(line)' >&2\nexit 1\n", to: hook)
+            XCTAssertEqual(chmod(hook, 0o755), 0)
+            XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：" + reason) }
+        }
         try git("remote", "set-url", "origin", directory + "/user:canary@gone.git")
         XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：找不到远端仓库") }
     }
