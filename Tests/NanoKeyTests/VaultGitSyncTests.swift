@@ -236,8 +236,8 @@ final class VaultRepositoryTests: GitTestCase {
         try write("3", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：远端有新提交，请先拉取合并") }
-        try git("reset", "--quiet", "--hard", "HEAD~")
-        try git("pull", "--quiet")
+        try git("fetch", "--quiet", "origin")
+        try git("reset", "--quiet", "--hard", "origin/main")
         try write("4", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
         let hook = bare + "/hooks/pre-receive"
