@@ -461,6 +461,52 @@ final class VaultGitSyncTests: GitTestCase {
         try checkRemote(3, #line)
     }
 
+    func testARetryThatStillCannotCommitPublishesNoOtherBranch() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try startService()
+        try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: "v")
+        try waitUntil("the first push") { try subjects(bare).count == 1 }
+        let lockFile = work + "/.git/index.lock"
+        let failure = "提交失败：另一个 Git 操作正在进行"
+        // Waits until the retry has got to its end: the turn is over, and nothing is being pushed.
+        let retry = { [self] in
+            service.retrySync(vaultName: "work")
+            usleep(1_500_000)
+            waitUntil("the end of the retry") { !service.status.syncs.contains(where: \.isPushing) }
+            XCTAssertEqual(service.status.syncs.map(\.failure), [failure])
+            XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
+        }
+        let onDraft = { [self] in
+            try git("checkout", "--quiet", "-B", "draft")
+            try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "--allow-empty", "-m", "unrelated")
+        }
+
+        try write("", to: lockFile)
+        try nanokey("set", "-v", "work", "--file", "a.yaml", "ONE", input: "w")
+        XCTAssertEqual(unlink(lockFile), 0)
+        try onDraft()
+        try write("", to: lockFile)
+        try retry()
+        XCTAssertEqual(try subjects(bare).count, 1)
+
+        // A push that failed earlier still goes where it was meant to.
+        XCTAssertEqual(unlink(lockFile), 0)
+        try git("checkout", "--quiet", "main")
+        XCTAssertEqual(rename(bare, bare + "-away"), 0)
+        try nanokey("set", "-v", "work", "--file", "b.yaml", "--name", "x", "ONE", input: "v")
+        waitUntil("the failed push") { service.status.syncs.first.map { !$0.isPushing && $0.failure?.hasPrefix("推送失败") == true } == true }
+        try write("", to: lockFile)
+        try nanokey("set", "-v", "work", "--file", "b.yaml", "ONE", input: "w")
+        XCTAssertEqual(unlink(lockFile), 0)
+        try onDraft()
+        try write("", to: lockFile)
+        XCTAssertEqual(rename(bare + "-away", bare), 0)
+        try retry()
+        XCTAssertEqual(try subjects(bare), try subjects())
+        XCTAssertEqual(try subjects(bare).count, 3)
+    }
+
     func testTheInternalPushTakesNothingElse() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)

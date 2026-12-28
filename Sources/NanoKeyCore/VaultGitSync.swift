@@ -535,7 +535,8 @@ public final class VaultGitSync: @unchecked Sendable {
         return next
     }
 
-    /// Tries again what failed, or else pushes the branch that is checked out. Returns at once.
+    /// Commits again what failed before, and pushes again what failed to be pushed. Only when neither is left, this is about
+    /// commits that nobody has tried to push yet, and the branch that is checked out goes. Returns at once.
     func retry(_ vaultName: String, _ config: NanoKeyConfig) {
         guard let vault = config.allVaults.first(where: { $0.name == vaultName }) else { return }
         let root = Self.root(of: vault)
@@ -546,9 +547,10 @@ public final class VaultGitSync: @unchecked Sendable {
             }
             inTurn(root) {
                 let committed = commit([], in: repository, root)
-                var pushes = lock.withLock { states[root]?.failed.map(\.push) ?? [] }
+                var (pushes, isComplete) = lock.withLock { (states[root]?.failed.map(\.push) ?? [], states[root]?.uncommitted.isEmpty != false) }
                 do {
-                    if let current = try committed ?? repository.currentPush(),
+                    // With a commit still missing, the branch may be one that has nothing to do with it.
+                    if isComplete, let current = try committed ?? repository.currentPush(),
                        committed != nil || pushes.isEmpty || pushes.contains(where: current.hasSameTarget) { pushes.append(current) }
                 } catch { update(root) { $0.commitFailure = $0.commitFailure ?? error.localizedDescription } }
                 push(pushes, repository, root)
