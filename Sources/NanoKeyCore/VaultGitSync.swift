@@ -33,6 +33,19 @@ public struct VaultPush: Equatable, Sendable {
         (self.commit, self.branch, self.remote, self.remoteBranch) = (commit, branch, remote, remoteBranch)
     }
 
+    /// Whether this names one certain commit and two branches in full, and nothing that git would have to look up or could
+    /// take for an option.
+    public var isExact: Bool {
+        let isCommit = [40, 64].contains(commit.utf8.count) && commit.utf8.allSatisfy { UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 || UInt8(ascii: "a")...UInt8(ascii: "f") ~= $0 }
+        return isCommit && !remote.isEmpty && !remote.hasPrefix("-") && [branch, remoteBranch].allSatisfy(Self.isBranch)
+    }
+
+    /// By the rules of git itself, which also leave room for names in any language.
+    private static func isBranch(_ name: String) -> Bool {
+        guard name.hasPrefix("refs/heads/"), !name.hasPrefix("refs/heads/-"), !name.contains("\0") else { return false }
+        return (try? GitCommand([:]).run(["check-ref-format", name], in: "/", timeout: VaultRepository.localTimeout).status) == 0
+    }
+
     func hasSameTarget(as other: VaultPush) -> Bool {
         (branch, remote, remoteBranch) == (other.branch, other.remote, other.remoteBranch)
     }

@@ -517,9 +517,29 @@ final class VaultGitSyncTests: GitTestCase {
             XCTAssertEqual(output.status, 2, output.stderr)
             XCTAssertTrue(output.stderr.contains("有多余或无法识别的参数"), output.stderr)
         }
+        // Nothing that could mean another commit or branch by now, or that is no branch at all.
+        let commit = arguments[2]
+        for (index, values) in [
+            2: ["HEAD", "main", "refs/heads/main", String(commit.prefix(12)), commit + "0", commit + "^", String(repeating: "g", count: 40), ""],
+            3: ["HEAD", "main", "refs/tags/main", "refs/heads/", "refs/heads/a..b", "refs/heads/a\nb", "refs/heads/-a", "refs/heads/a b", "refs/heads/a.lock", "refs/heads/a:b"],
+            4: ["", "-origin"], 5: ["main", "refs/heads/*", "refs/heads/a..b", "refs/heads/-a"]
+        ] {
+            for value in values {
+                var wrong = arguments
+                wrong[index] = value
+                XCTAssertEqual(try start(Self.cliPath, wrong, environment: environment)().status, 2, value)
+            }
+        }
         XCTAssertEqual(try git("for-each-ref", in: bare), "")
         XCTAssertEqual(try start(Self.cliPath, arguments, environment: environment)().status, 0)
         XCTAssertEqual(try subjects(bare), ["first"])
+        for name in ["topic/试验+$x.v2", "a@b"] { XCTAssertTrue(VaultPush(commit: commit, branch: "refs/heads/" + name, remote: "origin", remoteBranch: "refs/heads/" + name).isExact, name) }
+        XCTAssertTrue(VaultPush(commit: String(repeating: "0a", count: 32), branch: "refs/heads/a", remote: "origin", remoteBranch: "refs/heads/a").isExact)
+
+        // The CLI pushes such a branch on its own as well.
+        try git("checkout", "--quiet", "-b", "topic/试验+$x.v2")
+        try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: "v")
+        try waitUntil("the branch") { try git("for-each-ref", "--format=%(objectname)", "refs/heads/topic", in: bare) == git("rev-parse", "HEAD") }
     }
 
     func testAFailedCommitIsRememberedAndRetried() throws {
