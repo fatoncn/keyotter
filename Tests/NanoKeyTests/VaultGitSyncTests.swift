@@ -49,6 +49,12 @@ class GitTestCase: MultiKeyTestCase {
     func write(_ text: String, to path: String) throws { try text.write(toFile: path, atomically: true, encoding: .utf8) }
 }
 
+private extension VaultRepository {
+    func push(timeout: TimeInterval = pushTimeout) throws {
+        if let push = try currentPush() { try self.push(push, timeout: timeout) }
+    }
+}
+
 final class VaultRepositoryTests: GitTestCase {
     private var repository: VaultRepository { get throws { try XCTUnwrap(VaultRepository(work, environment: environment)) } }
 
@@ -88,26 +94,26 @@ final class VaultRepositoryTests: GitTestCase {
         try write("staged", to: work + "/staged.txt")
         try git("add", "staged.txt")
         try write("dirt", to: work + "/dirt.txt")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertEqual(try files(), ["M a.yaml"])
         XCTAssertEqual(try git("status", "--short"), " M old.yaml\nA  staged.txt\n?? dirt.txt")
         XCTAssertEqual(try git("log", "-1", "--format=%s|%an|%ae|%cn|%ce"), "nanokey: set a.yaml (ONE)|NanoKey|nanokey@localhost|NanoKey|nanokey@localhost")
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/ran"))
-        XCTAssertFalse(try repository.commit(change()), "no empty commit")
+        XCTAssertFalse(try repository.commit(change()).isNew, "no empty commit")
 
         // Patterns are names, a file that is gone goes, and one that git never saw is no mistake.
         try write("1", to: work + "/[ab].yaml")
-        XCTAssertTrue(try repository.commit(change("[ab].yaml", settings: false)))
+        XCTAssertTrue(try repository.commit(change("[ab].yaml", settings: false)).isNew)
         XCTAssertEqual(try files(), ["A [ab].yaml"])
         XCTAssertEqual(unlink(work + "/a.yaml"), 0)
-        XCTAssertTrue(try repository.commit(change("a.yaml", .risk, key: nil)))
+        XCTAssertTrue(try repository.commit(change("a.yaml", .risk, key: nil)).isNew)
         XCTAssertEqual(try files(), ["D a.yaml"])
         XCTAssertEqual(try subjects().first, "nanokey: risk a.yaml")
-        XCTAssertFalse(try repository.commit(change("never.yaml")))
+        XCTAssertFalse(try repository.commit(change("never.yaml")).isNew)
         try write("*.env\n", to: work + "/.gitignore")
         try write("1", to: work + "/dev.env")
-        XCTAssertFalse(try repository.commit(change("dev.env")), "ignored on purpose")
-        XCTAssertFalse(try repository.commit(VaultChange(.set, vault: directory + "/x.yaml", key: nil, touchesFile: true, touchesSettings: false)))
+        XCTAssertFalse(try repository.commit(change("dev.env")).isNew, "ignored on purpose")
+        XCTAssertFalse(try repository.commit(VaultChange(.set, vault: directory + "/x.yaml", key: nil, touchesFile: true, touchesSettings: false)).isNew)
         XCTAssertEqual(try git("ls-files", "staged.txt"), "staged.txt", "still staged")
     }
 
@@ -117,7 +123,7 @@ final class VaultRepositoryTests: GitTestCase {
         try git("config", "user.email", "demo@localhost")
         let name = "a\n\u{202E}b.yaml"
         try write("1", to: work + "/" + name)
-        XCTAssertTrue(try repository.commit(change(name, settings: false)))
+        XCTAssertTrue(try repository.commit(change(name, settings: false)).isNew)
         XCTAssertEqual(try git("log", "-1", "--format=%an %ae|%B"), "Demo demo@localhost|nanokey: set a\\u{a}\\u{202e}b.yaml (ONE)")
     }
 
@@ -135,7 +141,7 @@ final class VaultRepositoryTests: GitTestCase {
     func testWhereItPushes() throws {
         try makeRepository(work)
         try write("1", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertEqual(try repository.unpushedCount(), 0, "nowhere to push")
         XCTAssertNoThrow(try repository.push())
 
@@ -152,7 +158,7 @@ final class VaultRepositoryTests: GitTestCase {
         try git("remote", "add", "team", other)
         try git("push", "--quiet", "--set-upstream", "team", "main:vaults")
         try write("2", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertEqual(try repository.unpushedCount(), 1)
         try repository.push()
         XCTAssertEqual(try repository.unpushedCount(), 0)
@@ -164,15 +170,39 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertNoThrow(try repository.push())
     }
 
+    func testAPushIsTiedToItsCommit() throws {
+        try makeRepository(work, remote: bare)
+        let pushes = try ["1", "2", "3"].map {
+            try write($0, to: work + "/a.yaml")
+            return try XCTUnwrap(repository.commit(change()).push)
+        }
+        XCTAssertEqual(pushes[2], VaultPush(commit: try git("rev-parse", "main"), branch: "refs/heads/main", remote: "origin", remoteBranch: "refs/heads/main"))
+        try git("checkout", "--quiet", "-b", "draft")
+        try repository.push(pushes[1])
+        XCTAssertEqual(try git("rev-parse", "main", in: bare), pushes[1].commit, "not what came later")
+        XCTAssertNoThrow(try repository.push(pushes[0]), "has gone along")
+
+        // Undone, or meant for another place by now.
+        try git("branch", "--force", "main", pushes[1].commit)
+        try repository.push(pushes[2])
+        try git("branch", "--force", "main", pushes[2].commit)
+        try git("config", "branch.main.remote", ".")
+        try repository.push(pushes[2])
+        XCTAssertEqual(try git("for-each-ref", "--format=%(objectname) %(refname)", in: bare), pushes[1].commit + " refs/heads/main")
+        try git("config", "--unset", "branch.main.remote")
+        try repository.push(pushes[2])
+        XCTAssertEqual(try git("rev-parse", "main", in: bare), pushes[2].commit)
+    }
+
     func testABranchThatFollowsALocalOneIsNotPublished() throws {
         try makeRepository(work, remote: bare)
         try write("1", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         try repository.push()
         try git("checkout", "--quiet", "--track", "-b", "draft", "main")
         XCTAssertEqual(try git("config", "branch.draft.remote"), ".")
         try write("2", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertEqual(try repository.unpushedCount(), 0)
         try repository.push()
         XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
@@ -195,7 +225,7 @@ final class VaultRepositoryTests: GitTestCase {
     func testReasonsNeverQuoteTheRemote() throws {
         try makeRepository(work, remote: bare)
         try write("1", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         try repository.push()
         let clone = directory + "/clone"
         try git("clone", "--quiet", bare, clone)
@@ -204,7 +234,7 @@ final class VaultRepositoryTests: GitTestCase {
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "elsewhere", in: clone)
         try git("push", "--quiet", in: clone)
         try write("3", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：远端有新提交，请先拉取合并") }
         try git("remote", "set-url", "origin", directory + "/user:canary@gone.git")
         XCTAssertThrowsError(try repository.push()) { XCTAssertEqual($0.localizedDescription, "推送失败：找不到远端仓库") }
@@ -214,7 +244,7 @@ final class VaultRepositoryTests: GitTestCase {
     func testAPushCannotHang() throws {
         try makeRepository(work, remote: bare)
         try write("1", to: work + "/a.yaml")
-        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertTrue(try repository.commit(change()).isNew)
         let hook = work + "/.git/hooks/pre-push"
         try write("#!/bin/sh\nenv > \(directory)/environment\necho $$ > \(directory)/pid\nexec sleep 60\n", to: hook)
         XCTAssertEqual(chmod(hook, 0o755), 0)
@@ -380,16 +410,59 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try subjects(bare), try subjects())
     }
 
+    /// The user goes on with another branch while an earlier push still runs, or before a failed one is tried again.
+    func testSwitchingBranchesPublishesNoOther() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        let commitDraft = { [self] in
+            try git("checkout", "--quiet", "-B", "draft")
+            try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "--allow-empty", "-m", "draft")
+        }
+        let checkRemote = { [self] (count: Int, line: UInt) in
+            try waitUntil("main at the remote", line: line) { try subjects(bare).count == count }
+            XCTAssertEqual(try subjects(bare), try subjects(), line: line)
+            XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main", line: line)
+        }
+        for (count, isRunning) in [(1, false), (2, true)] {
+            if isRunning { try startService() }
+            let fd = open(work + "/.git/objects", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            XCTAssertEqual(flock(fd, LOCK_EX), 0)
+            try nanokey("set", "-v", "work", "--file", "a\(count).yaml", "--name", "x", "ONE", input: "v")
+            try commitDraft()
+            usleep(300_000)
+            XCTAssertEqual(try subjects(bare).count, count - 1, "waits for its turn")
+            close(fd)
+            try checkRemote(count, #line)
+            waitUntil("the end of the push") { service?.status.syncs.contains(where: \.isPushing) != true }
+            try checkRemote(count, #line)
+            try git("checkout", "--quiet", "main")
+        }
+
+        XCTAssertEqual(rename(bare, bare + "-away"), 0)
+        try nanokey("set", "-v", "work", "--file", "a3.yaml", "--name", "x", "ONE", input: "v")
+        waitUntil("the failure") { service.status.syncs.first?.failure != nil }
+        try commitDraft()
+        XCTAssertTrue(try cli("status").stdout.contains("推送失败：找不到远端仓库"), "still known on the other branch")
+        XCTAssertEqual(rename(bare + "-away", bare), 0)
+        service.retrySync(vaultName: "work")
+        try checkRemote(3, #line)
+        waitUntil("the end of the retry") { service.status.syncs.first.map { !$0.isPushing && $0.failure == nil } ?? true }
+        try checkRemote(3, #line)
+    }
+
     func testTheInternalPushTakesNothingElse() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "--allow-empty", "-m", "first")
+        let arguments = ["--internal-git-push", "work", try git("rev-parse", "main"), "refs/heads/main", "origin", "refs/heads/main"]
         for extra in ["extra", "--force"] {
-            let output = try start(Self.cliPath, ["--internal-git-push", "work", extra], environment: environment)()
+            let output = try start(Self.cliPath, arguments + [extra], environment: environment)()
             XCTAssertEqual(output.status, 2, output.stderr)
             XCTAssertTrue(output.stderr.contains("有多余或无法识别的参数"), output.stderr)
         }
         XCTAssertEqual(try git("for-each-ref", in: bare), "")
+        XCTAssertEqual(try start(Self.cliPath, arguments, environment: environment)().status, 0)
+        XCTAssertEqual(try subjects(bare), ["first"])
     }
 
     func testAFailedCommitIsRememberedAndRetried() throws {

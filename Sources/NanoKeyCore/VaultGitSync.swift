@@ -21,6 +21,23 @@ public struct VaultChange: Codable, Equatable, Sendable {
     }
 }
 
+/// A commit and where it goes. Fixed when the commit is made: another branch may be checked out by the time it is pushed.
+public struct VaultPush: Equatable, Sendable {
+    public let commit: String
+    /// Full names, here and at the remote.
+    public let branch: String
+    public let remote: String
+    public let remoteBranch: String
+
+    public init(commit: String, branch: String, remote: String, remoteBranch: String) {
+        (self.commit, self.branch, self.remote, self.remoteBranch) = (commit, branch, remote, remoteBranch)
+    }
+
+    func hasSameTarget(as other: VaultPush) -> Bool {
+        (branch, remote, remoteBranch) == (other.branch, other.remote, other.remoteBranch)
+    }
+}
+
 /// How the repository of a vault directory compares with its remote, when there is something to say about it.
 public struct VaultSyncStatus: Codable, Equatable, Sendable {
     public let vaultName: String
@@ -179,13 +196,13 @@ public struct VaultRepository: Sendable {
     // MARK: Commit
 
     /// Commits what one write touched and nothing else: neither other changes in the directory nor what the user has staged.
-    /// - Returns: false when there was nothing to commit.
-    public func commit(_ change: VaultChange) throws -> Bool {
-        guard let relative = VaultBinding.relativePath(of: change.vault, below: root), !relative.isEmpty else { return false }
+    /// - Returns: whether there was anything to commit, and what to push then, if there is a place for it.
+    public func commit(_ change: VaultChange) throws -> (isNew: Bool, push: VaultPush?) {
+        guard let relative = VaultBinding.relativePath(of: change.vault, below: root), !relative.isEmpty else { return (false, nil) }
         let touched = (change.touchesFile ? [relative] : []) + (change.touchesSettings ? [RiskPolicy.fileName] : [])
         return try locked(commonDirectory, timeout: Self.localTimeout) {
             let (paths, excluded) = try sorted(touched)
-            guard !paths.isEmpty else { return false }
+            guard !paths.isEmpty else { return (false, nil) }
             let unfinished = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
             guard !unfinished.contains(where: { RiskPolicy.exists(gitDirectory + "/" + $0) }) else {
                 throw NanoKeyError("提交失败：仓库正在合并或变基")
@@ -200,13 +217,15 @@ public struct VaultRepository: Sendable {
             let present = try paths.filter { try RiskPolicy.exists(root + "/" + $0) || isListed($0, ["ls-files"]) }
             if !present.isEmpty { try require(git(["add", "--"] + present)) }
             let difference = try git(["diff", "--cached", "--quiet", "--"] + paths)
-            if difference.status == 0 { return false }
+            if difference.status == 0 { return (false, nil) }
             guard difference.status == 1 else { throw Self.commitFailure(difference) }
+            // Before the commit: should the user switch branches right now, the other one is not taken for it.
+            let branch = try currentBranch()
             // Hooks could add more to the commit, and both they and a signature could wait for someone to answer.
             try require(git(
                 ["-c", "core.hooksPath=/dev/null"] + identity() + ["commit", "--quiet", "--no-gpg-sign", "-m", Self.message(for: change, relative), "--only", "--"] + paths
             ))
-            return true
+            return (true, try branch.flatMap(latest))
         }
     }
 
@@ -291,10 +310,13 @@ public struct VaultRepository: Sendable {
         let tracking: String
     }
 
-    /// The upstream of the current branch, or else the branch of the same name in `origin`. Nil without either, without a
-    /// branch, and when the upstream is another branch of this same repository: that one is not published from here.
-    private func remote() throws -> Remote? {
-        guard let reference = try answer(["symbolic-ref", "--quiet", "HEAD"]).first, reference.hasPrefix("refs/heads/") else { return nil }
+    private func currentBranch() throws -> String? {
+        try answer(["symbolic-ref", "--quiet", "HEAD"]).first.flatMap { $0.hasPrefix("refs/heads/") ? $0 : nil }
+    }
+
+    /// The upstream of `reference`, or else the branch of the same name in `origin`. Nil without either, and when the
+    /// upstream is another branch of this same repository: that one is not published from here.
+    private func remote(of reference: String) throws -> Remote? {
         let name = String(reference.dropFirst("refs/heads/".count))
         let upstream = try answer(["config", "--get-all", "branch.\(name).remote"]).last
         if upstream == "." { return nil }
@@ -314,11 +336,8 @@ public struct VaultRepository: Sendable {
 
     /// Commits that the remote does not have, as far as known without asking it.
     public func unpushedCount() throws -> Int {
-        guard let remote = try remote(), try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 else { return 0 }
-        return try unpushedCount(remote)
-    }
-
-    private func unpushedCount(_ remote: Remote) throws -> Int {
+        guard let branch = try currentBranch(), let remote = try remote(of: branch), try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0
+        else { return 0 }
         let isKnown = try !remote.tracking.isEmpty && git(["rev-parse", "--quiet", "--verify", remote.tracking]).status == 0
         let result = try git(["rev-list", "--count", "HEAD"] + (isKnown ? ["^" + remote.tracking] : ["--not", "--remotes=" + remote.name]))
         guard result.status == 0, let count = Int(result.output.trimmingCharacters(in: .newlines)) else {
@@ -327,14 +346,31 @@ public struct VaultRepository: Sendable {
         return count
     }
 
-    /// Does nothing without a remote.
-    public func push(timeout: TimeInterval = pushTimeout) throws {
+    /// The latest commit of the branch that is checked out now. Nil when there is no place for it.
+    public func currentPush() throws -> VaultPush? {
+        try locked(commonDirectory, timeout: Self.localTimeout) { try currentBranch().flatMap(latest) }
+    }
+
+    private func latest(of branch: String) throws -> VaultPush? {
+        guard let remote = try remote(of: branch), let commit = try answer(["rev-parse", "--quiet", "--verify", branch]).first else { return nil }
+        return VaultPush(commit: commit, branch: branch, remote: remote.name, remoteBranch: remote.branch)
+    }
+
+    /// Not when a later push has taken it along, nor when the user has since undone the commit or chosen another upstream.
+    func isPending(_ push: VaultPush) throws -> Bool {
+        guard let remote = try remote(of: push.branch), (remote.name, remote.branch) == (push.remote, push.remoteBranch) else { return false }
+        let isPart = { (reference: String) in try git(["merge-base", "--is-ancestor", push.commit, reference]).status == 0 }
+        return try isPart(push.branch) && (remote.tracking.isEmpty || !isPart(remote.tracking))
+    }
+
+    /// Pushes that commit and what comes before it, whatever is checked out. Does nothing when it is not pending any more.
+    public func push(_ push: VaultPush, timeout: TimeInterval = pushTimeout) throws {
         // One that is still running may take all of its time first.
         try locked(commonDirectory + "/objects", timeout: timeout + 5) {
-            guard let remote = try remote() else { return }
+            guard try isPending(push) else { return }
             let result: GitCommand.Result
             do {
-                result = try git(["push", "--quiet", "--", remote.name, "HEAD:" + remote.branch], proxy: SystemProxy.environment(), timeout: timeout)
+                result = try git(["push", "--quiet", "--", push.remote, push.commit + ":" + push.remoteBranch], proxy: SystemProxy.environment(), timeout: timeout)
             } catch let error as NanoKeyError { throw NanoKeyError("推送失败：\(error.message)") }
             guard result.status != 0 else { return }
             throw NanoKeyError("推送失败：" + Self.reason(result))
@@ -359,13 +395,23 @@ public struct VaultRepository: Sendable {
 /// happens here: problems are only remembered, for the menu and `nanokey status`.
 public final class VaultGitSync: @unchecked Sendable {
     private struct State: Equatable {
-        /// Writes that could not be committed.
+        /// Writes that could not be committed, and why.
         var uncommitted: [VaultChange] = []
+        var commitFailure: String?
         var unpushed = 0
-        var failure: String?
         var isPushing = false
-        /// There is something new since the running push began.
-        var pushesAgain = false
+        /// The latest of each branch.
+        var waiting: [VaultPush] = []
+        /// They keep their branch, so that trying again does not publish another one.
+        var failed: [FailedPush] = []
+
+        /// A commit that is missing matters more, and pushing does not bring it back.
+        var failure: String? { commitFailure ?? failed.last?.reason }
+    }
+
+    private struct FailedPush: Equatable {
+        let push: VaultPush
+        let reason: String
     }
 
     /// Called off the main thread whenever `statuses` may have changed.
@@ -375,6 +421,8 @@ public final class VaultGitSync: @unchecked Sendable {
     private let lock = NSLock()
     /// By canonical vault directory.
     private var states: [String: State] = [:]
+    /// Held from a commit until its push is in line, so that an older one never replaces a newer one there.
+    private var turns: [String: NSLock] = [:]
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment, pushTimeout: TimeInterval = VaultRepository.pushTimeout) {
         self.environment = environment
@@ -402,25 +450,34 @@ public final class VaultGitSync: @unchecked Sendable {
         if isChanged { onChange?() }
     }
 
+    private func inTurn(_ root: String, _ body: () -> Void) {
+        let turn = lock.withLock {
+            let turn = turns[root] ?? NSLock()
+            turns[root] = turn
+            return turn
+        }
+        turn.withLock(body)
+    }
+
     /// Commits a finished write before returning, and leaves pushing it to the background.
     func record(_ change: VaultChange, _ config: NanoKeyConfig) {
         guard let vault = config.vault(containing: change.vault) else { return }
         let root = Self.root(of: vault)
         guard let repository = VaultRepository(root, environment: environment) else { return }
-        if commit([change], in: repository, root) { push(repository, root) }
+        inTurn(root) { push([commit([change], in: repository, root)].compactMap { $0 }, repository, root) }
     }
 
     /// Commits earlier writes that failed as well.
-    /// - Returns: whether there is a new commit.
-    private func commit(_ changes: [VaultChange], in repository: VaultRepository, _ root: String) -> Bool {
+    /// - Returns: what to push when there is a new commit.
+    private func commit(_ changes: [VaultChange], in repository: VaultRepository, _ root: String) -> VaultPush? {
         let earlier = lock.withLock {
             defer { states[root]?.uncommitted = [] }
             return states[root]?.uncommitted ?? []
         }
-        var (failed, failure, isCommitted) = ([VaultChange](), String?.none, false)
+        var (failed, failure, push) = ([VaultChange](), String?.none, VaultPush?.none)
         for change in earlier + changes {
             do {
-                if try repository.commit(change) { isCommitted = true }
+                push = try repository.commit(change).push ?? push
             } catch {
                 if !failed.contains(change) { failed.append(change) }
                 failure = error.localizedDescription
@@ -429,37 +486,44 @@ public final class VaultGitSync: @unchecked Sendable {
         let unpushed = try? repository.unpushedCount()
         update(root) {
             $0.uncommitted += failed
-            if let failure { $0.failure = failure } else if !earlier.isEmpty { $0.failure = nil }
+            $0.commitFailure = failure
             $0.unpushed = unpushed ?? $0.unpushed
         }
-        return isCommitted
+        return push
     }
 
-    private func push(_ repository: VaultRepository, _ root: String) {
+    private func push(_ pushes: [VaultPush], _ repository: VaultRepository, _ root: String) {
+        guard !pushes.isEmpty else { return }
         var isRunning = false
-        update(root) {
-            isRunning = $0.isPushing
-            ($0.isPushing, $0.pushesAgain) = (true, isRunning)
+        update(root) { state in
+            for push in pushes { state.waiting = state.waiting.filter { !$0.hasSameTarget(as: push) } + [push] }
+            (isRunning, state.isPushing) = (state.isPushing, true)
         }
         guard !isRunning else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
-            var continues = true
-            while continues {
+            while let push = nextPush(root) {
                 var failure: String?
-                do { try repository.push(timeout: pushTimeout) } catch { failure = error.localizedDescription }
+                do { try repository.push(push, timeout: pushTimeout) } catch { failure = error.localizedDescription }
                 let unpushed = try? repository.unpushedCount()
                 update(root) {
                     $0.unpushed = unpushed ?? $0.unpushed
-                    // A commit that is missing matters more, and pushing does not bring it back.
-                    if $0.uncommitted.isEmpty { $0.failure = failure }
-                    continues = $0.pushesAgain
-                    ($0.isPushing, $0.pushesAgain) = (continues, false)
+                    $0.failed.removeAll { $0.push.hasSameTarget(as: push) }
+                    if let failure { $0.failed.append(FailedPush(push: push, reason: failure)) }
                 }
             }
         }
     }
 
-    /// Tries again what failed. Returns at once.
+    private func nextPush(_ root: String) -> VaultPush? {
+        var next: VaultPush?
+        update(root) {
+            next = $0.waiting.isEmpty ? nil : $0.waiting.removeFirst()
+            $0.isPushing = next != nil
+        }
+        return next
+    }
+
+    /// Tries again what failed, or else pushes the branch that is checked out. Returns at once.
     func retry(_ vaultName: String, _ config: NanoKeyConfig) {
         guard let vault = config.allVaults.first(where: { $0.name == vaultName }) else { return }
         let root = Self.root(of: vault)
@@ -468,8 +532,15 @@ public final class VaultGitSync: @unchecked Sendable {
                 update(root) { $0 = State() }
                 return
             }
-            _ = commit([], in: repository, root)
-            push(repository, root)
+            inTurn(root) {
+                let committed = commit([], in: repository, root)
+                var pushes = lock.withLock { states[root]?.failed.map(\.push) ?? [] }
+                do {
+                    if let current = try committed ?? repository.currentPush(),
+                       committed != nil || pushes.isEmpty || pushes.contains(where: current.hasSameTarget) { pushes.append(current) }
+                } catch { update(root) { $0.commitFailure = $0.commitFailure ?? error.localizedDescription } }
+                push(pushes, repository, root)
+            }
         }
     }
 
@@ -482,9 +553,12 @@ public final class VaultGitSync: @unchecked Sendable {
                 continue
             }
             guard let unpushed = try? repository.unpushedCount() else { continue }
+            let failed = lock.withLock { states[root]?.failed ?? [] }
+            let settled = failed.filter { (try? repository.isPending($0.push)) == false }
             update(root) {
                 $0.unpushed = unpushed
-                if unpushed == 0, $0.uncommitted.isEmpty, !$0.isPushing { $0.failure = nil }
+                $0.failed.removeAll(where: settled.contains)
+                if $0.uncommitted.isEmpty { $0.commitFailure = nil }
             }
         }
     }

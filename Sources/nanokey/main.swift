@@ -395,12 +395,12 @@ func syncGit(_ change: VaultChange) {
           VaultRepository.mayExist(in: vault.path), (try? ask(.sync(change))) == nil, let repository = VaultRepository(vault.path)
     else { return }
     do {
-        if try repository.commit(change), try repository.unpushedCount() > 0 { try pushInBackground(vault) }
+        if let push = try repository.commit(change).push { try pushInBackground(push, vault) }
     } catch { fputs("nanokey: 已写入，但 Git 同步没有完成：\(error.localizedDescription)\n", stderr) }
 }
 
 /// Starts this program again without a terminal, so that neither the caller waits nor closing the window ends the push.
-func pushInBackground(_ vault: VaultBinding) throws {
+func pushInBackground(_ push: VaultPush, _ vault: VaultBinding) throws {
     var (attributes, actions) = (posix_spawnattr_t(nil as OpaquePointer?), posix_spawn_file_actions_t(nil as OpaquePointer?))
     posix_spawnattr_init(&attributes)
     posix_spawn_file_actions_init(&actions)
@@ -410,7 +410,7 @@ func pushInBackground(_ vault: VaultBinding) throws {
     }
     posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
     for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] { posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0) }
-    let words: [String] = ["nanokey", "--internal-git-push", vault.name]
+    let words: [String] = ["nanokey", "--internal-git-push", vault.name, push.commit, push.branch, push.remote, push.remoteBranch]
     var arguments: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) }
     arguments.append(nil)
     defer { arguments.forEach { free($0) } }
@@ -743,8 +743,12 @@ func main(_ arguments: [String]) throws {
         try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
     case "--internal-git-push":
         let name = try options.positional("密钥库")
+        let push = VaultPush(
+            commit: try options.positional("提交"), branch: try options.positional("分支"),
+            remote: try options.positional("远端"), remoteBranch: try options.positional("远端分支")
+        )
         try options.finish()
-        try VaultRepository(KeyStore.standard.loadConfig().vault(named: name).path)?.push()
+        try VaultRepository(KeyStore.standard.loadConfig().vault(named: name).path)?.push(push)
     case "help", "--help", "-h": print(usage)
     default: throw UsageError(message: "未知命令")
     }
