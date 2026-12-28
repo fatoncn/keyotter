@@ -308,7 +308,7 @@ git clone <private repository> ~/vaults
 chmod 700 ~/vaults       # NanoKey refuses a directory that is open to others
 ```
 
-Before importing anything, NanoKey compares public keys: a recovery code that does not match every encrypted file in the directory is refused, and so is a directory with a damaged one. In turn, 「新建密钥库…」 refuses a directory that already holds encrypted files, because a new key could not open them. The check covers the first 500 `.yaml`, `.yml`, `.json` and `.env` files down to 8 levels, without hidden ones.
+Before importing anything, NanoKey checks the structure of the SOPS metadata and the public-key recipients of the encrypted files in the directory. It refuses a recovery code that does not match every one of them, incomplete metadata, and anything it cannot read. Nothing is decrypted at this point, so whether the ciphertext itself is intact shows only when it is used. In turn, 「新建密钥库…」 refuses a directory that already holds encrypted files, because a new key could not open them. The check covers the first 500 `.yaml`, `.yml`, `.json` and `.env` files down to 8 levels, without hidden ones.
 
 **Linux servers and GitHub Actions**: NanoKey is not needed. Set `SOPS_AGE_KEY` and use plain `sops` on the same files:
 

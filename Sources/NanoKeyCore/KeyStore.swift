@@ -367,28 +367,54 @@ public struct KeyStore: Sendable {
     /// directory when there is none. Skips hidden items and does not follow directory links.
     public func listVaults(in vault: VaultBinding?) throws -> [String] {
         let root = try vault.map(Self.root) ?? canonicalPath(".") ?? "."
-        var result: [String] = []
+        return try Self.vaultFiles(in: root, isRecursive: vault != nil, isStrict: false).map(\.relative).sorted()
+    }
+
+    /// - Parameter isStrict: whether anything that cannot be examined is an error, rather than left out.
+    /// - Returns: each file as it was found, and the canonical path that it leads to, which is inside `root`.
+    private static func vaultFiles(in root: String, isRecursive: Bool, isStrict: Bool) throws -> [(relative: String, target: String)] {
+        var result: [(relative: String, target: String)] = []
+        func unreadable(_ relative: String, _ code: Int32) -> NanoKeyError {
+            NanoKeyError("无法检查目录里的 \(DisplayText.plain(relative))：\(String(cString: strerror(code)))。请先修复权限或移走它，再试一次")
+        }
         func visit(_ prefix: String, depth: Int) throws {
-            let names = try FileManager.default.contentsOfDirectory(atPath: root + "/" + prefix).sorted()
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: root + "/" + prefix).sorted()
+            } catch {
+                guard isStrict else { throw error }
+                throw NanoKeyError("无法读取目录 \(prefix.isEmpty ? DisplayText.plain(root) : DisplayText.plain(prefix))：\(error.localizedDescription)。请先修复权限或移走它，再试一次")
+            }
             for name in names where !name.hasPrefix(".") {
-                guard result.count < Self.maximumListCount else { return }
+                guard result.count < maximumListCount else { return }
                 let relative = prefix + name
                 var info = stat()
-                guard lstat(root + "/" + relative, &info) == 0 else { continue }
+                guard lstat(root + "/" + relative, &info) == 0 else {
+                    if isStrict { throw unreadable(relative, errno) }
+                    continue
+                }
                 if info.st_mode & S_IFMT == S_IFDIR {
-                    // One unreadable directory must not hide the others.
-                    if vault != nil, depth < Self.maximumListDepth { try? visit(relative + "/", depth: depth + 1) }
+                    guard isRecursive, depth < maximumListDepth else { continue }
+                    do { try visit(relative + "/", depth: depth + 1) } catch where !isStrict {}  // must not hide the others
+                    continue
+                }
+                guard (try? VaultFormat(path: name)) != nil else { continue }
+                guard let target = canonicalPath(root + "/" + relative) else {
+                    // A link that leads nowhere holds nothing.
+                    if isStrict, errno != ENOENT { throw unreadable(relative, errno) }
                     continue
                 }
                 // A link that leads outside would be refused by `vaultPath(for:)`.
-                guard (try? VaultFormat(path: name)) != nil, let target = canonicalPath(root + "/" + relative),
-                      DisplayText.isPath(target, inside: root), stat(target, &info) == 0, info.st_mode & S_IFMT == S_IFREG
-                else { continue }
-                result.append(relative)
+                guard DisplayText.isPath(target, inside: root) else { continue }
+                guard stat(target, &info) == 0 else {
+                    if isStrict { throw unreadable(relative, errno) }
+                    continue
+                }
+                if info.st_mode & S_IFMT == S_IFREG { result.append((relative, target)) }
             }
         }
         try visit("", depth: 0)
-        return result.sorted()
+        return result
     }
 
     /// Vaults that hold nothing but `config` variables, so there is no file to find.
@@ -437,21 +463,28 @@ public struct KeyStore: Sendable {
         try add(name, secret: secret, directory: directory, .existing, sealer: sealer, sops: sops).key
     }
 
-    /// Reads whatever could be a vault, one after the other: the files that `listVaults` finds, within the same bounds.
-    /// One that cannot be read is an error.
-    private func forEachCandidate(in directory: String, _ body: (_ path: String, _ data: Data) throws -> Void) throws {
-        for relative in try listVaults(in: VaultBinding(name: "", path: directory, key: "")) {
-            // Links have been checked to stay inside.
-            guard let path = canonicalPath(directory + "/" + relative),
-                  let file = try RegularFile(path: path, maximumSize: VaultFile.maximumSize) else { continue }
-            try body(relative, file.data)
+    /// Reads whatever could be a vault, one after the other, within the bounds of `listVaults`. Anything there that cannot
+    /// be examined is an error: it could be the very file that speaks against the directory.
+    /// - Parameter body: gets the path to show, and the format that the file is opened with: that of the file a link leads
+    ///   to, or nil when NanoKey would refuse to open it.
+    private func forEachCandidate(in directory: String, _ body: (_ path: String, _ data: Data, _ format: VaultFormat?) throws -> Void) throws {
+        var seen = Set<String>()
+        for (relative, target) in try Self.vaultFiles(in: directory, isRecursive: true, isStrict: true) where seen.insert(target).inserted {
+            let file: RegularFile?
+            do {
+                file = try RegularFile(path: target, maximumSize: VaultFile.maximumSize)
+            } catch {
+                throw NanoKeyError("无法检查目录里的 \(DisplayText.plain(relative))：\(error.localizedDescription)。请先修复或移走它，再试一次")
+            }
+            guard let file else { throw NanoKeyError("检查期间目录有变化，请重试：\(DisplayText.plain(relative))") }
+            try body(relative, file.data, try? VaultFormat(path: target))
         }
     }
 
     /// A new key could open none of the files that are there already.
     private func requireNoVaults(in directory: String) throws {
-        try forEachCandidate(in: directory) { _, data in
-            guard !SopsKeyParser.hasTraces(in: data) else {
+        try forEachCandidate(in: directory) { _, data, format in
+            guard !SopsKeyParser.hasTraces(in: data, format: format) else {
                 throw NanoKeyError("该目录已有加密密钥文件，请改用「接入已有密钥库…」导入对应的恢复码")
             }
         }
@@ -459,10 +492,10 @@ public struct KeyStore: Sendable {
 
     /// Compares public keys only; nothing is decrypted.
     private func requireVaults(in directory: String, encryptedTo recipient: String) throws {
-        try forEachCandidate(in: directory) { path, data in
+        try forEachCandidate(in: directory) { path, data, format in
             let recipients: [String]?
             do {
-                recipients = try SopsKeyParser.recipients(in: data, format: VaultFormat(path: path))
+                recipients = try SopsKeyParser.recipients(in: data, format: format)
             } catch {
                 throw NanoKeyError("无法识别目录里的保险库文件 \(DisplayText.plain(path))：\(error.localizedDescription)。请先修复或移走它，再接入")
             }

@@ -23,6 +23,20 @@ final class VaultSetupTests: MultiKeyTestCase {
     private func assertNothingWasAdded(_ keys: [String] = [], line: UInt = #line) throws {
         XCTAssertEqual(try store.loadKeys().map(\.name), keys, line: line)
         XCTAssertEqual(try store.loadConfig().allVaults.map(\.name), keys, line: line)
+        XCTAssertEqual(sealer.seals.values.count, keys.count, "nothing was sealed either", line: line)
+    }
+
+    /// Both ways of adding `path` are refused, and leave nothing behind.
+    private func assertBothRefuse(_ path: String, _ part: String, _ secret: SecretBuffer, line: UInt = #line) throws {
+        assertThrows(part, line: line) { _ = try self.create("new", path) }
+        assertThrows(part, line: line) { try self.attach("new", path, secret) }
+        try assertNothingWasAdded(line: line)
+    }
+
+    private func edit(_ path: String, _ change: (String) -> String) throws {
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertNotEqual(change(text), text)
+        try change(text).write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     func testTheFirstVaultBecomesTheDefault() throws {
@@ -87,7 +101,6 @@ final class VaultSetupTests: MultiKeyTestCase {
             try write(text, to: directory + "/damaged\(index)/x.yaml")
             assertThrows("该目录已有加密密钥文件") { _ = try self.create("personal", self.directory + "/damaged\(index)") }
         }
-        XCTAssertEqual(sealer.recipients.values, [])
         try assertNothingWasAdded()
 
         try write("# 说明\n", to: personal + "/README.md")
@@ -117,6 +130,108 @@ final class VaultSetupTests: MultiKeyTestCase {
         assertThrows("目录不存在") { try self.attach("work", self.directory + "/gone", secret) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/gone"), "only a new vault makes its directory")
         try attach("work", work, secret)
+    }
+
+    func testWhatCannotBeExaminedIsNotSkipped() throws {
+        let secret = try SopsAdapter().generateMasterKey()
+        let recipient = try SopsAdapter().recipient(for: secret)
+        let binding = VaultBinding(name: "new", path: work, key: "new")
+        try createVault(work + "/web/lock/x.env", for: recipient)
+        let lock = work + "/web/lock"
+        defer { chmod(lock, 0o700) }
+        // Not to be listed; to be listed, but not entered; and a file alone.
+        for mode: mode_t in [0, 0o400] {
+            XCTAssertEqual(chmod(lock, mode), 0)
+            try assertBothRefuse(work, "web/lock", secret)
+            XCTAssertEqual(try store.listVaults(in: binding), [], "the everyday list goes on")
+        }
+        XCTAssertEqual(chmod(lock, 0o700), 0)
+        XCTAssertEqual(chmod(lock + "/x.env", 0), 0)
+        try assertBothRefuse(work, "web/lock/x.env", secret)
+        XCTAssertEqual(chmod(lock + "/x.env", 0o600), 0)
+
+        // Out of bounds, hidden or leading nowhere: not looked at.
+        let deep = work + "/" + (1...9).map { "d\($0)" }.joined(separator: "/")
+        for path in [deep, work + "/.hidden"] {
+            try makeDirectory(path)
+            XCTAssertEqual(chmod(path, 0), 0)
+        }
+        defer { for path in [deep, work + "/.hidden"] { chmod(path, 0o700) } }
+        XCTAssertEqual(symlink(work + "/gone", work + "/dangling.yaml"), 0)
+        XCTAssertNoThrow(try attach("new", work, secret))
+    }
+
+    /// The recipients alone would match. sops itself refuses such files, but not before the first use.
+    func testAttachingNeedsCompleteMetadata() throws {
+        let secret = try SopsAdapter().generateMasterKey()
+        let recipient = try SopsAdapter().recipient(for: secret)
+        for format in ["yaml", "json", "env"] {
+            for field in ["mac", "version"] {
+                let path = directory + "/\(format)-\(field)"
+                let file = path + "/a." + format
+                try createVault(file, for: recipient)
+                let whole = try String(contentsOfFile: file, encoding: .utf8)
+                let line = format == "env" ? "(?m)^sops_\(field)=.*\n" : format == "json" ? #",\s*"\#(field)": "[^"]*""# : "(?m)^ +\(field): .*\n"
+                try edit(file) { $0.replacingOccurrences(of: line, with: "", options: .regularExpression) }
+                XCTAssertEqual(try recipients(file), [recipient], "still readable: \(file)")
+                assertThrows("缺少 \(field)") { try self.attach("new", path, secret) }
+                assertThrows("该目录已有加密密钥文件") { _ = try self.create("new", path) }
+                // Empty is no better than missing.
+                try whole.write(toFile: file, atomically: true, encoding: .utf8)
+                let value = format == "env" ? "(?m)^(sops_\(field)=).*" : format == "json" ? #"("\#(field)": )"[^"]*""# : "(?m)^( +\(field): ).*"
+                try edit(file) { $0.replacingOccurrences(of: value, with: format == "env" ? "$1" : "$1\"\"", options: .regularExpression) }
+                assertThrows("缺少 \(field)") { try self.attach("new", path, secret) }
+            }
+        }
+        try assertNothingWasAdded()
+        try createVault(work + "/a.yaml", for: recipient)
+        try edit(work + "/a.yaml") { $0.replacingOccurrences(of: "recipient:", with: "other:") }
+        assertThrows("没有 age 收件人") { try self.attach("new", self.work, secret) }
+        try assertNothingWasAdded()
+    }
+
+    func testMentioningSopsIsNotEncryption() throws {
+        let files = [
+            "package.json": #"{"scripts":{"sops":"sops --version"}}"#, "list.json": #"[{"sops": 1}]"#,
+            "a.yaml": "# use \"sops\": see docs\nA: 1\n", "b.yaml": "# sops: x\nA: 1  # \"sops\": ENC[AES256_GCM,data\nB: it's # ENC[AES256_GCM,\n",
+            "c.yaml": "tools:\n  sops: 3.9\n  \"sops\": 3.9\n", "d.env": "# sops_mac=x\n#ENC[AES256_GCM,x\nSOPS_VERSION=3\nA=sops_mac=\n"
+        ]
+        for path in [personal, work] { for (name, text) in files { try write(text, to: path + "/" + name) } }
+        XCTAssertNoThrow(try create("personal", personal))
+        XCTAssertNoThrow(try attach("work", work, SopsAdapter().generateMasterKey()))
+
+        // What is encrypted, or was, is still found.
+        for (name, text) in [
+            ("a.json", #"{"sops": {}}"#), ("a.json", #"{"a": {"b": "ENC[AES256_GCM,data:x]"}}"#), ("a.json", #"{"A": "ENC[AES256_GCM,da"#),
+            ("a.json", #"{"A": "x", "sops": {"mac"#), ("a.yaml", "\"sops\":\n  mac: x\n"), ("a.yaml", "sops: # x\n"),
+            ("a.yaml", "\"a # b\": ENC[AES256_GCM,data:x\n"), ("a.env", "sops_mac=x\n"), ("a.env", "A=ENC[AES256_GCM,data:x\n")
+        ] {
+            let path = directory + "/used"
+            try write(text, to: path + "/" + name)
+            assertThrows("该目录已有加密密钥文件") { _ = try self.create("new", path) }
+            assertThrows("无法识别目录里的保险库文件 " + name) { try self.attach("new", path, SopsAdapter().generateMasterKey()) }
+            try FileManager.default.removeItem(atPath: path)
+        }
+        try assertNothingWasAdded(["personal", "work"])
+    }
+
+    /// As when it is opened later on: a link counts as the file it leads to.
+    func testLinksHaveTheFormatOfTheirTarget() throws {
+        let secret = try SopsAdapter().generateMasterKey()
+        let recipient = try SopsAdapter().recipient(for: secret)
+        let stranger = try SopsAdapter().recipient(for: SopsAdapter().generateMasterKey())
+        try createVault(work + "/.data/real.json", for: stranger)
+        XCTAssertEqual(symlink(".data/real.json", work + "/same.yaml"), 0)
+        assertThrows("不匹配，请核对恢复码或目录：same.yaml") { try self.attach("work", self.work, secret) }
+        assertThrows("该目录已有加密密钥文件") { _ = try self.create("work", self.work) }
+        try assertNothingWasAdded()
+
+        try FileManager.default.removeItem(atPath: work + "/.data/real.json")
+        try createVault(work + "/.data/real.json", for: recipient)
+        try createVault(directory + "/outside.json", for: stranger)
+        XCTAssertEqual(symlink(directory + "/outside.json", work + "/outside.yaml"), 0)
+        try attach("work", work, secret)
+        XCTAssertEqual(try store.key(toOpen: VaultFile(path: work + "/same.yaml"), config: store.loadConfig()).key.name, "work")
     }
 
     /// Nothing but `config` variables, as on a machine that never had a key.

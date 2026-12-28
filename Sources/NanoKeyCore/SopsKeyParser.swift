@@ -57,6 +57,9 @@ public enum SopsKeyParser {
         /// it says which key to ask for, not which key will work.
         var recipients: [String] = []
         fileprivate(set) var hasMetadata = false
+        /// Whether these are there and not empty; nothing more is checked.
+        fileprivate(set) var hasMAC = false
+        fileprivate(set) var hasVersion = false
     }
 
     public static func keys(in data: Data, format: VaultFormat) throws -> [String] {
@@ -75,17 +78,64 @@ public enum SopsKeyParser {
         return contents
     }
 
-    /// Whether anything looks as if sops had written it, also in a file that is cut short or in a form that NanoKey does not support.
-    static func hasTraces(in data: Data) -> Bool {
-        let metadata = #"(?m)^\x{FEFF}?(["']?sops["']?[ \t]*:|sops_[a-z0-9_]+[ \t]*=)|"sops"\s*:"#
-        let text = String(decoding: data, as: UTF8.self)
-        return text.contains("ENC[AES256_GCM,") || text.range(of: metadata, options: .regularExpression) != nil
+    /// Whether anything looks as if sops had written it, also in a file that is cut short or in a form that NanoKey does not
+    /// support. Text that merely mentions sops does not count.
+    /// - Parameter format: nil when NanoKey does not know it.
+    static func hasTraces(in data: Data, format: VaultFormat?) -> Bool {
+        var text = String(decoding: data, as: UTF8.self)
+        if text.hasPrefix("\u{FEFF}") { text = String(text.unicodeScalars.dropFirst()) }
+        let metadata: String
+        switch format {
+        case .json:
+            if let value = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed) {
+                return (value as? [String: Any])?["sops"] != nil || text.contains(encryptedValue)
+            }
+            metadata = #""sops"\s*:"#
+        case .yaml:
+            text = lines(text).map(withoutYAMLComment).joined(separator: "\n")
+            metadata = #"(?m)^(sops|"sops"|'sops')[ \t]*:"#
+        case .dotenv:
+            text = lines(text).filter { !$0.hasPrefix("#") }.joined(separator: "\n")
+            metadata = #"(?m)^sops_[A-Za-z0-9_]+[ \t]*="#
+        case nil: metadata = #"(?m)^(sops|"sops"|'sops')[ \t]*:|^sops_[A-Za-z0-9_]+[ \t]*=|"sops"\s*:"#
+        }
+        return text.contains(encryptedValue) || text.range(of: metadata, options: .regularExpression) != nil
     }
 
-    /// The recipients of a file that may just as well have nothing to do with sops. Throws when it cannot be told or is damaged.
+    private static let encryptedValue = "ENC[AES256_GCM,"
+
+    /// A `#` starts a comment at the start of a line or after a space, but not between quotes.
+    private static func withoutYAMLComment(_ line: String) -> String {
+        let bytes = Array(line.utf8)
+        var (quote, previous, index) = (UInt8?.none, UInt8(ascii: " "), 0)
+        while index < bytes.count {
+            let byte = bytes[index]
+            if let open = quote {
+                if open == UInt8(ascii: "\""), byte == UInt8(ascii: "\\") { index += 1 } else if byte == open { quote = nil }
+            } else if byte == UInt8(ascii: "#"), previous == 0x20 || previous == 0x09 {
+                return String(decoding: bytes[..<index], as: UTF8.self)
+            } else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'"), " \t[{,".utf8.contains(previous) {
+                quote = byte  // elsewhere it is a character like any other, as in "it's"
+            }
+            previous = byte
+            index += 1
+        }
+        return line
+    }
+
+    /// The recipients of a file that may just as well have nothing to do with sops. Throws when it cannot be told, or when the
+    /// metadata lacks what every file of sops has. Whether the contents are intact shows only when they are decrypted.
     /// - Returns: nil when it is not encrypted.
-    static func recipients(in data: Data, format: VaultFormat) throws -> [String]? {
-        if hasTraces(in: data) { return try contents(of: data, format: format).recipients }
+    static func recipients(in data: Data, format: VaultFormat?) throws -> [String]? {
+        if hasTraces(in: data, format: format) {
+            guard let format else { throw NanoKeyError("不支持的保险库格式") }
+            let contents = try contents(of: data, format: format)
+            guard contents.hasMAC, contents.hasVersion else {
+                throw NanoKeyError("sops 元数据不完整，缺少 \(contents.hasMAC ? "version" : "mac")")
+            }
+            guard !contents.recipients.isEmpty else { throw NanoKeyError("sops 元数据里没有 age 收件人") }
+            return contents.recipients
+        }
         let text = try text(data)
         guard format != .json || text.allSatisfy(\.isWhitespace) || (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) != nil
         else { throw NanoKeyError("不是有效的 JSON") }
@@ -141,6 +191,8 @@ public enum SopsKeyParser {
         guard let metadata = object["sops"] as? [String: Any] else { return contents }
         contents.hasMetadata = true
         try rejectDuplicateMetadata(in: Array(text.utf8))
+        let isFilled = { (name: String) in (metadata[name] as? String)?.isEmpty == false }
+        (contents.hasMAC, contents.hasVersion) = (isFilled("mac"), isFilled("version"))
         let groups = [metadata] + (metadata["key_groups"] as? [[String: Any]] ?? [])
         contents.recipients = groups.flatMap { $0["age"] as? [[String: Any]] ?? [] }.compactMap {
             guard let enc = $0["enc"] as? String, !enc.isEmpty, let recipient = $0["recipient"] as? String, !recipient.isEmpty
@@ -208,6 +260,8 @@ public enum SopsKeyParser {
         }
         contents.hasMetadata = !metadata.isEmpty
         let values = try Dictionary(metadata.map { ($0.name, $0.value) }) { _, _ in throw duplicateMetadata }
+        let isFilled = { (name: String) in values[name].map(unquoted)?.isEmpty == false }
+        (contents.hasMAC, contents.hasVersion) = (isFilled("sops_mac"), isFilled("sops_version"))
         let pattern = #/(sops_(?:key_groups__list_[0-9]+__map_)?age__list_[0-9]+__map_)recipient/#
         contents.recipients = metadata.compactMap { name, value in
             guard let match = name.wholeMatch(of: pattern), values[match.1 + "enc"]?.isEmpty == false else { return nil }
@@ -274,6 +328,12 @@ public enum SopsKeyParser {
             try skipContinuation(of: value, column: 0, in: &rest)
         }
         contents.recipients = try recipients(in: metadata)
+        // Directly below `sops`, not in one of its lists.
+        let top = metadata.filter { $0.item == nil }.map(\.column).min()
+        let isFilled = { (name: String) in
+            metadata.contains { $0.item == nil && $0.column == top && $0.key == name && !scalar($0.value).isEmpty }
+        }
+        (contents.hasMAC, contents.hasVersion) = (isFilled("mac"), isFilled("version"))
         return contents
     }
 
