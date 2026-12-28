@@ -309,6 +309,9 @@ func setValue(_ options: inout Options) throws {
     let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
     try vault.requireName(of: key, with: meta)
+    if let risk, risk == .config ? vault.file?.keys.contains(key) == true : vault.configs[key] != nil {
+        try VaultRepository.requireMovable(vault.path, store.loadConfig())
+    }
     // What is `config` stays so unless `--risk` says otherwise.
     if risk == .config || (risk == nil && vault.configs[key] != nil) {
         guard requested == nil else { throw NanoKeyError("配置不加密，不能用 --key") }
@@ -442,6 +445,7 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool
     let vault = try Vault(path: file, config: store.loadConfig())
     let value = change.key.flatMap { vault.configs[$0] }
     if change.level == .config, value != nil { return }
+    if change.level == .config || value != nil { try VaultRepository.requireMovable(vault.path, store.loadConfig()) }
     let isLocal = value == nil ? vault.levels.lowered(by: change, keys: vault.file?.keys ?? []) == nil : vault.file == nil
     if !isLocal {
         _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))

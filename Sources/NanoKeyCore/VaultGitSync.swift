@@ -207,9 +207,8 @@ public struct VaultRepository: Sendable {
             guard !unfinished.contains(where: { RiskPolicy.exists(gitDirectory + "/" + $0) }) else {
                 throw NanoKeyError("提交失败：仓库正在合并或变基")
             }
-            // One half of a change would take a variable away from everyone who pulls it.
-            let isChanged = try hasChanges(paths)
-            if isChanged, let missing = try excluded.first ?? vaultLeftBehind(paths) {
+            // A name without its variable is of no use to anyone else.
+            if let missing = excluded.first, try hasChanges(paths) {
                 let name = DisplayText.shortened(DisplayText.plain(missing), to: 200)
                 throw NanoKeyError("提交失败：\(name) 被 .gitignore 排除，相关改动都没有提交")
             }
@@ -233,13 +232,17 @@ public struct VaultRepository: Sendable {
     private func sorted(_ touched: [String]) throws -> (paths: [String], excluded: [String]) {
         var (paths, excluded) = ([String](), [String]())
         for path in touched {
-            if try isExcluded(path) { excluded.append(path) } else if try RiskPolicy.exists(root + "/" + path) || isTracked(path) { paths.append(path) }
+            let exists = RiskPolicy.exists(root + "/" + path)
+            // Its deletion may be staged already.
+            let isKnown = try !exists && (isListed(path, ["ls-files"]) || isCommitted(path))
+            if try !isKnown && isExcluded(path) { excluded.append(path) } else if exists || isKnown { paths.append(path) }
         }
         return (paths, excluded)
     }
 
+    /// Whether git would pass over the file at `path`, be it there or not.
     private func isExcluded(_ path: String) throws -> Bool {
-        if try isTracked(path) { return false }
+        if try isListed(path, ["ls-files"]) { return false }
         // Does not know literal paths, but takes one that starts with "./" as it is.
         let ignored = try GitCommand(environment).run(
             ["check-ignore", "--quiet", "--stdin", "-z"], in: root, input: "./" + path + "\0", timeout: Self.localTimeout
@@ -248,22 +251,26 @@ public struct VaultRepository: Sendable {
         return ignored.status == 0
     }
 
-    /// Also true for a file whose deletion is staged.
-    private func isTracked(_ path: String) throws -> Bool {
-        if try isListed(path, ["ls-files"]) { return true }
-        return try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 && isListed(path, ["ls-tree", "--name-only", "HEAD"])
+    private func isCommitted(_ path: String) throws -> Bool {
+        try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 && isListed(path, ["ls-tree", "--name-only", "HEAD"])
     }
 
-    /// `.nanokey.json` is committed as a whole. This finds an excluded vault that took over a `config` value in an
-    /// earlier write, which was held back and must not go out with a later one.
-    private func vaultLeftBehind(_ paths: [String]) throws -> String? {
-        guard paths.contains(RiskPolicy.fileName) else { return nil }
-        let committed = try git(["cat-file", "blob", "HEAD:" + RiskPolicy.fileName])
-        guard committed.status == 0, let before = try? JSONDecoder().decode(RiskPolicy.self, from: Data(committed.output.utf8)) else { return nil }
-        let now = try RiskPolicy.load(from: root).policy.configs
-        return try before.configs.keys.sorted().first { file in
-            try before.configs[file]?.keys.contains { now[file]?[$0] == nil } == true && RiskPolicy.exists(root + "/" + file) && isExcluded(file)
+    /// Moving a variable between `.nanokey.json` and its vault changes both files. If git passed over one of them, everyone
+    /// who pulls would lose the variable or get it twice. Call this before anything is written.
+    public static func requireMovable(
+        _ vault: String, _ config: NanoKeyConfig, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        guard let directory = config.vault(containing: vault)?.path, let repository = VaultRepository(directory, environment: environment),
+              let relative = VaultBinding.relativePath(of: vault, below: repository.root), !relative.isEmpty else { return }
+        let excluded: [String]
+        do { excluded = try [relative, RiskPolicy.fileName].filter(repository.isExcluded) } catch {
+            throw NanoKeyError("无法检查 Git 忽略规则，没有改动任何文件，请稍后重试")
         }
+        guard excluded.count == 1 else { return }
+        let clean = { DisplayText.shortened(DisplayText.plain($0), to: 200) }
+        throw NanoKeyError(
+            "\(clean(relative)) 和 \(RiskPolicy.fileName) 的 Git 忽略规则不一致：只有 \(clean(excluded[0])) 被排除，切换等级会导致远端丢键。没有改动任何文件，请先调整 .gitignore"
+        )
     }
 
     private func hasChanges(_ paths: [String]) throws -> Bool {
@@ -458,6 +465,10 @@ public final class VaultGitSync: @unchecked Sendable {
             return turn
         }
         turn.withLock(body)
+    }
+
+    func requireMovable(_ vault: String, _ config: NanoKeyConfig) throws {
+        try VaultRepository.requireMovable(vault, config, environment: environment)
     }
 
     /// Commits a finished write before returning, and leaves pushing it to the background.

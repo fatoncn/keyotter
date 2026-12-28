@@ -369,6 +369,7 @@ public final class AgentService: @unchecked Sendable {
         guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let change = risk.map { RiskChange(key: key, level: $0) }
+        if storesPlainText || (isConfig && change != nil) { try gitSync.requireMovable(path, config) }
         let lowered = change.flatMap { levels.lowered(by: $0, keys: vault.keys) }
         let shownRisk = max(levels.level(of: key), risk ?? .standard, .standard)
         let request = ApprovalRequest(
@@ -446,6 +447,8 @@ public final class AgentService: @unchecked Sendable {
         _ config: NanoKeyConfig, value: (VaultFile) throws -> String
     ) throws {
         try writeLock.withLock {
+            // Again: the rules may have changed while the user was asked.
+            try gitSync.requireMovable(path, config)
             let current = try reload(path, config, masterKey).file
             let value = try value(current)
             try SopsAdapter.validate(key: key, value: value)
@@ -461,6 +464,8 @@ public final class AgentService: @unchecked Sendable {
     ) throws {
         guard let key = change.key else { return }
         try writeLock.withLock {
+            // Again: the rules may have changed while the user was asked.
+            try gitSync.requireMovable(path, config)
             let current = try reload(path, config, masterKey).file
             try levels.moveFromConfig(change, meta: meta) {
                 try sops.update(current, key: key, value: value, secret: secret, broker: broker)
@@ -503,6 +508,7 @@ public final class AgentService: @unchecked Sendable {
             guard value == nil else { return }
             guard known.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
         }
+        if toConfig || value != nil { try gitSync.requireMovable(known.path, config) }
         let lowered = levels.lowered(by: change, keys: known.file?.keys ?? [])
         var isStored = false
         defer {

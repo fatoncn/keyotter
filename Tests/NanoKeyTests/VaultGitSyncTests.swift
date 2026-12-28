@@ -521,44 +521,109 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertTrue(keys.stdout.contains("ONE"), keys.stdout)
     }
 
-    /// Moving a variable changes two files. When one of them is ignored, neither is committed until that is sorted out.
-    func testAMoveIntoOrOutOfAnIgnoredFileIsHeldBack() throws {
-        let set = { [self] (file: String, key: String, risk: String) in
-            try start(Self.cliPath, ["set", "-v", "work", "--file", file, "--name", "x", "--risk", risk, key], input: canary, environment: environment)()
-        }
-        let warning = "提交失败：dev.env 被 .gitignore 排除，相关改动都没有提交"
+    /// Ignores `*.env`, but not `.nanokey.json`, which has `ONE` of `dev.env` and `b.yaml` as `config` and is pushed.
+    private func setUpAnIgnoredVault() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)
         try write("*.env\n", to: work + "/.gitignore")
         try git("add", ".gitignore")
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
-        XCTAssertEqual(try set("dev.env", "ONE", "config").status, 0)
-        try waitUntil("the first push") { try subjects(bare).count == 2 }
+        for file in ["dev.env", "b.yaml"] { try nanokey("set", "-v", "work", "--file", file, "--name", "x", "--risk", "config", "ONE", input: canary) }
+        try waitUntil("the first push") { try subjects(bare).count == 3 }
+    }
 
-        // Without the app: `config` to encrypted, then a write to another file that would take the same settings along.
-        let risk = try start(Self.cliPath, ["risk", "-v", "work", "--file", "dev.env", "ONE", "standard"], environment: environment)()
-        XCTAssertEqual(risk.status, 0, "the write itself is done")
-        XCTAssertTrue(risk.stderr.contains("nanokey: 已写入，但 Git 同步没有完成：\(warning)\n"), risk.stderr)
-        XCTAssertTrue(try set("b.yaml", "TWO", "standard").stderr.contains(warning))
-        XCTAssertEqual(try git("status", "--short"), " M .nanokey.json\n?? b.yaml", "neither committed nor staged")
-        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary), "the remote keeps what it has")
+    /// Everything but `.git`, which holds what `git status` writes.
+    private func contents() throws -> [String: Data] {
+        let names = try FileManager.default.subpathsOfDirectory(atPath: work).filter { !$0.hasPrefix(".git/") && $0 != ".git" }
+        return try Dictionary(uniqueKeysWithValues: names.map { ($0, try Data(contentsOf: URL(fileURLWithPath: work + "/" + $0))) })
+    }
 
-        // With the app, back to `config`. Nothing is missing at the remote then, but this is still one half.
+    /// Moving a variable changes two files. When git passes over one of them, nothing is moved at all.
+    func testAMoveThatGitWouldTakeOnlyHalfOfIsRefused() throws {
+        try setUpAnIgnoredVault()
+        // Never was `config`, so nothing is moved by writing it.
+        let other = try start(Self.cliPath, ["set", "-v", "work", "--file", "other.env", "--name", "x", "TWO"], input: "v", environment: environment)()
+        XCTAssertEqual(other.status, 0, other.stderr)
+        let warning = "提交失败：other.env 被 .gitignore 排除，相关改动都没有提交"
+        XCTAssertEqual(other.stderr, "nanokey: 已写入，但 Git 同步没有完成：\(warning)\n")
+
+        let before = (files: try contents(), status: try git("status", "--short"), head: try git("rev-parse", "HEAD"))
+        for isRunning in [false, true] {
+            if isRunning {
+                try startService()
+                service.approvals.onPresent = { if $0 != nil { XCTFail("refused before anybody is asked") } }
+            }
+            for arguments in [
+                ["risk", "-v", "work", "--file", "dev.env", "ONE", "standard"], ["risk", "-v", "work", "--file", "dev.env", "ONE", "default"],
+                ["set", "-v", "work", "--file", "dev.env", "--risk", "asset", "ONE"],
+                ["risk", "-v", "work", "--file", "other.env", "TWO", "config"], ["set", "-v", "work", "--file", "other.env", "--risk", "config", "TWO"]
+            ] {
+                let output = try start(Self.cliPath, arguments, input: "new", environment: environment)()
+                XCTAssertEqual(output.status, 1, "\(arguments)")
+                XCTAssertTrue(output.stderr.contains(".env 和 .nanokey.json 的 Git 忽略规则不一致"), output.stderr)
+                XCTAssertTrue(output.stderr.contains("请先调整 .gitignore"), output.stderr)
+                XCTAssertEqual(try contents(), before.files, "\(arguments)")
+            }
+        }
+        // The app does not rely on the CLI for this.
+        let client = AgentClient(socketPath: store.socketPath) { _ in true }
+        for request in [
+            AgentRequest.risk(file: work + "/other.env", change: RiskChange(key: "TWO", level: .config), hints: RequestHints()),
+            .set(file: work + "/other.env", key: "TWO", value: "new", meta: MetaChange(), risk: .config, hints: RequestHints())
+        ] {
+            guard case .failure(let reason) = try client.send(request) else { XCTFail("not refused"); continue }
+            XCTAssertTrue(reason.contains("Git 忽略规则不一致"), reason)
+        }
+        XCTAssertEqual(try contents(), before.files)
+        XCTAssertEqual(try git("status", "--short"), before.status)
+        XCTAssertEqual(try git("rev-parse", "HEAD"), before.head)
+        XCTAssertEqual(service.status.syncs, [], "nothing to make up for")
+
+        // It also is one half when only the settings are ignored, and none when both are.
+        try git("rm", "--quiet", "--cached", ".nanokey.json")
+        try write(".nanokey.json\n", to: work + "/.gitignore")
+        XCTAssertTrue(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").stderr.contains("只有 .nanokey.json 被排除"))
+        try write(".nanokey.json\n*.yaml\n", to: work + "/.gitignore")
+        XCTAssertEqual(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").status, 0)
+    }
+
+    /// What a refused move or an ignored vault leaves behind holds up no other file, and what is pushed can be read.
+    func testOtherFilesGoOnAfterARefusedMove() throws {
+        try setUpAnIgnoredVault()
         try startService()
-        try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "config")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: work + "/dev.env"))
-        XCTAssertEqual(service.status.syncs, [VaultSyncStatus(vaultName: "work", unpushed: 0, failure: warning)])
-        try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "standard")
-        XCTAssertEqual(service.status.syncs.map(\.failure), [warning])
-        XCTAssertTrue(try cli("status").stdout.contains("Git 同步 work：\(warning)"))
-        XCTAssertEqual(try subjects().count, 2)
-        XCTAssertEqual(try git("ls-files"), ".gitignore\n.nanokey.json", "never forced")
+        let refused = try start(Self.cliPath, ["risk", "-v", "work", "--file", "dev.env", "ONE", "standard"], environment: environment)()
+        XCTAssertEqual(refused.status, 1)
+        // Its name is new in the settings, the file itself is ignored.
+        try nanokey("set", "-v", "work", "--file", "other.env", "--name", "x", "TWO", input: "v")
+        XCTAssertEqual(service.status.syncs.map(\.failure), ["提交失败：other.env 被 .gitignore 排除，相关改动都没有提交"])
 
-        // Once the rule is gone, both halves go out together.
+        try nanokey("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard")
+        XCTAssertEqual(try files(), ["M .nanokey.json", "A b.yaml"])
+        try nanokey("set", "-v", "work", "--file", "b.yaml", "ONE", input: "new")
+        XCTAssertEqual(try files(), ["M b.yaml"])
+        try waitUntil("both pushes") { try service.status.syncs.isEmpty && subjects(bare).count == 5 }
+
+        // After a restart and without the rule, `dev.env` still is `config` everywhere, until it is moved as a whole.
+        service.stop()
+        try startService()
         try write("", to: work + "/.gitignore")
         service.retrySync(vaultName: "work")
-        try waitUntil("the retry") { try service.status.syncs.isEmpty && subjects(bare).count == 3 }
+        try nanokey("meta", "-v", "work", "--file", "b.yaml", "ONE", "--desc", "y")
+        try waitUntil("the push") { try subjects(bare).count == 6 }
+        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary))
+        try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "standard")
         XCTAssertEqual(try files(), ["M .nanokey.json", "A dev.env"])
+        try waitUntil("the last push") { try subjects(bare) == subjects() }
+
+        let clone = directory + "/clone"
+        try git("clone", "--quiet", bare, clone)
+        XCTAssertEqual(rename(work, work + "-old"), 0)
+        XCTAssertEqual(rename(clone, work), 0)
+        for file in ["b.yaml", "dev.env"] {
+            let keys = try cli("keys", "-v", "work", "--file", file)
+            XCTAssertEqual(keys.status, 0, keys.stderr)
+            XCTAssertTrue(keys.stdout.contains("ONE"), keys.stdout)
+        }
     }
 
     /// Several at once, by the app and by processes of their own.
