@@ -153,10 +153,14 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 
 **Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk` or `meta` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
 
-- Only the vault file and `.nanokey.json` that were written are committed. Other changes and whatever you have staged stay as they are, and so do files excluded by `.gitignore`.
+- Only the vault file and `.nanokey.json` that were written are committed. Each is committed as a whole, including changes of your own in it that were not committed yet. Staged, modified and untracked files at **other paths** stay as they are.
+- A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one.
+- When the current branch tracks another local branch, or no branch is checked out, writes are committed but not pushed.
+- Files excluded by `.gitignore` are never forced in. When a write changes both the vault file and `.nanokey.json` and one of them is excluded, neither is committed and you are told so. Fix the rule, then choose 「重试推送同步」.
 - Commit messages look like `nanokey: set webapp/dev.yaml (API_TOKEN)` and never hold a value or the text of `--reason`.
-- These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them.
-- Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. 「密钥与密钥库」 in the menu and `nanokey status` show the reason, 「重试推送同步」 tries again, and the next write pushes earlier commits as well.
+- These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them and leaves the rest to you.
+- Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. 「密钥与密钥库」 in the menu and `nanokey status` show what went wrong, 「重试推送同步」 tries again, and the next write pushes earlier commits of the same branch as well.
+- Known limitation: when the commit itself fails while the app is not running, the CLI says so once on stderr. Starting or restarting the app does not make up for it: run `git add` and `git commit` in the vault directory yourself.
 - New commits at the remote are never merged for you: run `git pull` yourself.
 - Without a remote nothing is pushed. A vault directory somewhere below the top level of another repository is left alone.
 
