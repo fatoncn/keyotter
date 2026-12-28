@@ -595,8 +595,9 @@ final class VaultGitSyncTests: GitTestCase {
         // Never was `config`, so nothing is moved by writing it.
         let other = try start(Self.cliPath, ["set", "-v", "work", "--file", "other.env", "--name", "x", "TWO"], input: "v", environment: environment)()
         XCTAssertEqual(other.status, 0, other.stderr)
-        let warning = "提交失败：other.env 被 .gitignore 排除，相关改动都没有提交"
-        XCTAssertEqual(other.stderr, "nanokey: 已写入，但 Git 同步没有完成：\(warning)\n")
+        XCTAssertEqual(other.stderr, "")
+        XCTAssertEqual(try files(), ["M .nanokey.json"], "goes without the ignored file")
+        try waitUntil("its push") { try subjects(bare).count == 4 }
 
         let before = (files: try contents(), status: try git("status", "--short"), head: try git("rev-parse", "HEAD"))
         for isRunning in [false, true] {
@@ -646,13 +647,13 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(refused.status, 1)
         // Its name is new in the settings, the file itself is ignored.
         try nanokey("set", "-v", "work", "--file", "other.env", "--name", "x", "TWO", input: "v")
-        XCTAssertEqual(service.status.syncs.map(\.failure), ["提交失败：other.env 被 .gitignore 排除，相关改动都没有提交"])
+        XCTAssertEqual(try files(), ["M .nanokey.json"])
 
         try nanokey("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard")
         XCTAssertEqual(try files(), ["M .nanokey.json", "A b.yaml"])
         try nanokey("set", "-v", "work", "--file", "b.yaml", "ONE", input: "new")
         XCTAssertEqual(try files(), ["M b.yaml"])
-        try waitUntil("both pushes") { try service.status.syncs.isEmpty && subjects(bare).count == 5 }
+        try waitUntil("both pushes") { try service.status.syncs.isEmpty && subjects(bare).count == 6 }
 
         // After a restart and without the rule, `dev.env` still is `config` everywhere, until it is moved as a whole.
         service.stop()
@@ -660,7 +661,7 @@ final class VaultGitSyncTests: GitTestCase {
         try write("", to: work + "/.gitignore")
         service.retrySync(vaultName: "work")
         try nanokey("meta", "-v", "work", "--file", "b.yaml", "ONE", "--desc", "y")
-        try waitUntil("the push") { try subjects(bare).count == 6 }
+        try waitUntil("the push") { try subjects(bare).count == 7 }
         XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary))
         try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "standard")
         XCTAssertEqual(try files(), ["M .nanokey.json", "A dev.env"])

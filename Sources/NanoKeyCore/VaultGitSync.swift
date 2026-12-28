@@ -201,16 +201,11 @@ public struct VaultRepository: Sendable {
         guard let relative = VaultBinding.relativePath(of: change.vault, below: root), !relative.isEmpty else { return (false, nil) }
         let touched = (change.touchesFile ? [relative] : []) + (change.touchesSettings ? [RiskPolicy.fileName] : [])
         return try locked(commonDirectory, timeout: Self.localTimeout) {
-            let (paths, excluded) = try sorted(touched)
+            let paths = try committable(touched)
             guard !paths.isEmpty else { return (false, nil) }
             let unfinished = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
             guard !unfinished.contains(where: { RiskPolicy.exists(gitDirectory + "/" + $0) }) else {
                 throw NanoKeyError("提交失败：仓库正在合并或变基")
-            }
-            // A name without its variable is of no use to anyone else.
-            if let missing = excluded.first, try hasChanges(paths) {
-                let name = DisplayText.shortened(DisplayText.plain(missing), to: 200)
-                throw NanoKeyError("提交失败：\(name) 被 .gitignore 排除，相关改动都没有提交")
             }
             // An earlier attempt may have staged the deletion of a file already. `add` does not know such a path any more, `commit` does.
             let present = try paths.filter { try RiskPolicy.exists(root + "/" + $0) || isListed($0, ["ls-files"]) }
@@ -228,16 +223,13 @@ public struct VaultRepository: Sendable {
         }
     }
 
-    /// What can be committed and what `.gitignore` excludes. Leaves out files that git has never seen and that are gone again.
-    private func sorted(_ touched: [String]) throws -> (paths: [String], excluded: [String]) {
-        var (paths, excluded) = ([String](), [String]())
-        for path in touched {
-            let exists = RiskPolicy.exists(root + "/" + path)
+    /// Leaves out what `.gitignore` excludes and files that git has never seen and that are gone again.
+    private func committable(_ touched: [String]) throws -> [String] {
+        try touched.filter { path in
+            if RiskPolicy.exists(root + "/" + path) { return try !isExcluded(path) }
             // Its deletion may be staged already.
-            let isKnown = try !exists && (isListed(path, ["ls-files"]) || isCommitted(path))
-            if try !isKnown && isExcluded(path) { excluded.append(path) } else if exists || isKnown { paths.append(path) }
+            return try isListed(path, ["ls-files"]) || isCommitted(path)
         }
-        return (paths, excluded)
     }
 
     /// Whether git would pass over the file at `path`, be it there or not.
@@ -271,12 +263,6 @@ public struct VaultRepository: Sendable {
         throw NanoKeyError(
             "\(clean(relative)) 和 \(RiskPolicy.fileName) 的 Git 忽略规则不一致：只有 \(clean(excluded[0])) 被排除，切换等级会导致远端丢键。没有改动任何文件，请先调整 .gitignore"
         )
-    }
-
-    private func hasChanges(_ paths: [String]) throws -> Bool {
-        let result = try git(["status", "--porcelain", "--untracked-files=all", "--"] + paths)
-        guard result.status == 0 else { throw Self.commitFailure(result) }
-        return !result.output.isEmpty
     }
 
     private func isListed(_ path: String, _ command: [String]) throws -> Bool {

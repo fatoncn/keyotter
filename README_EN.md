@@ -156,7 +156,7 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 - Only the vault file and `.nanokey.json` that were written are committed. Each is committed as a whole, including changes of your own in it that were not committed yet. Staged, modified and untracked files at **other paths** stay as they are.
 - A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one. After a failed commit, 「重试推送同步」 commits to the branch that is checked out then and pushes it; if the commit fails again, that branch is not pushed.
 - When the current branch tracks another local branch, or no branch is checked out, writes are committed but not pushed.
-- Files excluded by `.gitignore` are never forced in. When a write changes both the vault file and `.nanokey.json` and one of them is excluded, that write is not committed and you are told so. Later writes to other files are committed as usual.
+- Files excluded by `.gitignore` are never forced in. They are left out, and the rest of the write is committed as usual.
 - Switching a variable between `config` and an encrypted level changes both of these files. When `.gitignore` excludes only one of them, `risk` and `set --risk` refuse to switch and change nothing, because the remote would lose the variable. Adjust `.gitignore` first.
 - Commit messages look like `nanokey: set webapp/dev.yaml (API_TOKEN)` and never hold a value or the text of `--reason`.
 - These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them and leaves the rest to you.
