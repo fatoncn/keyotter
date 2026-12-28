@@ -378,11 +378,16 @@ final class RiskEndToEndTests: MultiKeyTestCase {
             let submenu = { (title: String) in try XCTUnwrap(menu.items.first { $0.title == title }?.submenu, title) }
             let click = { (item: NSMenuItem) in _ = delegate.perform(try XCTUnwrap(item.action), with: item) }
             fill()
-            try click(XCTUnwrap(menu.items.first { $0.title.contains("· b [ONE]") }))
-            XCTAssertEqual(remaining(), ["a", "c", "d"])
+            let third = try XCTUnwrap(submenu("更多授权与收回（另 2 条）").items.first)
+            XCTAssertTrue(third.title.contains("· c [ONE]"), third.title)
+            try click(third)
+            XCTAssertEqual(remaining(), ["a", "b", "d"])
             fill()
-            try click(XCTUnwrap(submenu("更多授权与收回（共 3 条）").items.first { $0.title.contains("· d [ONE]") }))
-            XCTAssertEqual(remaining(), ["a", "c"])
+            XCTAssertNoThrow(try submenu("更多授权与收回（另 1 条）"))
+            let first = try XCTUnwrap(menu.items.first { $0.representedObject is String })
+            XCTAssertTrue(first.title.contains("· a [ONE]"), first.title)
+            try click(first)
+            XCTAssertEqual(remaining(), ["b", "d"])
             fill()
             XCTAssertNoThrow(try submenu("授权管理与收回"))
             // Built here and handed to the menu directly: nothing is typed.

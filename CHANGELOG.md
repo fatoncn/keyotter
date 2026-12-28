@@ -4,6 +4,12 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.8.1] - 2026-12-28
+
+### 修复
+
+- **「更多授权」不再重复列出一级菜单里的授权**：菜单已直接列出的前 2 条不会在二级菜单里再出现一次。超过 2 条时，二级菜单只列出其余的授权，标题改为「更多授权与收回（另 N 条）」；不超过 2 条时，「授权管理与收回」里只有「收回全部免弹授权（清内存）」（`⌘L`）。
+
 ## [0.8.0] - 2026-12-28
 
 升级后已有的主密钥、密钥库和偏好设置原样可用。首次升级到 v0.8.0 可直接下载 `.pkg` 免拖拽安装；之后的新版本支持在应用内一键验签更新。
@@ -226,6 +232,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.8.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.1
 [0.8.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.7.0
 [0.6.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.1

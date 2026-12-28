@@ -167,14 +167,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "退出 NanoKey", action: #selector(NSApplication.terminate), keyEquivalent: "q")
     }
 
-    /// The first grants at hand, and all of them one level down. What the titles cut is in the tool tips.
+    /// The first two grants at hand, and only the others one level down. What the titles cut is in the tool tips.
     private func addGrants(_ grants: [AgentStatus.Grant], in vaults: [VaultBinding], to menu: NSMenu) {
-        let shown = grants.prefix(2)
-        for grant in shown { addGrant(grant, in: vaults, to: menu) }
-        let all = addSubmenu(grants.count > shown.count ? "更多授权与收回（共 \(grants.count) 条）" : "授权管理与收回", to: menu)
-        for grant in grants { addGrant(grant, in: vaults, to: all) }
-        all.addItem(.separator())
-        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: all)
+        for grant in grants.prefix(2) { addGrant(grant, in: vaults, to: menu) }
+        let remainingGrants = Array(grants.dropFirst(2))
+        let more = addSubmenu(remainingGrants.isEmpty ? "授权管理与收回" : "更多授权与收回（另 \(remainingGrants.count) 条）", to: menu)
+        if !remainingGrants.isEmpty {
+            for grant in remainingGrants { addGrant(grant, in: vaults, to: more) }
+            more.addItem(.separator())
+        }
+        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: more)
     }
 
     private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
