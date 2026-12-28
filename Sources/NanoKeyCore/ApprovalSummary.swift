@@ -71,6 +71,15 @@ public struct ApprovalSummary {
         return (vaultName.map { $0 + " · " } ?? "") + DisplayText.plain(parts.joined(separator: " / "))
     }
 
+    private var variableCount: Int { request.vaults.map(\.keys.count).reduce(0, +) }
+
+    public var overview: String { "共 \(request.vaults.count) 个保险库 · \(variableCount) 个变量" }
+
+    /// For a name that is in several vaults, of which only one value reaches the command.
+    public var overlapNote: String? {
+        Set(request.vaults.flatMap(\.keys)).count < variableCount ? "同名变量以后面的文件为准" : nil
+    }
+
     /// Which vault directory and master key are at stake, e.g. "密钥库 work · 主密钥 work".
     public var keySource: String {
         var names: [String] = []
@@ -136,8 +145,7 @@ public struct ApprovalSummary {
         // Lowering a level is only ever approved once, whatever scope is asked about.
         if request.operation == .risk { return "仅确认这一次危险等级修改，不保留免弹授权，验证后立即清内存。" }
         if request.lowersRisk { return "仅放行这一次写入并降低等级，不保留免弹授权，执行后立即清内存。" }
-        let count = Set(request.vaults.flatMap(\.keys)).count
-        let use = "\(request.operation == .write ? "写" : "读")这 \(count) 个变量"
+        let use = "\(request.operation == .write ? "写" : "读")这 \(variableCount) 个变量"
         let duration = duration.title
         let end = request.risk < .asset && request.operation == .read ? "锁屏与休眠继续有效。" : "锁屏即失效。"
         switch scope {

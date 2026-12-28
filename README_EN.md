@@ -90,7 +90,7 @@ Then create the link from step 3 above. To upgrade, quit the app, delete the old
    ```sh
    mkdir -p ~/vaults
    nanokey config --vault-dir ~/vaults
-   nanokey set -p webapp -e dev API_TOKEN
+   nanokey set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN
    nanokey run -p webapp -e dev --reason 'integration tests' -- pnpm test:integration
    ```
 
@@ -99,7 +99,7 @@ Then create the link from step 3 above. To upgrade, quit the app, delete the old
 To put a secret into a web page or any other app without opening a terminal:
 
 1. With the cursor in the input field, press `⌥⌘K` or choose 「快速填密…」 (quick fill) in the menu bar.
-2. An empty search field lists the 5 most recently used secrets. Type a variable or project name, such as `webapp token`, to search all vaults.
+2. An empty search field lists the 5 most recently used secrets. Type a name, variable, description or project, such as `webapp token`, to search all vaults.
 3. Select with `↑` `↓`, press `↵` to fill, `⌥↵` to copy only, or `Esc` to close. Every fill needs Touch ID, except for `config` variables.
 
 Filling in automatically requires allowing NanoKey under **System Settings → Privacy & Security → Accessibility**, and again after each upgrade, because releases carry no developer signature. Without it, the secret is copied for you to paste with `⌘V`, and cleared after 30 seconds. The panel searches every vault directory and, when there are several, shows which one each entry is from.
@@ -156,7 +156,7 @@ nanokey init --key work --vault-dir ~/work-secrets
 # Or import an existing recovery code
 nanokey import --key work --vault-dir ~/work-secrets
 
-nanokey set -v work -p api -e dev API_TOKEN
+nanokey set -v work -p api -e dev --name 'API token' API_TOKEN
 nanokey run -v work -p api -e dev -- pnpm dev
 nanokey list --all                 # default:webapp/dev.yaml, work:api/dev.yaml …
 nanokey recipient --key work       # the public key
@@ -186,7 +186,7 @@ NanoKey manages this project's secrets in the vaults `-p webapp -e <dev|staging|
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
 - Exit code 1 with stderr starting with `nanokey: ` means denied, timed out or failed: stop, tell the user why, do not retry.
-- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
+- Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | nanokey set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN`. A new secret needs a `--name` that a person understands. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
 
 ### 4. Marking what must not leak
@@ -213,17 +213,48 @@ nanokey risk -p webapp -e dev                          # every variable's level 
 nanokey risk --file shared/billing.yaml asset          # the whole file
 nanokey risk -p webapp -e dev STRIPE_API_KEY asset     # one variable, which beats the file's setting
 nanokey risk -p webapp -e dev STRIPE_API_KEY default   # remove that setting
-nanokey set -p webapp -e dev --risk asset STRIPE_API_KEY
-printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config API_BASE_URL
+nanokey set -p webapp -e dev --risk asset --name 'Payment key' STRIPE_API_KEY
+printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config --name 'API address' API_BASE_URL
 ```
 
 - Going from `asset` to `standard`, or from encrypted to `config`, needs a one-time approval with Touch ID. Going from `standard` to `asset` does not. Going from `config` to an encrypted level writes to the vault and needs a write approval.
 - `config` and encrypted variables can share a vault. `run` injects both and asks only for the encrypted ones. If a name exists in both places, NanoKey stops.
-- Settings live in `.nanokey.json` in the vault directory. Commit it with the vaults: it holds paths, variable names, levels and the plain values of `config` variables. If it is damaged, NanoKey stops instead of falling back to `standard`.
-- Set the level again after renaming or moving a vault file.
+- Settings live in `.nanokey.json` in the vault directory. Commit it with the vaults: it holds paths, variable names, levels, names, descriptions and the plain values of `config` variables. If it is damaged, NanoKey stops instead of falling back to `standard`.
+- Set the level, name and description again after renaming or moving a vault file.
 - Files outside every bound vault directory cannot have settings. Their level follows from the last directory name and the file name.
 
-### 5. Choosing a scope
+### 5. Giving every secret a readable name
+
+The approval window and quick fill show a name and a description before the variable, so that nobody has to guess which `API_TOKEN` it is.
+
+```sh
+nanokey set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN
+nanokey meta -p webapp -e dev API_TOKEN                        # show both and where they come from
+nanokey meta -p webapp -e dev API_TOKEN --name 'New name'      # change; --desc or --clear-desc for the description
+nanokey keys -p webapp -e dev --desc                           # variable, name and description, separated by tabs
+```
+
+- **A name is required** when `set` creates a variable or changes an older one without a name; without `--name` it fails. A variable that has a name keeps it when its value changes. The description is optional. Reading never depends on a name: older variables without one are marked 「未填名称」 (no name).
+- Names have up to 60 characters and descriptions up to 200, on one line. Both are **plain text** synced through Git, so never put a secret into them.
+- They are stored under `meta` in `.nanokey.json`. `nanokey meta` never prompts, leaves the vault file alone and keeps existing grants:
+
+  ```json
+  { "version": 1, "meta": { "webapp/dev.yaml": { "API_TOKEN": { "name": "Test API token", "description": "read-only" } } } }
+  ```
+
+- Whichever of the two is missing is taken from the plain comments right above the variable in a YAML or `.env` file, with no blank line in between:
+
+  ```yaml
+  # Name: Test API token
+  # Purpose: read-only
+  API_TOKEN: ENC[…]
+  ```
+
+  The labels are `Name`, `名称` or `名字`, and `Purpose`, `Description`, `用途`, `描述` or `说明`. By default SOPS encrypts comments, and those cannot be read; rules such as `--encrypted-regex` keep them plain. For files that NanoKey creates, use `--name` and `--desc`.
+- A file outside every bound vault directory has no place for a name: `set` still asks for `--name` and shows it in the approval window, but does not save it.
+- Upgrade every device to v0.7.0 first: earlier versions stop reading and writing a vault directory whose settings contain `meta`.
+
+### 6. Choosing a scope
 
 | Scope | Good for | Lasts | Who can use the approved variables |
 | --- | --- | --- | --- |
@@ -240,7 +271,7 @@ printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk conf
 - To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（清内存）」), or run `nanokey lock`.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
-### 6. More devices and other platforms
+### 7. More devices and other platforms
 
 **A second Mac**: install NanoKey, import the recovery code, clone the private repository and run `nanokey config --vault-dir`. Import further keys with `nanokey import --key <name> --vault-dir <dir>`.
 
@@ -265,9 +296,10 @@ unset SOPS_AGE_KEY
 nanokey status                                  # state, master keys, vault directories, active grants
 nanokey list                                    # or -v <directory>, or --all
 nanokey recipient                               # public key; or --key <key>, or -v <directory>
-nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]
+nanokey keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]; --desc adds names
+nanokey meta -p webapp -e dev API_TOKEN         # show name and description; add --name, --desc or --clear-desc to change them
 nanokey risk -p webapp -e dev                   # show levels; add [variable] and config, standard, asset or default to change them
-nanokey set -p webapp -e dev API_TOKEN          # hidden prompt, or read from a pipe
+nanokey set -p webapp -e dev --name 'Test API token' API_TOKEN   # hidden prompt, or read from a pipe
 nanokey run -p webapp -e dev -- <command>       # inject and run
 nanokey revoke --all                            # or --id <grant>
 nanokey log                                     # calls logged on this Mac; or --limit <n>, --json
@@ -278,7 +310,7 @@ nanokey init --key work --vault-dir ~/work-secrets             # or import
 nanokey config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
 
-- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set` and `run`. Without it, the one around the working directory is used, or else the default one. With more than one vault directory or master key, `set` does not fall back and needs `-v` or an explicit `--file` path.
+- **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set`, `meta`, `risk` and `run`. Without it, the one around the working directory is used, or else the default one. With more than one vault directory or master key, `set` and changes with `meta` or `risk` do not fall back and need `-v` or an explicit `--file` path.
 - **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
 - **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
 - **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
@@ -301,6 +333,7 @@ NanoKey keeps plaintext secrets off the disk and out of command-line arguments a
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `NanoKey.app` and obtain secrets, or replace `keystore.json`, `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **Direct changes to levels.** `.nanokey.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `nanokey` asks. Look at this file before merging someone else's changes.
+- **Changed names and descriptions.** `meta` in `.nanokey.json` and the comments in a vault are unsigned repository content, and SOPS does not authenticate comments. Any program of the same user, or a `git pull`, can make them misleading. The approval window therefore always shows the variable and the file as well; check those too.
 - **Reading `config` variables.** They are plain text. Any program of the same user can read and change `.nanokey.json` directly, without a prompt and without a trace in the log.
 - **Changes to the call log.** It helps you look back and is not tamper-proof: programs of the same user can change or delete it, and decrypting with `sops` directly is not logged.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.

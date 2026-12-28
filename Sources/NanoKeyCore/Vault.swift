@@ -10,6 +10,15 @@ public struct Vault: Sendable {
     public var configs: [String: String] { levels.configs }
     public var keys: [String] { (file?.keys ?? []) + configs.keys.sorted() }
 
+    /// What to call a variable, from `.nanokey.json` or the comments in the file.
+    public func meta(of key: String) -> KeyMeta { levels.meta(of: key, in: file) }
+
+    /// Every variable that is written needs a name, given now or earlier.
+    public func requireName(of key: String, with change: MetaChange) throws {
+        guard change.given.name == nil, meta(of: key).name == nil else { return }
+        throw NanoKeyError("「\(DisplayText.plain(key))」还没有名称，请用 --name '<可读名称>' 填写，让人一眼看懂它是什么")
+    }
+
     /// - Parameter isNew: whether it may turn out to hold nothing yet.
     public init(path requested: String, config: NanoKeyConfig, isNew: Bool = false) throws {
         if RiskPolicy.exists(requested) {
@@ -43,13 +52,24 @@ public struct Vault: Sendable {
 
     /// Encrypts a `config` variable into the file that does not exist yet, under the level in `change`. As for any new
     /// vault, the public key is enough.
-    public func encryptIntoNewFile(_ value: String, _ change: RiskChange, recipient: String, sops: SopsAdapter) throws {
+    public func encryptIntoNewFile(
+        _ value: String, _ change: RiskChange, meta: MetaChange = MetaChange(), recipient: String, sops: SopsAdapter
+    ) throws {
         guard let key = change.key else { return }
         try SopsAdapter.validate(key: key, value: value)
         try Self.withDirectory(for: path) {
-            try levels.moveFromConfig(change) {
+            try levels.moveFromConfig(change, meta: meta) {
                 try sops.createVault(at: path, key: key, value: value, recipient: recipient)
             } undo: { unlink(path) }
+        }
+    }
+
+    /// Creates the file with its first variable.
+    public func create(_ key: String, _ value: String, meta: MetaChange, recipient: String, sops: SopsAdapter) throws {
+        try Self.withDirectory(for: path) {
+            let store = { try sops.createVault(at: path, key: key, value: value, recipient: recipient) }
+            guard levels.isConfigurable, !meta.isEmpty else { return try store() }
+            try levels.saveMeta(meta, of: key, after: store) { unlink(path) }
         }
     }
 

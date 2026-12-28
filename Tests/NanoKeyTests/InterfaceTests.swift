@@ -37,9 +37,9 @@ final class InterfaceTests: XCTestCase {
             tier: "prod", scope: .host, reason: "发布新版本", command: ["/opt/homebrew/bin/pnpm", "run", "deploy"], target: pnpm
         )
         let collapsed = size(ApprovalView(request: dev) { _ in })
-        XCTAssertEqual(collapsed.width, 470)
-        XCTAssertLessThan(collapsed.height, 470)
-        XCTAssertLessThan(size(ApprovalView(request: prod) { _ in }).height, 490)
+        XCTAssertEqual(collapsed.width, 520)
+        XCTAssertLessThan(collapsed.height, 550)
+        XCTAssertLessThan(size(ApprovalView(request: prod) { _ in }).height, 570)
         XCTAssertEqual(size(ApprovalView(request: dev, scope: .host) { _ in }), collapsed, "choosing a scope must not move the buttons")
         let expanded = size(ApprovalView(request: dev, showsDetails: true) { _ in })
         XCTAssertGreaterThan(expanded.height, collapsed.height + 150)
@@ -111,7 +111,7 @@ final class InterfaceTests: XCTestCase {
             hints: RequestHints(reason: long), home: "/Users/demo"
         )
         let size = self.size(ApprovalView(request: request, showsDetails: false) { _ in })
-        XCTAssertEqual(size.width, 470)
+        XCTAssertEqual(size.width, 520)
         XCTAssertLessThan(size.height, 850)
     }
 }

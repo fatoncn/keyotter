@@ -18,6 +18,37 @@ public enum SopsKeyParser {
     struct Entry: Equatable {
         let name: String
         let isEncrypted: Bool
+        /// From the plain comments right above it.
+        var meta = KeyMeta()
+        /// Where those are, as indices of `lines`.
+        var metaLines: [Int] = []
+    }
+
+    /// The comment lines since the last line of any other kind, i.e. those that belong to the next variable.
+    private struct CommentBlock {
+        private var name: String?
+        private var description: String?
+        private var lines: [Int] = []
+        private static let names: Set<String> = ["名称", "名字", "name"]
+        private static let descriptions: Set<String> = ["用途", "描述", "说明", "purpose", "description"]
+
+        /// Takes a line that starts with `#`. Only `# <label>: <text>` with a known label counts, and the last of several wins:
+        /// an earlier one was left behind by a variable that is gone.
+        mutating func add(_ line: String, at index: Int) {
+            // Encrypted by sops.
+            guard !line.hasPrefix("#ENC["), let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return }
+            let label = line[..<colon].dropFirst().trimmingCharacters(in: .whitespaces).lowercased()
+            let text = String(line[line.index(after: colon)...])
+            if Self.names.contains(label) { name = text } else if Self.descriptions.contains(label) { description = text } else { return }
+            lines.append(index)
+        }
+
+        mutating func clear() { self = CommentBlock() }
+
+        mutating func take(for name: String, isEncrypted: Bool) -> Entry {
+            defer { clear() }
+            return Entry(name: name, isEncrypted: isEncrypted, meta: KeyMeta(comment: (self.name, description)), metaLines: lines)
+        }
     }
 
     struct Contents {
@@ -44,6 +75,15 @@ public enum SopsKeyParser {
         return contents
     }
 
+    /// `data` without the comments that describe `key`. sops leaves comments behind when it deletes a variable, and they
+    /// would then seem to describe the next one.
+    static func removingMeta(of key: String, from data: Data, format: VaultFormat) throws -> Data {
+        let dropped = Set(try contents(of: data, format: format).entries.first { $0.name == key }?.metaLines ?? [])
+        guard !dropped.isEmpty else { return data }
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+        return Data(lines.enumerated().filter { !dropped.contains($0.offset) }.map(\.element).joined(separator: [0x0A]))
+    }
+
     private static let duplicateMetadata = NanoKeyError("sops 元数据里有重复的字段，已拒绝")
 
     private static func text(_ data: Data) throws -> String {
@@ -54,7 +94,7 @@ public enum SopsKeyParser {
     /// Splits at LF only, as sops does. Swift counts U+2028, VT and others as line breaks too, so a plain-text
     /// value could otherwise forge a line of metadata.
     private static func lines(_ text: String) -> [String] {
-        text.utf8.split(separator: 0x0A).map { String(Substring($0.last == 0x0D ? $0.dropLast() : $0)) }
+        text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false).map { String(Substring($0.last == 0x0D ? $0.dropLast() : $0)) }
     }
 
     private static func isEncrypted(_ value: String) -> Bool {
@@ -129,15 +169,24 @@ public enum SopsKeyParser {
     private static func dotenv(_ text: String) throws -> Contents {
         var contents = Contents()
         var metadata: [(name: String, value: String)] = []
-        for line in lines(text) where line.utf8.first != UInt8(ascii: "#") {
-            if line.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 }) { continue }
+        var comments = CommentBlock()
+        for (index, line) in lines(text).enumerated() {
+            if line.utf8.first == UInt8(ascii: "#") {
+                comments.add(line, at: index)
+                continue
+            }
+            if line.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 }) {
+                comments.clear()
+                continue
+            }
             guard let separator = line.utf8.firstIndex(of: UInt8(ascii: "=")) else { throw NanoKeyError("保险库里有无法识别的行") }
             let name = String(line[..<separator])
             let value = String(line[line.utf8.index(after: separator)...])
             if name.utf8.starts(with: "sops_".utf8) {
                 metadata.append((name.trimmingCharacters(in: .whitespaces), value.trimmingCharacters(in: .whitespaces)))
+                comments.clear()
             } else {
-                contents.entries.append(Entry(name: name, isEncrypted: isEncrypted(value)))
+                contents.entries.append(comments.take(for: name, isEncrypted: isEncrypted(value)))
             }
         }
         contents.hasMetadata = !metadata.isEmpty
@@ -170,8 +219,15 @@ public enum SopsKeyParser {
         var openKey: String?  // a key without an inline value: whatever is indented below it is nested
         var isLaterDocument = false
         var sawSops = false
+        var comments = CommentBlock()
         var rest = lines(text)[...]
-        while let line = rest.popFirst() {
+        while let index = rest.indices.first, let line = rest.popFirst() {
+            if line.utf8.first == UInt8(ascii: "#") {
+                comments.add(line, at: index)
+                continue
+            }
+            // Anything else ends the block, whatever it turns out to be.
+            defer { comments.clear() }
             let content = line.trimmingCharacters(in: .whitespaces)
             if content.isEmpty || content.hasPrefix("#") || line == "..." { continue }
             if line == "---" {
@@ -197,7 +253,7 @@ public enum SopsKeyParser {
                 continue
             }
             if value.hasPrefix("{") || value.hasPrefix("[") { throw nested(name) }
-            contents.entries.append(Entry(name: name, isEncrypted: isEncrypted(value)))
+            contents.entries.append(comments.take(for: name, isEncrypted: isEncrypted(value)))
             try skipContinuation(of: value, column: 0, in: &rest)
         }
         contents.recipients = try recipients(in: metadata)

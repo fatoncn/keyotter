@@ -37,8 +37,8 @@ public struct RiskChange: Codable, Equatable, Sendable {
     }
 }
 
-/// `.nanokey.json` at the top of a vault directory: the levels that differ from the default, and the
-/// variables of level `config` with their values. Holds no secrets and is meant to be committed with the vaults.
+/// `.nanokey.json` at the top of a vault directory: the levels that differ from the default, the variables of level
+/// `config` with their values, and what people call each variable. Holds no secrets and is meant to be committed with the vaults.
 struct RiskPolicy: Codable, Equatable, Sendable {
     static let fileName = ".nanokey.json"
     static let maximumSize = 1 << 20
@@ -49,8 +49,10 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     var keys: [String: [String: RiskLevel]] = [:]
     /// Values in plain text. Being in here is what makes a variable `config`; `files` and `keys` never say so.
     var configs: [String: [String: String]] = [:]
+    /// Names and descriptions, never empty ones.
+    private(set) var meta: [String: [String: KeyMeta]] = [:]
 
-    private enum CodingKeys: String, CodingKey, CaseIterable { case version, files, keys, configs }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case version, files, keys, configs, meta }
 
     init() {}
 
@@ -60,6 +62,8 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         files = try values.decodeIfPresent([String: RiskLevel].self, forKey: .files) ?? [:]
         keys = try values.decodeIfPresent([String: [String: RiskLevel]].self, forKey: .keys) ?? [:]
         configs = try values.decodeIfPresent([String: [String: String]].self, forKey: .configs) ?? [:]
+        meta = try (values.decodeIfPresent([String: [String: KeyMeta]].self, forKey: .meta) ?? [:])
+            .mapValues { $0.filter { !$0.value.isEmpty } }.filter { !$0.value.isEmpty }
         guard !files.values.contains(.config), !keys.values.contains(where: { $0.values.contains(.config) }) else {
             throw NanoKeyError("配置只能写在 configs 里")
         }
@@ -77,6 +81,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         if !files.isEmpty { try values.encode(files, forKey: .files) }
         if !keys.isEmpty { try values.encode(keys, forKey: .keys) }
         if !configs.isEmpty { try values.encode(configs, forKey: .configs) }
+        if !meta.isEmpty { try values.encode(meta, forKey: .meta) }
     }
 
     /// For the levels of encrypted variables, so a variable that was `config` no longer is.
@@ -93,6 +98,18 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         guard value != nil else { return }
         keys[file]?[key] = nil
         if keys[file]?.isEmpty == true { keys[file] = nil }
+    }
+
+    mutating func setMeta(_ value: KeyMeta, for key: String, in file: String) {
+        meta[file, default: [:]][key] = value.isEmpty ? nil : value
+        if meta[file]?.isEmpty == true { meta[file] = nil }
+    }
+
+    /// Forgets variables of `file` that are neither encrypted in it, as `keys` are, nor `config`.
+    mutating func pruneMeta(of file: String, keeping keys: [String]) {
+        guard let known = meta[file] else { return }
+        let left = known.filter { keys.contains($0.key) || configs[file]?[$0.key] != nil }
+        meta[file] = left.isEmpty ? nil : left
     }
 
     func configVaults(missingIn directory: String) -> [String] {
@@ -129,7 +146,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
 
     /// A path in another spelling, e.g. typed by hand in the wrong case, would never match and its setting would be lost.
     private func validatePaths(in directory: String) throws {
-        for path in Set(files.keys).union(keys.keys).union(configs.keys) {
+        for path in Set(files.keys).union(keys.keys).union(configs.keys).union(meta.keys) {
             let isRelative = !path.isEmpty && !path.split(separator: "/", omittingEmptySubsequences: false).contains { ["", ".", ".."].contains($0) }
             guard isRelative, canonicalPath(directory + "/" + path).map({ $0 == directory + "/" + path }) ?? true else {
                 throw NanoKeyError("路径与磁盘上的写法不一致：\(DisplayText.plain(path))")
@@ -230,6 +247,14 @@ public struct FileRisk: Sendable {
     /// The values of the variables of level `config`.
     public var configs: [String: String] { policy.configs[path] ?? [:] }
 
+    /// What to call a variable. Each field comes from `.nanokey.json`, or else from the comments of the vault.
+    public func meta(of key: String, in file: VaultFile?) -> KeyMeta {
+        (policy.meta[path]?[key] ?? KeyMeta()).filled(from: file?.comments[key])
+    }
+
+    /// The part of `meta(of:in:)` that `.nanokey.json` holds.
+    public func savedMeta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
+
     /// The level that `change` leads to.
     public func level(after change: RiskChange) -> RiskLevel {
         guard change.level != .config else { return .config }
@@ -248,15 +273,15 @@ public struct FileRisk: Sendable {
 
     /// On a case-insensitive volume, `Web/dev.yaml` and `web/dev.yaml` would become one file later on.
     func requireUsualSpelling() throws {
-        let known = Set(policy.configs.keys).union(policy.files.keys).union(policy.keys.keys)
+        let known = Set(policy.configs.keys).union(policy.files.keys).union(policy.keys.keys).union(policy.meta.keys)
         if let other = known.first(where: { $0 != path && $0.lowercased() == path.lowercased() }) {
             throw NanoKeyError("已经有只差大小写的保险库 \(DisplayText.plain(other))，请使用同一种写法")
         }
     }
 
-    public func requireConfigurable() throws {
+    public func requireConfigurable(_ what: String = "危险等级") throws {
         guard isConfigurable else {
-            throw NanoKeyError("危险等级只能用于已绑定密钥库里的文件，请先绑定它所在的目录（nanokey config --vault-dir 或 --bind-vault）：\(DisplayText.plain(path))")
+            throw NanoKeyError("\(what)只能用于已绑定密钥库里的文件，请先绑定它所在的目录（nanokey config --vault-dir 或 --bind-vault）：\(DisplayText.plain(path))")
         }
     }
 
@@ -284,6 +309,40 @@ public struct FileRisk: Sendable {
                 guard let approved, Set(lowered).isSubset(of: approved) else { throw Self.changed }
             }
             policy.apply(change, to: path)
+            policy.pruneMeta(of: path, keeping: keys)
+        }
+    }
+
+    // MARK: Names
+
+    /// Saves what to call a variable, once `store` has written its value. When that fails, nothing is saved; when saving
+    /// fails, `undo` takes the value back.
+    public func saveMeta(_ change: MetaChange, of key: String, after store: () throws -> Void = {}, undo: () -> Void = {}) throws {
+        try requireConfigurable("名称和描述")
+        try update(after: { _ in try store() }, undo: undo) { policy in
+            let keys = try encryptedKeys()
+            guard keys.contains(key) || policy.configs[path]?[key] != nil else { throw Self.changed }
+            set(change, of: key, in: &policy)
+            policy.pruneMeta(of: path, keeping: keys)
+        }
+    }
+
+    private func set(_ change: MetaChange, of key: String, in policy: inout RiskPolicy) {
+        policy.setMeta(change.applied(to: policy.meta[path]?[key] ?? KeyMeta()), for: key, in: path)
+    }
+
+    /// Runs `store` while the settings are locked and known to be readable, then changes them.
+    private func update(after store: (RiskPolicy) throws -> Void, undo: () -> Void, _ change: (inout RiskPolicy) throws -> Void) throws {
+        var isStored = false
+        do {
+            try RiskPolicy.update(in: directory) { policy in
+                try store(policy)
+                isStored = true
+                try change(&policy)
+            }
+        } catch {
+            if isStored { undo() }
+            throw error
         }
     }
 
@@ -298,35 +357,41 @@ public struct FileRisk: Sendable {
 
     /// Stores a variable that is `config` already, or new.
     /// - Parameter log: puts the write on record once it is sure to be allowed. When that fails, nothing is stored.
-    public func saveConfig(_ key: String, _ value: String, log: () throws -> Void) throws {
+    public func saveConfig(_ key: String, _ value: String, meta: MetaChange = MetaChange(), log: () throws -> Void) throws {
         try requireConfigurable()
         try RiskPolicy.update(in: directory, { policy in
-            guard try !encryptedKeys().contains(key) else { throw Self.changed }
+            let keys = try encryptedKeys()
+            guard !keys.contains(key) else { throw Self.changed }
             policy.setConfig(value, for: key, in: path)
+            set(meta, of: key, in: &policy)
+            policy.pruneMeta(of: path, keeping: keys)
         }, prepare: log)
     }
 
     /// Turns an encrypted variable into `config`. When `remove` cannot take it out of the vault, nothing has changed.
-    func moveToConfig(_ key: String, _ value: String, remove: () throws -> Void) throws {
+    /// - Parameter comment: what the vault's comments say about it, which `remove` takes away.
+    func moveToConfig(_ key: String, _ value: String, meta: MetaChange = MetaChange(), comment: KeyMeta?, remove: () throws -> Void) throws {
         try requireConfigurable()
-        try RiskPolicy.update(in: directory, { $0.setConfig(value, for: key, in: path) }, finish: remove)
+        try RiskPolicy.update(in: directory, { policy in
+            let keys = try encryptedKeys()
+            policy.setConfig(value, for: key, in: path)
+            policy.setMeta((policy.meta[path]?[key] ?? KeyMeta()).filled(from: comment), for: key, in: path)
+            set(meta, of: key, in: &policy)
+            policy.pruneMeta(of: path, keeping: keys)
+        }, finish: remove)
     }
 
     /// Gives a `config` variable the level in `change`. Its plain value goes only after `encrypt` has stored it;
     /// `undo` takes that back when the settings cannot be saved.
-    func moveFromConfig(_ change: RiskChange, encrypt: () throws -> Void, undo: () -> Void) throws {
+    func moveFromConfig(_ change: RiskChange, meta: MetaChange = MetaChange(), encrypt: () throws -> Void, undo: () -> Void) throws {
         guard let key = change.key, change.level != .config else { throw Self.changed }
-        var isEncrypted = false
-        do {
-            try RiskPolicy.update(in: directory) { policy in
-                guard policy.configs[path]?[key] == configs[key] else { throw Self.changed }
-                try encrypt()
-                isEncrypted = true
-                policy.apply(change, to: path)
-            }
-        } catch {
-            if isEncrypted { undo() }
-            throw error
+        try update(after: { policy in
+            guard policy.configs[path]?[key] == configs[key] else { throw Self.changed }
+            try encrypt()
+        }, undo: undo) { policy in
+            policy.apply(change, to: path)
+            set(meta, of: key, in: &policy)
+            policy.pruneMeta(of: path, keeping: try encryptedKeys())
         }
     }
 }

@@ -34,9 +34,11 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
     private func show(_ request: ApprovalRequest) {
         willShow()
         requestID = request.id
-        let view = ApprovalView(request: request) { [queue] in queue.decide(request.id, $0) }
+        let style: NSWindow.StyleMask = [.titled, .closable, .utilityWindow]
+        let titleBar = NSPanel.frameRect(forContentRect: .zero, styleMask: style).height
+        let view = ApprovalView(request: request, maximumHeight: Self.screen.height - titleBar) { [queue] in queue.decide(request.id, $0) }
         let panel = NSPanel(contentViewController: NSHostingController(rootView: view))
-        panel.styleMask = [.titled, .closable, .utilityWindow]
+        panel.styleMask = style
         panel.title = "NanoKey"
         panel.level = .modalPanel
         panel.hidesOnDeactivate = false
@@ -47,6 +49,20 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
         panel.center()
         self.panel = panel
         present(panel)
+    }
+
+    private static var screen: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720) }
+
+    /// Opening the details makes the window grow, which must not push the buttons off the screen.
+    func windowDidResize(_ notification: Notification) {
+        guard let panel else { return }
+        let origin = Self.origin(of: panel.frame, on: panel.screen?.visibleFrame ?? Self.screen)
+        if origin != panel.frame.origin { panel.setFrameOrigin(origin) }
+    }
+
+    /// Where a window has to be so that all of it shows. The bottom, with the buttons, matters most.
+    static func origin(of frame: NSRect, on screen: NSRect) -> NSPoint {
+        NSPoint(x: frame.minX, y: max(screen.minY, min(frame.minY, screen.maxY - frame.height)))
     }
 
     private func dismiss() {
@@ -62,14 +78,16 @@ final class ApprovalWindow: NSObject, NSWindowDelegate {
     }
 }
 
-/// The first screen answers who, what and where in a few words. Everything it shortens is in the details,
+/// The first screen answers who, what and where, and lists every variable. Everything it shortens is in the details,
 /// which open by themselves when something about the request is out of the ordinary.
 struct ApprovalView: View {
-    private static let visibleVaults = 3
-    private static let visibleKeys = 6
+    static let width: CGFloat = 520
+    /// Longer lists scroll.
+    private static let listHeight: CGFloat = 290
 
     let request: ApprovalRequest
     let decide: (ApprovalDecision) -> Void
+    private let maximumHeight: CGFloat
     private let summary: ApprovalSummary
     @State private var scope: GrantScope
     @State private var duration: GrantDuration
@@ -78,20 +96,26 @@ struct ApprovalView: View {
 
     init(
         request: ApprovalRequest, scope: GrantScope? = nil, duration: GrantDuration? = nil, showsDetails: Bool? = nil,
+        maximumHeight: CGFloat = .infinity,
         decide: @escaping (ApprovalDecision) -> Void
     ) {
         self.request = request
         self.decide = decide
+        self.maximumHeight = maximumHeight
         summary = ApprovalSummary(request)
         _scope = State(initialValue: scope ?? request.initialScope)
         _duration = State(initialValue: duration ?? request.grantDuration)
-        let isUnusual = summary.hasUnusualProgram || request.vaults.count > Self.visibleVaults
-        _showsDetails = State(initialValue: showsDetails ?? isUnusual)
+        _showsDetails = State(initialValue: showsDetails ?? summary.hasUnusualProgram)
     }
 
     var body: some View {
+        CappedHeight(maximum: maximumHeight) { content }.frame(width: Self.width)
+    }
+
+    /// When the screen is too low for all of it, only the two scrolling parts shrink.
+    private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
-            header
+            header.fixedSize(horizontal: false, vertical: true)
             card
             details
             VStack(alignment: .leading, spacing: 8) {
@@ -100,6 +124,7 @@ struct ApprovalView: View {
                 note
                 if let warning = summary.warning { Text(warning).font(.caption.bold()).foregroundStyle(.red) }
             }
+            .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("拒绝", role: .cancel) { choose(.deny) }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -114,11 +139,10 @@ struct ApprovalView: View {
                 .buttonStyle(.plain)
             }
             .controlSize(.large)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .disabled(decided)
         .padding(20)
-        .frame(width: 470)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: First screen
@@ -140,12 +164,12 @@ struct ApprovalView: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
             row("密钥") {
-                ForEach(Array(request.vaults.prefix(Self.visibleVaults).enumerated()), id: \.offset) { vault($1) }
-                if request.vaults.count > Self.visibleVaults {
-                    Text("另有 \(request.vaults.count - Self.visibleVaults) 个保险库，见下方详情").font(.caption).foregroundStyle(.orange)
-                }
+                Text(verbatim: summary.overview).font(.callout.bold())
+                if let note = summary.overlapNote { Text(note).font(.caption).foregroundStyle(.orange) }
                 Text(verbatim: summary.keySource).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
+            Divider()
+            variables
             Divider()
             row("执行") {
                 Text(verbatim: summary.command).font(.system(.callout, design: .monospaced)).lineLimit(2)
@@ -167,26 +191,89 @@ struct ApprovalView: View {
             VStack(alignment: .leading, spacing: 7, content: content).frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 11)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    @ViewBuilder private func vault(_ vault: VaultSummary) -> some View {
+    // MARK: Variables
+
+    /// All of them: nobody can agree to what is only counted.
+    @ViewBuilder private var variables: some View {
+        let rows = request.vaults.enumerated().flatMap { index, vault in
+            [Row(vault: index, key: nil)] + vault.keys.indices.map { Row(vault: index, key: $0) }
+        }
+        ScrollView {
+            // Laying out thousands of rows at once would take seconds, but only the plain stack knows its height.
+            if rows.count > 100 {
+                LazyVStack(alignment: .leading, spacing: 9) { ForEach(rows, id: \.self, content: row) }.padding(.vertical, 11)
+            } else {
+                VStack(alignment: .leading, spacing: 9) { ForEach(rows, id: \.self, content: row) }.padding(.vertical, 11)
+            }
+        }
+        .overlayScrollers()
+        .frame(idealHeight: rows.count > 100 ? Self.listHeight : nil, maxHeight: Self.listHeight)
+    }
+
+    /// The heading of a vault, or one of its variables.
+    private struct Row: Hashable {
+        let vault: Int
+        let key: Int?
+    }
+
+    @ViewBuilder private func row(_ row: Row) -> some View {
+        let vault = request.vaults[row.vault]
+        if let key = row.key { variable(vault.keys[key], in: vault) } else { heading(vault).padding(.top, row.vault > 0 ? 8 : 0) }
+    }
+
+    private func heading(_ vault: VaultSummary) -> some View {
         let label = summary.label(for: vault)
-        HStack(spacing: 6) {
+        return HStack(spacing: 6) {
             Text(verbatim: label.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
             if label.isExternal { CapsuleLabel(title: "外部文件", text: .orange, fill: .orange.opacity(0.12)) }
-        }
-        FlowLayout(spacing: 6) {
-            ForEach(Array(vault.keys.prefix(Self.visibleKeys).enumerated()), id: \.offset) { chip(DisplayText.plain($1)) }
-            if vault.keys.count > Self.visibleKeys { chip("+\(vault.keys.count - Self.visibleKeys) 项") }
+            Spacer(minLength: 8)
+            Text("\(vault.keys.count) 个变量").font(.caption).foregroundStyle(.secondary).fixedSize()
         }
     }
 
-    private func chip(_ text: String) -> some View {
-        Text(verbatim: text).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            // With several vaults, long names share a line so that the window stays on the screen.
-            .frame(maxWidth: request.vaults.count > 1 ? 172 : nil)
-            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 5))
+    private func variable(_ key: String, in vault: VaultSummary) -> some View {
+        let meta = vault.meta[key]
+        let (name, description) = (meta?.name.map(DisplayText.plain), meta?.description.map(DisplayText.plain))
+        let code = Text(verbatim: DisplayText.plain(key))
+        let badge = vault.assetKeys.contains(key) ? CapsuleLabel(title: "资产类", text: .white, fill: .red) : nil
+        return VStack(alignment: .leading, spacing: 2) {
+            if let name {
+                // Side by side if both fit, else below each other: neither is ever cut.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: name).font(.callout.weight(.medium)).lineLimit(1)
+                        badge
+                        Spacer(minLength: 12)
+                        code.font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(verbatim: name).font(.callout.weight(.medium))
+                            badge
+                        }
+                        code.font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    code.font(.callout.monospaced())
+                    badge
+                    Spacer(minLength: 12)
+                    Text("未填名称").font(.caption).foregroundStyle(.tertiary).fixedSize()
+                }
+            }
+            if let description {
+                Text(verbatim: description).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(description)
+            } else if name == nil {
+                Text("未填写说明").font(.caption).foregroundStyle(.tertiary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: Scope and duration
@@ -242,7 +329,9 @@ struct ApprovalView: View {
             ScrollView {
                 ApprovalDetails(request: request).frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }
-            .frame(maxHeight: 200)
+            .overlayScrollers()
+            // Leaves most of a low screen to the variables, which take whatever is left.
+            .frame(maxHeight: min(200, maximumHeight * 0.18))
             .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: 8))
             .padding(.top, 8)
         } label: {
@@ -263,6 +352,10 @@ struct ApprovalDetails: View {
                 ForEach(Array(request.vaults.enumerated()), id: \.offset) { _, vault in
                     code(DisplayText.plain(vault.path))
                     code(vault.keys.map(DisplayText.plain).joined(separator: ", "))
+                    // The list on the first screen cuts long descriptions.
+                    ForEach(vault.keys.filter { vault.meta[$0]?.description != nil }, id: \.self) { key in
+                        code("\(DisplayText.plain(key))：\(DisplayText.plain(vault.meta[key]?.description ?? ""))")
+                    }
                 }
             }
             section("主密钥") {
@@ -379,38 +472,63 @@ struct CapsuleLabel: View {
     }
 }
 
-/// Lays out views left to right and wraps like text.
-struct FlowLayout: Layout {
-    let spacing: CGFloat
+/// As high as its content would like to be, up to a limit. `frame(maxHeight:)` would take all of the limit when offered it.
+struct CappedHeight: Layout {
+    let maximum: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(subviews, width: proposal.width ?? .infinity).size
+        let size = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return size.height <= maximum ? size : subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: maximum))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (view, frame) in zip(subviews, arrange(subviews, width: bounds.width).frames) {
-            view.place(
-                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size)
-            )
+        subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+extension View {
+    /// The other style, which a mouse or a system setting asks for, draws a white track that stands out in dark mode.
+    func overlayScrollers() -> some View { background(OverlayScrollers()) }
+}
+
+private struct OverlayScrollers: NSViewRepresentable {
+    final class Finder: NSView {
+        private var observer: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            // AppKit goes back to the system's style whenever that changes.
+            observer = observer ?? NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                DispatchQueue.main.async { self?.apply() }
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            apply()
+        }
+
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+        /// The scroll view lies next to this one, in front of it.
+        func apply() {
+            var ancestor = superview
+            while let view = ancestor {
+                let found = Self.scrollViews(in: view)
+                if !found.isEmpty { return found.forEach { $0.scrollerStyle = .overlay } }
+                ancestor = view.superview
+            }
+        }
+
+        private static func scrollViews(in view: NSView) -> [NSScrollView] {
+            if let view = view as? NSScrollView { return [view] }
+            return view.subviews.flatMap(scrollViews)
         }
     }
 
-    private func arrange(_ subviews: Subviews, width: CGFloat) -> (frames: [CGRect], size: CGSize) {
-        var frames: [CGRect] = []
-        var (x, y, lineHeight, usedWidth) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
-        for view in subviews {
-            var size = view.sizeThatFits(.unspecified)
-            if size.width > width { size = view.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
-            if x > 0, x + size.width > width {
-                x = 0
-                y += lineHeight + spacing
-                lineHeight = 0
-            }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            usedWidth = max(usedWidth, x + size.width)
-            lineHeight = max(lineHeight, size.height)
-            x += size.width + spacing
-        }
-        return (frames, CGSize(width: usedWidth, height: y + lineHeight))
-    }
+    func makeNSView(context: Context) -> Finder { Finder() }
+    func updateNSView(_ view: Finder, context: Context) { view.apply() }
 }

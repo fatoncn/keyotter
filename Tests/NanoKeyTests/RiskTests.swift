@@ -217,7 +217,7 @@ final class RiskWindowTests: XCTestCase {
             let sizes = GrantScope.allCases.flatMap { scope in
                 GrantDuration.allCases.map { NSHostingView(rootView: ApprovalView(request: request, scope: scope, duration: $0) { _ in }).fittingSize }
             }
-            XCTAssertEqual(sizes[0].width, 470)
+            XCTAssertEqual(sizes[0].width, 520)
             XCTAssertEqual(Set(sizes.map(\.height)).count, 1, "\(sizes)")
         }
     }
@@ -280,7 +280,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     private var unlocked: [String] { service.status.keys.filter(\.isUnlocked).map(\.name) }
 
     private func set(_ file: String, _ key: String = "ONE", _ value: String = "v", _ options: String...) throws -> Output {
-        try start(Self.cliPath, ["set", "--file", file] + options + [key], input: value, directory: project)()
+        try start(Self.cliPath, ["set", "--name", "示例", "--file", file] + options + [key], input: value, directory: project)()
     }
 
     private func read(_ file: String, only keys: String = "ONE") throws -> Output {
@@ -666,12 +666,13 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         try createVault(personal + "/a.yaml", for: store.key(named: "default").recipient)
         for value in ["a", "b"] { XCTAssertEqual(try set("a.yaml", "ONE", value).stderr, "") }
         XCTAssertEqual(prompts, 1)
+        let before = try String(contentsOfFile: policy, encoding: .utf8)
         // The window would not offer `.host` for this, so the grant must not stand in for it.
         XCTAssertEqual(try set("a.yaml", "ONE", "c", "--risk", "asset").status, 1)
         XCTAssertEqual(prompts, 2)
         XCTAssertEqual(presented.values.last?.risk, .asset)
         XCTAssertEqual(presented.values.last?.allows(.host), false)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: policy), "nothing was changed")
+        XCTAssertEqual(try String(contentsOfFile: policy, encoding: .utf8), before, "nothing was changed")
         XCTAssertEqual(try set("a.yaml", "ONE", "d", "--risk", "standard").stderr, "")
         XCTAssertEqual(prompts, 2, "the level it has anyway")
         decide(.allow(.project, .twoHours))
@@ -714,11 +715,11 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertTrue(refused.stderr.contains("已加密写入 ONE，但危险等级没有改动"), refused.stderr)
         XCTAssertEqual(try cli("keys", "--file", "prod.yaml").stdout, "ONE [asset]\n")
         decide(.once)
-        XCTAssertEqual(try cli("set", "-p", "api", "-e", "prod", "--risk", "standard", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "api", "-e", "prod", "--risk", "standard", "ONE", input: "v").stderr, "")
         XCTAssertEqual(try RiskPolicy.load(from: personal).policy.keys, ["api/prod.yaml": ["ONE": .standard]])
         XCTAssertEqual(prompts, 2)
         service.stop()
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "prod", "--risk", "standard", "ONE", input: "v").status, 1)
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "prod", "--risk", "standard", "ONE", input: "v").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/web"), "nothing is created that could not be finished")
     }
 
@@ -758,7 +759,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         for arguments in [["ONE", "high"], ["ONE", "asset", "more"], ["asset", "--unknown"], ["asset", "--scope", "host"]] {
             XCTAssertEqual(try start(Self.cliPath, ["risk", "--file", "a.yaml"] + arguments)().status, 2, "\(arguments)")
         }
-        XCTAssertEqual(try cli("set", "--file", "a.yaml", "--risk", "default", "ONE", input: "x").status, 2)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "a.yaml", "--risk", "default", "ONE", input: "x").status, 2)
         XCTAssertEqual(try risk("-v", "default", "--file", "a.yaml", "asset").stderr, "")
         XCTAssertEqual(prompts, 0)
     }

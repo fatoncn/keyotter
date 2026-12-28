@@ -262,8 +262,8 @@ public final class AgentService: @unchecked Sendable {
             return .environment(try run(
                 files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd, record
             ))
-        case .set(let file, let key, let value, let risk, let hints):
-            try set(file, key: key, value: value, risk: risk, hints: hints, peer: peer, fd: fd, record)
+        case .set(let file, let key, let value, let meta, let risk, let hints):
+            try set(file, key: key, value: value, meta: meta ?? MetaChange(), risk: risk, hints: hints, peer: peer, fd: fd, record)
         case .risk(let file, let change, let hints):
             try setRisk(of: file, change, hints: hints, peer: peer, fd: fd, record)
         }
@@ -299,7 +299,9 @@ public final class AgentService: @unchecked Sendable {
             throw NanoKeyError("一次 run 只能使用一把主密钥，这些保险库分属「\(key.name)」和「\(other.key.name)」，请按密钥库分开执行")
         }
         let risk = encrypted.flatMap { $0.keys.map($0.levels.level) }.max() ?? .standard
-        let summaries = zip(encrypted, choices).map { VaultSummary(path: $0.file.path, keys: $0.keys, vaultName: $1.vault?.name) }
+        let summaries = zip(encrypted, choices).map { vault, choice in
+            Self.summary(of: vault.file, vault.keys, vault.levels, in: choice.vault)
+        }
         let request = ApprovalRequest(
             operation: .read, vaults: summaries, tier: vaults.map(\.tier).max() ?? .general, risk: risk,
             command: [path] + Array(command.dropFirst()),
@@ -323,7 +325,8 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func set(
-        _ file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints, peer: Peer, fd: Int32, _ record: AuditRecord
+        _ file: String, key: String, value: String, meta: MetaChange, risk: RiskLevel?, hints: RequestHints, peer: Peer, fd: Int32,
+        _ record: AuditRecord
     ) throws {
         record.event.vault = file
         try SopsAdapter.validate(key: key, value: value)
@@ -334,28 +337,30 @@ public final class AgentService: @unchecked Sendable {
         record.event.vault = config.label(ofVault: path)
         record.event.risk = risk ?? levels.level(of: key)
         if risk != nil { try levels.requireConfigurable() }
+        try known.requireName(of: key, with: meta)
         let chain = try callerChain(peer)
         let storesPlainText = record.event.risk == .config
         if storesPlainText, known.file?.keys.contains(key) != true {
-            return try levels.saveConfig(key, value, log: record.requireConfigAccess)
+            return try levels.saveConfig(key, value, meta: meta, log: record.requireConfigAccess)
         }
         guard let vault = known.file else { throw NanoKeyError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
         let change = risk.map { RiskChange(key: key, level: $0) }
         let lowered = change.flatMap { levels.lowered(by: $0, keys: vault.keys) }
+        let shownRisk = max(levels.level(of: key), risk ?? .standard, .standard)
         let request = ApprovalRequest(
-            operation: .write, vaults: [VaultSummary(path: path, keys: [key], vaultName: binding?.name)], tier: vault.tier,
-            risk: max(levels.level(of: key), risk ?? .standard, .standard), lowersRisk: lowered != nil, storesPlainText: storesPlainText, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            operation: .write, vaults: [Self.summary(of: vault, [key], levels, in: binding, meta: meta, risk: shownRisk)], tier: vault.tier,
+            risk: shownRisk, lowersRisk: lowered != nil, storesPlainText: storesPlainText, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient,
             grantDuration: config.grantDuration, defaultScope: config.preselectedScope
         )
         _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
             if storesPlainText {
-                try moveToConfig(key, in: path, levels, masterKey, secret, config) { _ in value }
+                try moveToConfig(key, meta, in: path, levels, masterKey, secret, config) { _ in value }
                 return [:]
             }
             if isConfig, let change {
-                try moveFromConfig(change, value, in: path, levels, masterKey, secret, config)
+                try moveFromConfig(change, value, meta, in: path, levels, masterKey, secret, config)
                 return [:]
             }
             // The value is never stored under a lower level than the user chose, even if one of the two steps fails.
@@ -363,13 +368,34 @@ public final class AgentService: @unchecked Sendable {
             try writeLock.withLock {
                 let current = try reload(path, config, masterKey)
                 guard current.levels.configs[key] == nil else { throw NanoKeyError("「\(key)」在等待确认期间被改成了配置，请重试") }
-                try sops.update(current.file, key: key, value: value, secret: secret, broker: broker)
+                let store = { [sops, broker] in try sops.update(current.file, key: key, value: value, secret: secret, broker: broker) }
+                // Outside every vault directory there is no place for a name.
+                guard levels.isConfigurable, !meta.isEmpty else { return try store() }
+                try levels.saveMeta(meta, of: key, after: store) { Self.restore(current.file) }
             }
             dropOutdatedGrants(for: path, config: config)
             if let change, let lowered { try levels.apply(change, approved: lowered) }
             return [:]
         }
         record.save()
+    }
+
+    /// What the approval window shows of one vault.
+    /// - Parameters:
+    ///   - meta: what the caller wants to call the variables from now on.
+    ///   - risk: the level they will have, when that is not the current one.
+    private static func summary(
+        of vault: VaultFile, _ keys: [String], _ levels: FileRisk, in binding: VaultBinding?, meta: MetaChange = MetaChange(), risk: RiskLevel? = nil
+    ) -> VaultSummary {
+        let shown = keys.map { ($0, meta.applied(to: levels.meta(of: $0, in: vault))) }.filter { !$0.1.isEmpty }
+        return VaultSummary(
+            path: vault.path, keys: keys, vaultName: binding?.name, meta: Dictionary(uniqueKeysWithValues: shown),
+            assetKeys: Set(keys.filter { (risk ?? levels.level(of: $0)) == .asset })
+        )
+    }
+
+    private static func restore(_ vault: VaultFile) {
+        try? AtomicFile.write(vault.data, to: vault.path, mode: vault.mode, replacing: true)
     }
 
     /// Reads a vault again under the write lock: another write may have finished while this one was waiting.
@@ -382,29 +408,29 @@ public final class AgentService: @unchecked Sendable {
 
     /// Stores an encrypted variable in plain text, then deletes it from the vault.
     private func moveToConfig(
-        _ key: String, in path: String, _ levels: FileRisk, _ masterKey: MasterKey, _ secret: SecretBuffer, _ config: NanoKeyConfig,
-        value: (VaultFile) throws -> String
+        _ key: String, _ meta: MetaChange = MetaChange(), in path: String, _ levels: FileRisk, _ masterKey: MasterKey, _ secret: SecretBuffer,
+        _ config: NanoKeyConfig, value: (VaultFile) throws -> String
     ) throws {
         try writeLock.withLock {
             let current = try reload(path, config, masterKey).file
             let value = try value(current)
             try SopsAdapter.validate(key: key, value: value)
-            try levels.moveToConfig(key, value) { try sops.remove(current, key: key, secret: secret, broker: broker) }
+            try levels.moveToConfig(key, value, meta: meta, comment: current.comments[key]) { try sops.remove(current, key: key, secret: secret, broker: broker) }
         }
         dropOutdatedGrants(for: path, config: config)
     }
 
     /// Encrypts a `config` variable into its vault, then deletes the plain value.
     private func moveFromConfig(
-        _ change: RiskChange, _ value: String, in path: String, _ levels: FileRisk, _ masterKey: MasterKey, _ secret: SecretBuffer,
-        _ config: NanoKeyConfig
+        _ change: RiskChange, _ value: String, _ meta: MetaChange = MetaChange(), in path: String, _ levels: FileRisk, _ masterKey: MasterKey,
+        _ secret: SecretBuffer, _ config: NanoKeyConfig
     ) throws {
         guard let key = change.key else { return }
         try writeLock.withLock {
             let current = try reload(path, config, masterKey).file
-            try levels.moveFromConfig(change) {
+            try levels.moveFromConfig(change, meta: meta) {
                 try sops.update(current, key: key, value: value, secret: secret, broker: broker)
-            } undo: { try? AtomicFile.write(current.data, to: path, mode: current.mode, replacing: true) }
+            } undo: { Self.restore(current) }
         }
         dropOutdatedGrants(for: path, config: config)
     }
@@ -454,7 +480,7 @@ public final class AgentService: @unchecked Sendable {
         if let value {
             // Changes the vault like any other write.
             let request = ApprovalRequest(
-                operation: .write, vaults: [VaultSummary(path: vault.path, keys: record.event.keys, vaultName: binding?.name)], tier: vault.tier,
+                operation: .write, vaults: [Self.summary(of: vault, record.event.keys, levels, in: binding, risk: levels.level(after: change))], tier: vault.tier,
                 risk: levels.level(after: change), command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
                 keyName: masterKey.name, recipient: masterKey.recipient,
                 grantDuration: config.grantDuration, defaultScope: config.preselectedScope
@@ -468,7 +494,7 @@ public final class AgentService: @unchecked Sendable {
         let approved = lowered ?? []
         let shown = approved.isEmpty ? vault.keys : approved
         let request = ApprovalRequest(
-            operation: .risk, vaults: [VaultSummary(path: vault.path, keys: shown, vaultName: binding?.name)], tier: vault.tier,
+            operation: .risk, vaults: [Self.summary(of: vault, shown, levels, in: binding)], tier: vault.tier,
             risk: toConfig ? shown.map(levels.level).max() : .asset, lowersRisk: true, storesPlainText: toConfig, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient
         )
