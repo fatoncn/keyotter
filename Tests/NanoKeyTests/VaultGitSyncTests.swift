@@ -256,9 +256,14 @@ final class VaultRepositoryTests: GitTestCase {
         try write("1", to: work + "/a.yaml")
         XCTAssertTrue(try repository.commit(change()).isNew)
         let hook = work + "/.git/hooks/pre-push"
-        try write("#!/bin/sh\nenv > \(directory)/environment\necho $$ > \(directory)/pid\nexec sleep 60\n", to: hook)
+        // The system scans a program before it runs for the first time, for seconds when the computer is busy. So this one
+        // never changes and has run before; what it does is in a file that it reads.
+        let script = directory + "/hook.sh"
+        try write("", to: script)
+        try write("#!/bin/sh\n. \(script)\n", to: hook)
         XCTAssertEqual(chmod(hook, 0o755), 0)
-        // The system takes up to a second to start a program that was just written.
+        XCTAssertEqual(try start(hook, [])().status, 0)
+        try write("env > \(directory)/environment\necho $$ > \(directory)/pid\nexec sleep 60\n", to: script)
         var began = monotonicNow()
         assertThrows("推送失败：超过 3 秒未完成，已终止") { try repository.push(timeout: 3) }
         XCTAssertLessThan(monotonicNow() - began, 8)
@@ -270,7 +275,7 @@ final class VaultRepositoryTests: GitTestCase {
 
         // git and the hook go when asked. The child of the hook does not.
         XCTAssertEqual(unlink(directory + "/pid"), 0)
-        try write("#!/bin/sh\n(trap '' TERM; exec sleep 60) &\necho $! > \(directory)/pid\nwait\n", to: hook)
+        try write("(trap '' TERM; exec sleep 60) &\necho $! > \(directory)/pid\nwait\n", to: script)
         assertThrows("推送失败：超过 3 秒未完成，已终止") { try repository.push(timeout: 3) }
         let stubborn = try XCTUnwrap(pid_t(String(contentsOfFile: directory + "/pid", encoding: .utf8).trimmingCharacters(in: .newlines)))
         defer { kill(stubborn, SIGKILL) }
@@ -278,7 +283,7 @@ final class VaultRepositoryTests: GitTestCase {
         waitUntil("the stubborn child is gone") { kill(stubborn, 0) != 0 }
         XCTAssertLessThan(monotonicNow() - killed, 5)
 
-        try write("#!/bin/sh\nsleep 6 &\nexit 0\n", to: hook)
+        try write("sleep 6 &\nexit 0\n", to: script)
         began = monotonicNow()
         XCTAssertNoThrow(try repository.push())
         XCTAssertLessThan(monotonicNow() - began, 5)
