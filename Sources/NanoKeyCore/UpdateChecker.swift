@@ -189,14 +189,14 @@ public enum UpdateChecker {
         return nil
     }
 
-    static func ghEnvironment() -> [String: String] {
+    static func ghEnvironment(proxy: [String: String] = SystemProxy.environment()) -> [String: String] {
         [
             "HOME": userHomeDirectory(),
             "PATH": "/usr/bin:/bin",
             "GH_PROMPT_DISABLED": "1",
             "GH_NO_UPDATE_NOTIFIER": "1",
             "NO_COLOR": "1"
-        ]
+        ].merging(proxy) { own, _ in own }
     }
 
     static func defaultGHRunner(executable: String, arguments: [String], timeout: TimeInterval) throws -> Data {

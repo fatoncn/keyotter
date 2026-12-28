@@ -8,7 +8,7 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey status
   nanokey init | import [--key <主密钥>] [--vault-dir <目录>]      新建或导入主密钥，可同时绑定同名密钥库
   nanokey recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
+  nanokey config [--default-vault <密钥库>] [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   nanokey list [-v <密钥库> | --all]
   nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
@@ -25,8 +25,8 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 -p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
-否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
-多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。
+否则用默认密钥库（nanokey status 标「（默认）」，用 config --default-vault 切换）。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
 名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
 已有名称的键改值时可省略 --name，旧键缺名称时用 nanokey meta 补上，不弹窗。
 危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
@@ -57,7 +57,7 @@ AI agent 调用规范（你组装请求，人只把关）：
 6. 被拒就停。退出码 1 且 stderr 以「nanokey: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
    严禁自动重试、反复弹窗。
 7. 写入秘密走管道，不放进命令行参数：printf '%s' "$VAL" | nanokey set -p myapp -e dev --name '测试接口令牌' --desc '只读' <键名>
-   多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认库也要写 -v default；不确定写到哪个库就先问用户。
+   多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认密钥库也要写明；不确定写到哪个库就先问用户。
 
 退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
         127 找不到命令。run 开始执行后，透传目标命令自己的退出码。
@@ -92,7 +92,7 @@ struct Options {
         return all.first
     }
 
-    /// The vault directory to look in: `-v`, else the one around the working directory, else the default one.
+    /// The vault directory to look in: `-v`, else the one around the working directory, else the one the user prefers.
     mutating func directory() throws -> (vault: VaultBinding?, isExplicit: Bool) {
         let name = try value("--vault", short: "-v")
         return (try KeyStore.standard.selectedVault(name), name != nil)
@@ -337,6 +337,7 @@ func setValue(_ options: inout Options) throws {
     if exists {
         _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
     } else if let masterKey {
+        var riskFailure: Error?
         let wasConfig = vault.configs[key] != nil
         try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) { _ in
             if wasConfig {
@@ -347,9 +348,12 @@ func setValue(_ options: inout Options) throws {
         }
         // Only now does the file have a canonical path to save the level under.
         if risk != nil, !wasConfig {
-            do { try setRisk(of: file, change, reason: hints.reason) } catch {
-                throw NanoKeyError("已加密写入 \(key)，但危险等级没有改动：\(error.localizedDescription)")
-            }
+            do { try setRisk(of: file, change, reason: hints.reason, syncs: false) } catch { riskFailure = error }
+        }
+        let touchesSettings = wasConfig || risk != nil || !meta.isEmpty
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: true, touchesSettings: touchesSettings))
+        if let riskFailure {
+            throw NanoKeyError("已加密写入 \(key)，但危险等级没有改动：\(riskFailure.localizedDescription)")
         }
     }
     if vault.configs[key] != nil { warnAboutHistory(key) }
@@ -375,12 +379,44 @@ func setConfig(_ key: String, _ meta: MetaChange, in vault: Vault, file: String,
         try recorded(.write, [key], in: vault, .config, isConfigAccess: true) {
             try vault.levels.saveConfig(key, value, meta: meta, log: $0.requireConfigAccess)
         }
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
     }
     print("已明文写入配置 \(key)")
 }
 
 func warnAboutHistory(_ key: String) {
     fputs("nanokey: \(key) 已改为加密存储，但旧明文仍留在 Git 历史中，如系误存真密钥请轮换并清理历史\n", stderr)
+}
+
+/// Commits and pushes what this process wrote, through the app if it runs, because that remembers what went wrong.
+/// The write itself is done and stays done.
+func syncGit(_ change: VaultChange) {
+    guard let vault = (try? KeyStore.standard.loadConfig())?.vault(containing: change.vault),
+          VaultRepository.mayExist(in: vault.path), (try? ask(.sync(change))) == nil, let repository = VaultRepository(vault.path)
+    else { return }
+    do {
+        if try repository.commit(change), try repository.unpushedCount() > 0 { try pushInBackground(vault) }
+    } catch { fputs("nanokey: 已写入，但 Git 同步没有完成：\(error.localizedDescription)\n", stderr) }
+}
+
+/// Starts this program again without a terminal, so that neither the caller waits nor closing the window ends the push.
+func pushInBackground(_ vault: VaultBinding) throws {
+    var (attributes, actions) = (posix_spawnattr_t(nil as OpaquePointer?), posix_spawn_file_actions_t(nil as OpaquePointer?))
+    posix_spawnattr_init(&attributes)
+    posix_spawn_file_actions_init(&actions)
+    defer {
+        posix_spawnattr_destroy(&attributes)
+        posix_spawn_file_actions_destroy(&actions)
+    }
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+    for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] { posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0) }
+    let words: [String] = ["nanokey", "--internal-git-push", vault.name]
+    var arguments: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) }
+    arguments.append(nil)
+    defer { arguments.forEach { free($0) } }
+    var pid: pid_t = 0
+    let status = posix_spawn(&pid, try InstallLayout.ownPath(), &actions, &attributes, &arguments, environ)
+    guard status == 0 else { throw NanoKeyError("无法在后台推送：\(String(cString: strerror(status)))") }
 }
 
 /// Logs what this process does without the app. With `isConfigAccess`, `body` has to log it before it takes effect.
@@ -401,7 +437,7 @@ func recorded(
 }
 
 /// Saves a level here, or through the app when that takes the master key.
-func setRisk(of file: String, _ change: RiskChange, reason: String?) throws {
+func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool = true) throws {
     let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig())
     let value = change.key.flatMap { vault.configs[$0] }
@@ -415,6 +451,7 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?) throws {
             let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
             try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
         }
+        if syncs { syncGit(VaultChange(.risk, vault: vault.path, key: change.key, touchesFile: value != nil, touchesSettings: true)) }
     }
     if let key = change.key, value != nil { warnAboutHistory(key) }
 }
@@ -468,6 +505,7 @@ func showOrSetMeta(_ options: inout Options) throws {
     if !change.isEmpty {
         try vault.requireName(of: key, with: change)
         try vault.levels.saveMeta(change, of: key)
+        syncGit(VaultChange(.meta, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
         vault = try load()
     }
     let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
@@ -573,6 +611,7 @@ func configure(_ options: inout Options) throws {
         return scope
     }
     let clearsDirectory = options.flag("--clear-vault-dir")
+    let preferred = try options.value("--default-vault")
     let (bound, key, unbound) = (
         try options.value("--bind-vault"), try options.value("--key"), try options.value("--unbind-vault")
     )
@@ -584,7 +623,7 @@ func configure(_ options: inout Options) throws {
     guard directory == nil || !clearsDirectory else {
         throw UsageError(message: "--vault-dir 和 --clear-vault-dir 不能同时使用")
     }
-    guard directory != nil || clearsDirectory || duration != nil || scope != nil || unbound != nil else {
+    guard directory != nil || clearsDirectory || duration != nil || scope != nil || unbound != nil || preferred != nil else {
         throw UsageError(message: "config 至少需要一个设置项")
     }
     let saved = try KeyStore.standard.updateConfig {
@@ -595,13 +634,17 @@ func configure(_ options: inout Options) throws {
         }
         if let unbound { try $0.unbind(unbound) }
         if clearsDirectory { $0.defaultVaultDir = nil }
+        if let preferred { try $0.chooseDefaultVault(preferred) }
         if let duration { $0.grantDurationSeconds = duration.rawValue }
         if let scope { $0.defaultScope = scope }
     }
     if let bound { try describeBinding(of: bound) }
     if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
-    if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("默认保险库目录：\(DisplayText.plain(path))") }
-    if clearsDirectory { print("已清除默认保险库目录") }
+    if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("default 密钥库目录：\(DisplayText.plain(path))") }
+    if clearsDirectory { print("已清除 default 密钥库目录") }
+    if preferred != nil, let vault = saved.effectiveDefaultVault {
+        print("默认密钥库：\(vault.name)（\(DisplayText.plain(vault.path))），读取和运行不写 -v 时使用")
+    }
     if duration != nil { print("默认预选时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
     if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，资产类密钥仍预选仅本次") }
 }
@@ -611,7 +654,11 @@ func showStatus() throws {
     let config = try KeyStore.standard.loadConfig()
     print("状态：\(status.headline)")
     for key in status.keys { print("主密钥 \(key.name)：\(DisplayText.recipient(key.recipient)) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
-    for vault in config.allVaults { print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)") }
+    let preferred = config.effectiveDefaultVault?.name
+    for vault in config.allVaults {
+        print("密钥库 \(vault.name)\(vault.name == preferred ? "（默认）" : "")：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
+    }
+    for sync in status.syncs { print("Git 同步 \(sync.vaultName)：\(sync.note)") }
     print("默认预选时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == NanoKeyConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
@@ -694,6 +741,9 @@ func main(_ arguments: [String]) throws {
     case "--internal-sops-key":
         let key = try client().fetchSopsKey(nonce: options.positional("编号"))
         try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
+    case "--internal-git-push":
+        let vault = try KeyStore.standard.loadConfig().vault(named: options.positional("密钥库"))
+        try VaultRepository(vault.path)?.push()
     case "help", "--help", "-h": print(usage)
     default: throw UsageError(message: "未知命令")
     }

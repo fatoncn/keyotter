@@ -167,7 +167,7 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
             _ = try self.store.updateConfig { try $0.bind(self.store.binding(name: name, directory: path, key: key)) }
         }
         let more = directory + "/more"
-        assertThrows("默认密钥库的名称") { try bind("default", more, "work") }
+        assertThrows("保留的密钥库名称") { try bind("default", more, "work") }
         assertThrows("没有名为「gone」的主密钥") { try bind("more", more, "gone") }
         assertThrows("名称只能包含") { try bind("More", more, "work") }
         assertThrows("已绑定到") { try bind("work", more, "work") }

@@ -4,6 +4,30 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0] - 2026-12-28
+
+升级时请同时替换 App 和命令行工具，并重启 App。已有的主密钥、密钥库和偏好设置原样可用。**密钥库目录本身是 Git 仓库时，升级后每次写入都会自动提交并推送**，请先确认远端是私有仓库。
+
+### 新增
+
+- **直接点选默认密钥库**：在菜单「密钥与密钥库 → 默认密钥库」里勾选任意一个已绑定的密钥库，或执行 `nanokey config --default-vault <密钥库>`，不用再改动目录。
+  - 不写 `-v` 时，`run`、`list`、`keys`、`recipient` 等读取和运行命令先看当前目录在哪个密钥库里，否则使用所选的默认密钥库。
+  - 有多个密钥库或多把主密钥时，`set` 以及用 `risk`、`meta` 修改仍然必须写明 `-v <密钥库>` 或明确路径，不走默认密钥库。
+  - `nanokey status` 用「（默认）」标出当前的默认密钥库。它被解除绑定后，自动改用名为 `default` 的密钥库，没有时用第一个。
+- **写入后自动提交并推送**：密钥库目录本身是 Git 仓库的顶层时，`set`、`risk`、`meta` 写入成功后自动提交，并在后台推送到当前分支的上游，没有上游时推送到 `origin` 的同名分支。
+  - 只提交这次写入的保险库文件和 `.nanokey.json`，不带上目录里的其他改动，也不动你已暂存的内容。提交说明只有操作、文件名和变量名。
+  - 密钥库只是外层仓库的一个子目录时，不做任何 Git 操作。
+  - 自动提交不运行提交钩子，也不签名；没有设置 Git 用户名和邮箱时，署名为 `NanoKey`。
+  - 提交或推送失败不影响已经写入的密钥。菜单「密钥与密钥库」和 `nanokey status` 会显示原因和未推送的提交数，可以点「重试推送同步」。
+
+### 变更
+
+- 菜单里的「选择默认密钥库目录…」和「清除默认目录」改名为「设置 default 密钥库目录…」和「清除 default 目录」，不再与「默认密钥库」混淆。命令行里相应的提示也一并改了。
+
+### 修复
+
+- **使用系统代理时，应用内更新不再超时**：经 `gh` 检查和下载更新时，会使用「系统设置」里的 HTTP、HTTPS 代理及其忽略列表。后台 `git push` 也一样，并支持 SOCKS 代理。
+
 ## [0.8.1] - 2026-12-28
 
 ### 修复
@@ -232,6 +256,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[0.9.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.9.0
 [0.8.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.1
 [0.8.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.7.0

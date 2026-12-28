@@ -91,14 +91,14 @@ open /Applications/NanoKey.app
 ### 首次使用
 
 1. 点菜单栏的钥匙图标，选「初始化新密钥…」，把**只显示一次的恢复码离线抄存**。它是换机或重置后唯一的解密手段。已有恢复码就选「导入恢复码…」。
-2. 设置默认保险库目录：
+2. 设置密钥库目录：
 
    ```sh
    mkdir -p ~/vaults
    nanokey config --vault-dir ~/vaults
    ```
 
-   也可以在菜单栏的「密钥与密钥库 → 选择默认密钥库目录…」里选择。
+   也可以在菜单栏的「密钥与密钥库 → 设置 default 密钥库目录…」里选择。
 
 3. 存一个密钥，用起来：
 
@@ -127,7 +127,8 @@ open /Applications/NanoKey.app
 
 | 设置 | 可选值 | 命令行 |
 | --- | --- | --- |
-| 默认密钥库 | 选择目录、清除 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
+| 默认密钥库 | 任意一个已绑定的密钥库 | `nanokey config --default-vault <密钥库>` |
+| default 密钥库目录 | 设置、清除 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
 | 默认预选时长 | 30 分钟、2 小时、8 小时、24 小时、7 天（默认） | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 | 仅本次、当前会话、当前项目（默认）、整个应用 | `nanokey config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键（⌥⌘K） | 开（默认）、关 | — |
@@ -175,6 +176,15 @@ keys.txt
 nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
+**写入后自动同步**：密钥库目录本身就是 Git 仓库的顶层时，`set`、`risk`、`meta` 写入成功后会自动提交，并在后台推送到当前分支的上游，没有上游时推送到 `origin` 的同名分支。
+
+- 只提交这次写入的保险库文件和 `.nanokey.json`；目录里的其他改动和你已暂存的内容都不动，被 `.gitignore` 排除的文件不提交。
+- 提交说明形如 `nanokey: set webapp/dev.yaml (API_TOKEN)`，不含任何值，也不含 `--reason`。
+- 自动提交不运行提交钩子，也不签名。远端要求签名提交时，推送会失败。
+- 离线或推送失败时，本地的写入和提交都保留，最长 20 秒后放弃。菜单「密钥与密钥库」和 `nanokey status` 会显示原因，可以点「重试推送同步」；下一次写入也会把之前的提交一起推送。
+- 远端有新提交时不会自动合并，请自己 `git pull`。
+- 不想自动推送，就不要给仓库配置远端；密钥库只是外层仓库的一个子目录时，不做任何 Git 操作。
+
 仓库必须私有：SOPS 只加密值，**文件名和变量名都是明文**，标为「配置」的变量连值也是明文。环境名请如实写，默认的危险等级靠它识别。
 
 ### 2. 个人和工作分开：两把主密钥，两个仓库
@@ -188,7 +198,7 @@ nanokey init --key work --vault-dir ~/work-secrets
 nanokey import --key work --vault-dir ~/work-secrets
 ```
 
-恢复码同样只显示一次，请与个人的分开保存。原来的主密钥和默认目录不受影响，它们的名称都是 `default`。
+恢复码同样只显示一次，请与个人的分开保存。原来的主密钥和密钥库不受影响，它们的名称都是 `default`。
 
 ```sh
 nanokey set -v work -p api -e dev --name '接口令牌' API_TOKEN
@@ -197,8 +207,8 @@ nanokey list --all                 # default:webapp/dev.yaml、work:api/dev.yaml
 nanokey recipient --key work       # 公钥，发给同事用来加密文件
 ```
 
-- **写入必须说明写到哪里**：有多个密钥库或多把主密钥时，`set` 必须带 `-v <密钥库>`，存进默认库也要写 `-v default`；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。漏写会报错并列出可选的密钥库，不会写入任何文件。
-- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。
+- **写入必须说明写到哪里**：有多个密钥库或多把主密钥时，`set` 必须带 `-v <密钥库>`，存进默认密钥库也要写明；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。漏写会报错并列出可选的密钥库，不会写入任何文件。
+- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。默认密钥库可以是任意一个：在菜单「密钥与密钥库 → 默认密钥库」里勾选，或执行 `nanokey config --default-vault work`。
 - 每个密钥库只用自己的主密钥：在 `~/work-secrets` 里新建的文件一定加密给 `work`，混进来的个人文件会被拒绝。
 - 一次 `run` 只能用一把主密钥。批准一边的授权，不会放行另一边。
 - 已经克隆好的仓库，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
@@ -334,7 +344,7 @@ unset SOPS_AGE_KEY
 
 | 命令 | 作用 | 弹窗 |
 | --- | --- | :---: |
-| `nanokey status` | 运行状态、主密钥、密钥库、现有授权 | 否 |
+| `nanokey status` | 运行状态、主密钥、密钥库、Git 同步问题、现有授权 | 否 |
 | `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
 | `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
 | `nanokey keys -p webapp -e dev` | 列出变量名，不解密；资产类标 `[asset]`，配置标 `[config]`；加 `--desc` 附上名称和描述 | 否 |
@@ -345,7 +355,8 @@ unset SOPS_AGE_KEY
 | `nanokey log`，可加 `--limit <条数>`、`--json` | 查看本机的调用日志，默认最近 50 条，最多 1000 条 | 否 |
 | `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
 | `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
-| `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除默认保险库目录 | 否 |
+| `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除名为 `default` 的密钥库的目录 | 否 |
+| `nanokey config --default-vault <密钥库>` | 选择不写 `-v` 时读取和运行使用的密钥库 | 否 |
 | `nanokey init --key work --vault-dir <目录>`，或 `import` | 新建或导入另一把主密钥，并绑定同名密钥库 | 否 |
 | `nanokey config --bind-vault <名称> --vault-dir <目录> [--key <主密钥>]` | 把目录绑定到已有的主密钥，`--key` 缺省与密钥库同名；用 `--unbind-vault <名称>` 解除 | 否 |
 | `nanokey config --grant-ttl 30m --default-scope once` | 设置默认预选的时长和范围，可与上一条合用 | 否 |
@@ -422,11 +433,13 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 
 ## 隐私承诺、本地数据与彻底卸载
 
-NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新：
+NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新，以及把密钥库推送到你自己配置的 Git 远端：
 
 - **定期与手动检查更新**：App 启动约 10 秒后和此后每 24 小时，匿名通过无 Cookie / 无缓存的 HTTPS 读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号（距上次自动提醒不满 30 天时不请求；离线、限流或请求失败时静默无提示）。点击菜单「检查更新…」时会立即检查。
 - **用户主动触发下载**：仅在你点击「立即更新并重启」后，才通过 HTTPS 从官方 GitHub 域名白名单（`github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）下载 `.zip` 与 `.zip.sig`，并在解压前以内置公钥校验 Ed25519 签名。
-- **私有仓库过渡回退**：仅当匿名 HTTPS 返回 HTTP `404` 时，才会探测固定路径（`/opt/homebrew/bin/gh`、`/usr/local/bin/gh`）调用本机已登录的 `gh` CLI 获取发布信息或下载发行包，下载结果同样执行完整 Ed25519 与代码签名预检；仓库公开后自动全程匿名直连。NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。命令行工具 `nanokey` 永不联网。
+- **私有仓库过渡回退**：仅当匿名 HTTPS 返回 HTTP `404` 时，才会探测固定路径（`/opt/homebrew/bin/gh`、`/usr/local/bin/gh`）调用本机已登录的 `gh` CLI 获取发布信息或下载发行包，下载结果同样执行完整 Ed25519 与代码签名预检；仓库公开后自动全程匿名直连。NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。
+- **推送密钥库**：密钥库目录本身是 Git 仓库且配置了远端时，写入后调用 `/usr/bin/git` 推送，App 没有运行时由命令行工具推送。身份验证完全由你的 Git 和 SSH 配置完成，其中的凭据助手可能读取登录钥匙串。除此之外，命令行工具 `nanokey` 不联网。
+- **系统代理**：以上访问都遵循「系统设置」里的代理。`gh` 不支持只配置了 SOCKS 的情况。
 
 本地数据都在 `~/Library/Application Support/NanoKey/`：
 

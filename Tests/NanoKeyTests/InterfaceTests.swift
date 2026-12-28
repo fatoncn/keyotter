@@ -122,11 +122,12 @@ final class MenuTests: XCTestCase {
     private let menu = NSMenu()
     private func fill(
         _ state: AgentStatus.State = .locked, keys: [String] = ["default"], grants: [AgentStatus.Grant] = [], config: NanoKeyConfig = NanoKeyConfig(),
-        hotKey: HotKeyManager.State = .active, startsAtLogin: Bool = false, delegate: AppDelegate? = nil
+        hotKey: HotKeyManager.State = .active, startsAtLogin: Bool = false, delegate: AppDelegate? = nil,
+        syncs: [VaultSyncStatus] = []
     ) {
         let status = AgentStatus(state: state, keys: state == .uninitialized ? [] : keys.map {
             .init(name: $0, recipient: $0 == "default" ? "age1demo" : "age1\($0)", isUnlocked: false)
-        }, grants: grants)
+        }, grants: grants, syncs: syncs)
         (delegate ?? AppDelegate()).fill(
             menu, for: status, config: config, hotKey: hotKey, startsAtLogin: startsAtLogin, version: "NanoKey v9.9.9"
         )
@@ -175,12 +176,12 @@ final class MenuTests: XCTestCase {
     func testStructureInEveryState() throws {
         fill(.uninitialized)
         XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
-        XCTAssertEqual(titles(try vaults()), ["选择默认密钥库目录…", "清除默认目录"])
+        XCTAssertEqual(titles(try vaults()), ["设置 default 密钥库目录…", "清除 default 目录"])
         assertIsTidy(menu)
         // `config` variables can be filled without a master key.
         fill(.uninitialized, config: demoConfig)
         XCTAssertEqual(titles(menu), ["NanoKey：未初始化", "快速填密…", "查看调用日志…", "初始化新密钥…", "导入恢复码…"] + bottom)
-        XCTAssertEqual(titles(try vaults()), ["在访达中打开 default：/Users/demo/vaults", "选择默认密钥库目录…", "清除默认目录"])
+        XCTAssertEqual(titles(try vaults()), ["默认密钥库：default", "在访达中打开 default：/Users/demo/vaults", "设置 default 密钥库目录…", "清除 default 目录"])
         assertIsTidy(menu)
 
         fill(.locked)
@@ -263,7 +264,7 @@ final class MenuTests: XCTestCase {
     func testKeysAndVaults() throws {
         fill(config: demoConfig)
         XCTAssertEqual(titles(try vaults()), [
-            "复制公钥（age1…）", "在访达中打开 default：/Users/demo/vaults", "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"
+            "复制公钥（age1…）", "默认密钥库：default", "在访达中打开 default：/Users/demo/vaults", "设置 default 密钥库目录…", "清除 default 目录", "新建其他主密钥…", "导入其他恢复码…"
         ])
         XCTAssertTrue(try item("清除", in: vaults()).isEnabled)
 
@@ -271,16 +272,41 @@ final class MenuTests: XCTestCase {
         try config.bind(VaultBinding(name: "work", path: "/Users/demo/work-secrets", key: "work"))
         fill(keys: ["default", "work"], config: config)
         XCTAssertEqual(titles(try vaults()), [
-            "复制公钥：default（age1…）", "复制公钥：work（age1…）", "在访达中打开 default：/Users/demo/vaults", "在访达中打开 work：/Users/demo/work-secrets",
-            "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"
+            "复制公钥：default（age1…）", "复制公钥：work（age1…）", "默认密钥库：default", "在访达中打开 default：/Users/demo/vaults", "在访达中打开 work：/Users/demo/work-secrets",
+            "设置 default 密钥库目录…", "清除 default 目录", "新建其他主密钥…", "导入其他恢复码…"
         ])
         XCTAssertEqual(try vaults().items.compactMap { $0.representedObject as? String }, ["age1demo", "age1work", "/Users/demo/vaults", "/Users/demo/work-secrets"])
         XCTAssertEqual(try item("在访达中打开 work", in: vaults()).toolTip, "主密钥 work")
         assertIsTidy(menu)
 
+        var choices = try submenu("默认密钥库", in: vaults())
+        let note = "不写 -v 时，读取和运行用它；多个密钥库时写入仍要指明"
+        XCTAssertEqual(titles(choices), ["default：/Users/demo/vaults", "work：/Users/demo/work-secrets", note])
+        XCTAssertEqual(checked(choices), ["default：/Users/demo/vaults"])
+        XCTAssertFalse(try item(note, in: choices).isEnabled)
+        config.defaultVault = "work"
+        fill(keys: ["default", "work"], config: config)
+        choices = try submenu("默认密钥库：work", in: vaults())
+        XCTAssertEqual(checked(choices), ["work：/Users/demo/work-secrets"])
+
         fill()
-        XCTAssertEqual(titles(try vaults()), ["复制公钥（age1…）", "选择默认密钥库目录…", "清除默认目录", "新建其他主密钥…", "导入其他恢复码…"])
+        XCTAssertEqual(titles(try vaults()), ["复制公钥（age1…）", "设置 default 密钥库目录…", "清除 default 目录", "新建其他主密钥…", "导入其他恢复码…"])
         XCTAssertFalse(try item("清除", in: vaults()).isEnabled)
+    }
+
+    func testRepositoriesOutOfStepOfferARetry() throws {
+        fill(config: demoConfig, syncs: [
+            .init(vaultName: "default", unpushed: 2, failure: "推送失败：无法连接远端"), .init(vaultName: "work", unpushed: 1, isPushing: true)
+        ])
+        let menu = try vaults()
+        XCTAssertEqual(titles(menu).dropFirst().prefix(4), [
+            "default：2 个提交未推送，推送失败：无法连接远端", "重试推送同步", "work：1 个提交未推送，正在推送", "重试推送同步"
+        ])
+        XCTAssertFalse(try item("default：2", in: menu).isEnabled)
+        let retries = menu.items.filter { $0.title == "重试推送同步" }
+        XCTAssertEqual(retries.map(\.isEnabled), [true, false])
+        XCTAssertEqual(retries.map { $0.representedObject as? String }, ["default", "work"])
+        assertIsTidy(self.menu)
     }
 
     func testPreferences() throws {
@@ -363,6 +389,21 @@ final class MenuTests: XCTestCase {
         try perform(item("启用全局快捷键", in: preferences()))
         XCTAssertTrue(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertNotEqual(hotKey.state, .off, "takes effect without a restart")
+        // Neither the directory nor the binding of any vault changes, so nothing can conflict.
+        for name in ["/own", "/work"] { try FileManager.default.createDirectory(atPath: directory + name, withIntermediateDirectories: false) }
+        try store.updateConfig {
+            $0.defaultVaultDir = directory + "/own"
+            try $0.bind(VaultBinding(name: "work", path: directory + "/work", key: "work"))
+        }
+        let before = try store.loadConfig()
+        fill(config: service.config, delegate: delegate)
+        try perform(item("work：", in: submenu("默认密钥库：default", in: vaults())))
+        XCTAssertEqual(try store.loadConfig().defaultVault, "work")
+        XCTAssertEqual(try store.loadConfig().allVaults, before.allVaults)
+        XCTAssertTrue(checked(try submenu("默认密钥库：work", in: vaults()))[0].hasPrefix("work："))
+        try perform(item("default：", in: submenu("默认密钥库：work", in: vaults())))
+        XCTAssertEqual(try store.loadConfig().effectiveDefaultVault?.name, "default")
+
         try perform(item("清除", in: vaults()))
         XCTAssertNil(try store.loadConfig().defaultVaultDir)
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
