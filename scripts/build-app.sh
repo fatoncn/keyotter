@@ -187,7 +187,20 @@ case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
     elif [ -e "$link" ]; then echo "$link exists, left alone"
     else /bin/ln -s "$target" "$link"; fi
 ' sh "$APP/Contents/Helpers/nanokey" "$home" || log "link failed"
-/bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
+BIN="$APP/Contents/MacOS/NanoKey"
+still_running=0
+for p in $(/usr/bin/pgrep -x -u "$uid" NanoKey 2>/dev/null || true); do
+    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+    if [ "$comm" = "$BIN" ]; then
+        still_running=1
+        break
+    fi
+done
+if [ "$still_running" -eq 1 ]; then
+    log "previous NanoKey instance is still running; skipped open -g (quit the old instance and relaunch NanoKey manually)"
+else
+    /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
+fi
 exit 0
 POSTINSTALL
     chmod 755 "$pkg_work/scripts/postinstall"
@@ -207,7 +220,7 @@ POSTINSTALL
     lsbom "$pkg_work/expanded/Bom" | grep -v '/\._' > "$pkg_work/bom.list"
     mkbom -i "$pkg_work/bom.list" "$pkg_work/expanded/Bom.new"
     mv "$pkg_work/expanded/Bom.new" "$pkg_work/expanded/Bom"
-    (cd "$pkg_work/root" && find . ! -name '._*' | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c) > "$pkg_work/expanded/Payload"
+    (cd "$pkg_work/root" && find . ! -name '._*' | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c) > "$pkg_work/expanded/Payload"
     file_count="$(awk 'END { print NR }' "$pkg_work/bom.list")"
     sed -i '' -E "s/numberOfFiles=\"[0-9]+\"/numberOfFiles=\"${file_count}\"/" "$pkg_work/expanded/PackageInfo"
     pkgutil --flatten "$pkg_work/expanded" "$pkg_work/NanoKey-component.pkg"
