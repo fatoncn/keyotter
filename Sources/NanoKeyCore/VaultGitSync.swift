@@ -190,7 +190,9 @@ public struct VaultRepository: Sendable {
             guard !unfinished.contains(where: { RiskPolicy.exists(gitDirectory + "/" + $0) }) else {
                 throw NanoKeyError("提交失败：仓库正在合并或变基")
             }
-            try require(git(["add", "--"] + paths))
+            // An earlier attempt may have staged the deletion of a file already. `add` does not know such a path any more, `commit` does.
+            let present = try paths.filter { try RiskPolicy.exists(root + "/" + $0) || isListed($0, ["ls-files"]) }
+            if !present.isEmpty { try require(git(["add", "--"] + present)) }
             let difference = try git(["diff", "--cached", "--quiet", "--"] + paths)
             if difference.status == 0 { return false }
             guard difference.status == 1 else { throw Self.commitFailure(difference) }
@@ -204,11 +206,10 @@ public struct VaultRepository: Sendable {
 
     /// Leaves out what `.gitignore` excludes and files that git has never seen and that are gone again.
     private func committable(_ paths: [String]) throws -> [String] {
-        let tracked = try git(["ls-files", "-z", "--"] + paths)
-        guard tracked.status == 0 else { throw Self.commitFailure(tracked) }
-        let known = Set(tracked.output.split(separator: "\0").map(String.init))
+        let hasHead = try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0
         return try paths.filter { path in
-            if known.contains(path) { return true }
+            if try isListed(path, ["ls-files"]) { return true }
+            if hasHead, try isListed(path, ["ls-tree", "--name-only", "HEAD"]) { return true }
             guard RiskPolicy.exists(root + "/" + path) else { return false }
             // Does not know literal paths, but takes one that starts with "./" as it is.
             let ignored = try GitCommand(environment).run(
@@ -216,6 +217,12 @@ public struct VaultRepository: Sendable {
             )
             return ignored.status != 0
         }
+    }
+
+    private func isListed(_ path: String, _ command: [String]) throws -> Bool {
+        let result = try git(command + ["-z", "--", path])
+        guard result.status == 0 else { throw Self.commitFailure(result) }
+        return result.output.split(separator: "\0").contains { $0 == path }
     }
 
     private func identity() throws -> [String] {

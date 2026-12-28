@@ -409,6 +409,34 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try subjects(bare), ["nanokey: set a.yaml (ONE)"])
     }
 
+    /// `add` succeeds and `commit` does not, so the deletion is staged when the retry comes.
+    func testAStagedDeletionIsNotForgotten() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try startService()
+        try nanokey("set", "-v", "work", "--file", "a.yaml", "--name", "x", "ONE", input: "v")
+        try waitUntil("the first push") { try subjects(bare).count == 1 }
+        try write("", to: work + "/.git/refs/heads/main.lock")
+        try nanokey("risk", "-v", "work", "--file", "a.yaml", "ONE", "config")
+        XCTAssertEqual(service.status.syncs, [VaultSyncStatus(vaultName: "work", unpushed: 0, failure: "提交失败：另一个 Git 操作正在进行")])
+        XCTAssertTrue(try git("status", "--short").contains("D  a.yaml"), "staged")
+        XCTAssertEqual(unlink(work + "/.git/refs/heads/main.lock"), 0)
+        service.retrySync(vaultName: "work")
+        try waitUntil("the retry") { try service.status.syncs.isEmpty && subjects(bare).count == 2 }
+        XCTAssertEqual(try files(), ["M .nanokey.json", "D a.yaml"])
+        XCTAssertEqual(try git("status", "--short"), "")
+        XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".nanokey.json")
+
+        // What another computer gets can be read.
+        let clone = directory + "/clone"
+        try git("clone", "--quiet", bare, clone)
+        XCTAssertEqual(rename(work, work + "-old"), 0)
+        XCTAssertEqual(rename(clone, work), 0)
+        let keys = try cli("keys", "-v", "work", "--file", "a.yaml")
+        XCTAssertEqual(keys.status, 0, keys.stderr)
+        XCTAssertTrue(keys.stdout.contains("ONE"), keys.stdout)
+    }
+
     /// Several at once, by the app and by processes of their own.
     func testWritesAtTheSameTime() throws {
         try setUpBothKeys()
