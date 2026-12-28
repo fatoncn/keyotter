@@ -243,7 +243,7 @@ final class ConfigTests: MultiKeyTestCase {
     }
 
     private func set(_ file: String, _ key: String, _ value: String, _ options: String...) throws -> Output {
-        try start(Self.cliPath, ["set", "--file", file] + options + [key], input: value, directory: project)()
+        try start(Self.cliPath, ["set", "--name", "示例", "--file", file] + options + [key], input: value, directory: project)()
     }
 
     /// Prints the variables that were injected.
@@ -322,11 +322,11 @@ final class ConfigTests: MultiKeyTestCase {
                 }
                 XCTAssertEqual(try nanokey(["keys"] + project, "").stdout, "URL [config]\n")
                 XCTAssertEqual(try nanokey(["run"] + project + ["--pristine", "--", "/usr/bin/env"], "").stdout, "URL=u\n")
-                XCTAssertEqual(try nanokey(["set"] + project + ["--risk", "config", "OTHER"], "o").stderr, "")
+                XCTAssertEqual(try nanokey(["set", "--name", "示例"] + project + ["--risk", "config", "OTHER"], "o").stderr, "")
                 XCTAssertEqual(try policy().configs, [file: ["URL": "u", "OTHER": "o"]], "not split in two")
                 // With the directory there, the volume itself knows that the two are one.
-                if !isRunning { assertRefused(try nanokey(["set", "-p", "MyApp", "-e", "dev", "--risk", "config", "THIRD"], "t"), "大小写") }
-                XCTAssertEqual(try nanokey(["set"] + project + ["SECRET"], "s").stderr, "")
+                if !isRunning { assertRefused(try nanokey(["set", "--name", "示例", "-p", "MyApp", "-e", "dev", "--risk", "config", "THIRD"], "t"), "大小写") }
+                XCTAssertEqual(try nanokey(["set", "--name", "示例"] + project + ["SECRET"], "s").stderr, "")
                 XCTAssertEqual(try VaultFile(path: personal + "/" + file).keys, ["SECRET"])
                 XCTAssertEqual(try nanokey(["keys"] + project, "").stdout, "SECRET\nOTHER [config]\nURL [config]\n")
                 try FileManager.default.removeItem(atPath: personal + "/myapp")
@@ -397,7 +397,7 @@ final class ConfigTests: MultiKeyTestCase {
         for isRunning in [false, true] {
             if isRunning { try startService(deciding: .once) }
             for options in ["--risk config CONF\(isRunning)", "PLAIN"] {
-                let script = "printf '%s' \(secret) | '\(Self.cliPath)' set --file a.yaml --reason \(secret) \(options); true"
+                let script = "printf '%s' \(secret) | '\(Self.cliPath)' set --name \(secret) --desc \(secret) --file a.yaml --reason \(secret) \(options); true"
                 XCTAssertEqual(try start("/bin/zsh", ["-c", script], directory: project)().stderr, "")
             }
             XCTAssertEqual(try nanokey("run", "--file", "a.yaml", "--reason", secret, "--", "/bin/echo", secret).stdout, isRunning ? secret + "\n" : "")
@@ -598,7 +598,7 @@ final class ConfigTests: MultiKeyTestCase {
                 XCTAssertTrue(missing())
                 let before = try policy()
                 let failed = try start(
-                    Self.cliPath, ["set", "--file", file] + (isExisting ? ["--risk", "standard", "URL"] : ["ONE"]), input: "v",
+                    Self.cliPath, ["set", "--name", "示例", "--file", file] + (isExisting ? ["--risk", "standard", "URL"] : ["ONE"]), input: "v",
                     environment: ["PATH": bin], directory: project
                 )()
                 assertRefused(failed, "sops")
@@ -865,7 +865,7 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(try set("web/dev.yaml", "URL", "https://a", "--risk", "config").stderr, "")
         XCTAssertEqual(service.status.state, .uninitialized)
         let entry = try XCTUnwrap(service.quickFillIndex().entries.first)
-        XCTAssertEqual(entry, VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: personal + "/web/dev.yaml", keyName: "URL", tier: .dev, risk: .config))
+        XCTAssertEqual(entry, VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: personal + "/web/dev.yaml", keyName: "URL", tier: .dev, risk: .config, displayName: "示例"))
 
         var shown: QuickFillPanel?
         let controller = QuickFillController(

@@ -57,7 +57,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
     private func vault(_ name: String, _ values: KeyValuePairs<String, String>) throws -> String {
         let path = directory + "/" + name
         for (key, value) in values {
-            let output = try cli("set", "--file", path, key, input: value + "\n")
+            let output = try cli("set", "--name", "示例", "--file", path, key, input: value + "\n")
             XCTAssertEqual(output.status, 0, output.stderr)
         }
         return path
@@ -110,7 +110,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         let path = try vault("a.yaml", ["ONE": "old", "TWO": "keep"])
         XCTAssertEqual(chmod(path, 0o640), 0)
-        XCTAssertEqual(try cli("set", "--file", path, "ONE", input: "line1\nline2").status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", path, "ONE", input: "line1\nline2").status, 0)
         let output = try cli("run", "--file", path, "--", "/bin/sh", "-c", #"printf '%s|%s' "$ONE" "$TWO""#)
         XCTAssertEqual(output.stdout, "line1\nline2|keep", output.stderr)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int, 0o640)
@@ -124,7 +124,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try "creation_rules:\n  - encrypted_regex: '^never$'\n".write(toFile: directory + "/.sops.yaml", atomically: true, encoding: .utf8)
         let path = try vault("a.yaml", ["ONE": "secretvalue"])
         XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("secretvalue"))
-        XCTAssertEqual(try cli("set", "--file", path, "X_unencrypted", input: "v").status, 1)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", path, "X_unencrypted", input: "v").status, 1)
     }
 
     func testSessionGrantLifecycle() throws {
@@ -339,14 +339,14 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         try makeDirectories("vaults")
         let vaults = directory + "/vaults"
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "ONE", input: "v").status, 1, "needs a default directory")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "ONE", input: "v").status, 1, "needs a default directory")
         XCTAssertEqual(try cli("config", "--vault-dir", vaults).status, 0)
 
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "SHARED", input: "from-dev").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "SHARED", input: "from-dev").stderr, "")
         let mode = try FileManager.default.attributesOfItem(atPath: vaults + "/web")[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o700)
         try makeDirectories("vaults/shared")
-        XCTAssertEqual(try cli("set", "--file", "shared/llm.yaml", "SHARED", input: "from-shared").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "shared/llm.yaml", "SHARED", input: "from-shared").stderr, "")
         XCTAssertEqual(try cli("keys", "--project", "web", "--env", "dev").stdout, "SHARED\n")
 
         // The project vault wins although it is written first.
@@ -356,8 +356,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(presented.values.last?.vaults.map(\.path), [vaults + "/shared/llm.yaml", vaults + "/web/dev.yaml"])
 
         // An existing vault in another format is found, and updated rather than shadowed.
-        XCTAssertEqual(try cli("set", "--file", "web/staging.json", "ONE", input: "v").status, 0)
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "staging", "TWO", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "web/staging.json", "ONE", input: "v").status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "staging", "TWO", input: "v").stderr, "")
         XCTAssertEqual(try cli("keys", "-p", "web", "-e", "staging").stdout, "ONE\nTWO\n")
         XCTAssertEqual(try cli("list").stdout, "shared/llm.yaml\nweb/dev.yaml\nweb/staging.json\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: vaults + "/web/staging.yaml"))
@@ -529,7 +529,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             try self.start("/bin/sh", [worker, Self.cliPath] + arguments, input: input)()
         }
         let a = try vault("a.env", ["SHARED": "from-a"])
-        XCTAssertEqual(try inWorker(["set", "--file", a, "ONLY_A"], "x").stderr, "")
+        XCTAssertEqual(try inWorker(["set", "--name", "示例", "--file", a, "ONLY_A"], "x").stderr, "")
         service.lockNow()
         let b = try vault("b.env", ["SHARED": "from-b"])
         let alias = directory + "/alias.env"

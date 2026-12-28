@@ -19,6 +19,7 @@ Repository engineering constraints for **NanoKey**.
 - `config` variables need no approval and no master key, but every such read and write must be in the audit log before it takes effect; if the log cannot be written, refuse. Never make `config` a default or a whole-file level. Moving an encrypted variable to `config` always needs a one-time approval with Touch ID. A name found both encrypted and in `config` is an error.
 - `audit.log` never records a secret or `config` value, `argv`, the arguments of `run` or the text of `--reason`; processes appear by name and PID only.
 - Every screen lock wipes every master key. A cached value is served only while the vault's SHA-256 is unchanged and the variable's current level is not above the approved one.
+- `set` must refuse a variable without a name (`--name`, `.nanokey.json` or a comment); the agent enforces this too. Reading never depends on one. Names and descriptions are unsigned text from the repository: always show them through `DisplayText.plain`, next to the variable name, and save them only after the value is stored.
 - Damaged `.nanokey.json` settings are an error, never the default level. Taking a variable from `asset` to `standard` always needs a one-time approval with Touch ID.
 
 ## Public Repository Zero-Privacy Hard Rule

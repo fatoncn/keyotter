@@ -10,11 +10,16 @@ public struct VaultKeyEntry: Equatable, Hashable, Sendable {
     public let risk: RiskLevel
     /// The bound directory that `vaultRelativePath` starts from.
     public let vaultName: String
+    /// What people call it, and what it is for.
+    public let displayName: String?
+    public let description: String?
 
     public init(
         vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, risk: RiskLevel = .standard,
-        vaultName: String = KeyStore.defaultName
+        vaultName: String = KeyStore.defaultName, displayName: String? = nil, description: String? = nil
     ) {
+        self.displayName = displayName
+        self.description = description
         self.vaultName = vaultName
         self.vaultRelativePath = vaultRelativePath
         self.fullPath = fullPath
@@ -41,7 +46,7 @@ public struct VaultIndex: Sendable {
     /// The names of all bound directories.
     public let vaultNames: [String]
     public let entries: [VaultKeyEntry]
-    private let searchable: [(key: String, path: String)]
+    private let searchable: [(key: String, name: String, path: String, description: String)]
 
     /// Whether an entry has to say which directory it is from.
     public var showsVaultNames: Bool { vaultNames.contains { $0 != KeyStore.defaultName } }
@@ -53,7 +58,10 @@ public struct VaultIndex: Sendable {
         self.vaultNames = vaultNames
         let showsVaultNames = vaultNames.contains { $0 != KeyStore.defaultName }
         searchable = entries.map {
-            (Self.folded($0.keyName), Self.folded((showsVaultNames ? $0.vaultName + "/" : "") + $0.vaultRelativePath))
+            (
+                Self.folded($0.keyName), Self.folded($0.displayName ?? ""),
+                Self.folded((showsVaultNames ? $0.vaultName + "/" : "") + $0.vaultRelativePath), Self.folded($0.description ?? "")
+            )
         }
     }
 
@@ -75,17 +83,20 @@ public struct VaultIndex: Sendable {
                 let risk = FileRisk(path: vault.path, tier: vault.tier(in: directory), directory: directory, policy: policy)
                 try risk.requireNoConflict(with: vault.keys)
                 entries += (vault.keys + risk.configs.keys.sorted()).map {
-                    VaultKeyEntry(
+                    let meta = risk.meta(of: $0, in: vault)
+                    return VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),
-                        vaultName: binding.name
+                        vaultName: binding.name, displayName: meta.name, description: meta.description
                     )
                 }
             }
             for relative in policy.configVaults(missingIn: directory) {
                 entries += (policy.configs[relative] ?? [:]).keys.sorted().map {
-                    VaultKeyEntry(
+                    let meta = policy.meta[relative]?[$0]
+                    return VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: directory + "/" + relative, keyName: $0,
-                        tier: EnvironmentTier(vaultPath: relative), risk: .config, vaultName: binding.name
+                        tier: EnvironmentTier(vaultPath: relative), risk: .config, vaultName: binding.name,
+                        displayName: meta?.name, description: meta?.description
                     )
                 }
             }
@@ -112,25 +123,26 @@ public struct VaultIndex: Sendable {
 
     // MARK: Search
 
-    /// Every word of the query has to match the variable or its vault. Best matches first; equal ones keep
+    /// Every word of the query has to match the variable, what people call it, its description or its vault. Best matches first; equal ones keep
     /// the order of `entries`.
     public func search(_ query: String, limit: Int = 50) -> [VaultKeyEntry] {
         let words = Self.folded(query).split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return [] }
         var matches: [(offset: Int, score: Int)] = []
         for (offset, candidate) in searchable.enumerated() {
-            let scores = words.compactMap { Self.score($0, key: candidate.key, path: candidate.path) }
+            let scores = words.compactMap { Self.score($0, in: candidate) }
             if scores.count == words.count { matches.append((offset, scores.reduce(0, +))) }
         }
         matches.sort { ($1.score, $0.offset) < ($0.score, $1.offset) }
         return matches.prefix(limit).map { entries[$0.offset] }
     }
 
-    private static func score(_ word: String, key: String, path: String) -> Int? {
-        if key.hasPrefix(word) { return 4 }
-        if key.contains(word) { return 3 }
-        if path.contains(word) { return 2 }
-        return isSubsequence(word, of: key) || isSubsequence(word, of: path) ? 1 : nil
+    private static func score(_ word: String, in entry: (key: String, name: String, path: String, description: String)) -> Int? {
+        if entry.key.hasPrefix(word) || entry.name.hasPrefix(word) { return 4 }
+        if entry.key.contains(word) || entry.name.contains(word) { return 3 }
+        if entry.path.contains(word) || entry.description.contains(word) { return 2 }
+        // Not in the descriptions: most words can be picked out of a long sentence.
+        return [entry.key, entry.name, entry.path].contains { isSubsequence(word, of: $0) } ? 1 : nil
     }
 
     private static func isSubsequence(_ word: String, of text: String) -> Bool {

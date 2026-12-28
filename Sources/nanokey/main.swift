@@ -11,9 +11,10 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   nanokey config [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
   nanokey config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   nanokey list [-v <密钥库> | --all]
-  nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>)
+  nanokey keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
   nanokey set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <config|standard|asset>]
-               [--scope <范围>] [--reason <用途>] <键名>
+               --name <名称> [--desc <描述>] [--scope <范围>] [--reason <用途>] <键名>
+  nanokey meta [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) <键名> [--name <名称>] [--desc <描述> | --clear-desc]
   nanokey risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
   nanokey run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
@@ -25,9 +26,10 @@ nanokey：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用 default。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
-多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk 改等级时相同。
-危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。
-risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。
+名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
+已有名称的键改值时可省略 --name，旧键缺名称时用 nanokey meta 补上，不弹窗。
+危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
 配置 config 用于非密钥的值：明文存在 .nanokey.json 里并随 Git 同步，读写都不弹窗，只记调用日志。只能逐个键设置，仓库必须私有；
 凭据一律用 standard 或 asset。已加密的键改为 config 要用户确认；改回加密后，旧明文仍留在 Git 历史里。
 
@@ -35,7 +37,7 @@ AI agent 调用规范（你组装请求，人只把关）：
 1. 先自查。以下三条不解密、不弹窗：
      nanokey status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 NanoKey.app
      nanokey list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
-     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]，配置标 [config]
+     nanokey keys -p myapp -e dev        可用的变量名（或 nanokey keys --file <保险库>），资产类标 [asset]，配置标 [config]；加 --desc 附上名称和描述
 2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
      nanokey run -p myapp -e dev --only API_TOKEN,DB_URL --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
@@ -54,7 +56,7 @@ AI agent 调用规范（你组装请求，人只把关）：
    调用超时至少留 130 秒，另加命令自身的耗时。
 6. 被拒就停。退出码 1 且 stderr 以「nanokey: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
    严禁自动重试、反复弹窗。
-7. 写入秘密走管道，不放进命令行参数：printf '%s' "$VAL" | nanokey set -p myapp -e dev <键名>
+7. 写入秘密走管道，不放进命令行参数：printf '%s' "$VAL" | nanokey set -p myapp -e dev --name '测试接口令牌' --desc '只读' <键名>
    多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认库也要写 -v default；不确定写到哪个库就先问用户。
 
 退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
@@ -137,6 +139,27 @@ struct Options {
             throw UsageError(message: "--reason 最长 \(RequestHints.maximumReasonLength) 字符")
         }
         return reason
+    }
+
+    /// `--name` and `--desc`, also as `--name=<text>`. An empty one is a mistake, not a way to delete it.
+    mutating func meta() throws -> KeyMeta {
+        let (name, description) = (try text("--name"), try text("--desc"))
+        do { return try KeyMeta(name: name, description: description) } catch { throw UsageError(message: error.localizedDescription) }
+    }
+
+    private mutating func text(_ option: String) throws -> String? {
+        var found: [String] = []
+        while let index = arguments.firstIndex(where: { $0 == option || $0.hasPrefix(option + "=") }) {
+            let argument = arguments.remove(at: index)
+            if argument != option {
+                found.append(String(argument.dropFirst(option.count + 1)))
+            } else if index < arguments.count, !arguments[index].hasPrefix("--") {
+                found.append(arguments.remove(at: index))
+            } else { throw UsageError(message: "\(option) 缺少取值") }
+        }
+        guard found.count <= 1 else { throw UsageError(message: "\(option) 只能出现一次") }
+        guard found.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true else { throw UsageError(message: "\(option) 不能为空") }
+        return found.first
     }
 
     mutating func flag(_ name: String) -> Bool {
@@ -278,17 +301,19 @@ func setValue(_ options: inout Options) throws {
         guard let level = RiskLevel(rawValue: name) else { throw UsageError(message: "--risk 只能是 config、standard 或 asset") }
         return level
     }
+    let meta = MetaChange(try options.meta())
     let key = try options.positional("键名")
     try options.finish()
     let (file, isProject) = try argument.resolve(forWriting: "set")
     let directory = (file as NSString).deletingLastPathComponent
     let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
+    try vault.requireName(of: key, with: meta)
     // What is `config` stays so unless `--risk` says otherwise.
     if risk == .config || (risk == nil && vault.configs[key] != nil) {
         guard requested == nil else { throw NanoKeyError("配置不加密，不能用 --key") }
         try vault.levels.requireConfigurable()
-        return try setConfig(key, in: vault, file: file, risk: risk, hints: hints)
+        return try setConfig(key, meta, in: vault, file: file, risk: risk, hints: hints)
     }
     // One that holds nothing but `config` variables needs no directory until now.
     if !isProject, vault.configs.isEmpty, access(directory, F_OK) != 0 {
@@ -310,16 +335,14 @@ func setValue(_ options: inout Options) throws {
     }
     let value = try readValue(of: key)
     if exists {
-        _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
+        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
     } else if let masterKey {
         let wasConfig = vault.configs[key] != nil
         try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) { _ in
             if wasConfig {
-                try vault.encryptIntoNewFile(value, change, recipient: masterKey.recipient, sops: SopsAdapter())
+                try vault.encryptIntoNewFile(value, change, meta: meta, recipient: masterKey.recipient, sops: SopsAdapter())
             } else {
-                try Vault.withDirectory(for: file) {
-                    try SopsAdapter().createVault(at: file, key: key, value: value, recipient: masterKey.recipient)
-                }
+                try vault.create(key, value, meta: meta, recipient: masterKey.recipient, sops: SopsAdapter())
             }
         }
         // Only now does the file have a canonical path to save the level under.
@@ -330,7 +353,7 @@ func setValue(_ options: inout Options) throws {
         }
     }
     if vault.configs[key] != nil { warnAboutHistory(key) }
-    print("已加密写入 \(key)")
+    print("已加密写入 \(key)" + (vault.levels.isConfigurable || meta.isEmpty ? "" : "。这个文件不在已绑定的密钥库里，名称和描述没有保存"))
 }
 
 func readValue(of key: String) throws -> String {
@@ -342,15 +365,15 @@ func readValue(of key: String) throws -> String {
 }
 
 /// Stores a value in plain text, through the app if it runs. Only replacing an encrypted value depends on it.
-func setConfig(_ key: String, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints) throws {
+func setConfig(_ key: String, _ meta: MetaChange, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints) throws {
     let isEncrypted = vault.file?.keys.contains(key) == true
     if isEncrypted { _ = try ask(.status) }
     let value = try readValue(of: key)
     do {
-        _ = try ask(.set(file: file, key: key, value: value, risk: risk, hints: hints))
+        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
     } catch let error as NanoKeyError where error == AgentClient.notRunning && !isEncrypted {
         try recorded(.write, [key], in: vault, .config, isConfigAccess: true) {
-            try vault.levels.saveConfig(key, value, log: $0.requireConfigAccess)
+            try vault.levels.saveConfig(key, value, meta: meta, log: $0.requireConfigAccess)
         }
     }
     print("已明文写入配置 \(key)")
@@ -427,6 +450,33 @@ func showOrSetRisk(_ options: inout Options) throws {
     if let key { return describe(key, key) }
     describe(vault.path, nil)
     vault.keys.forEach { describe("  " + $0, $0) }
+}
+
+/// Neither changes a vault nor needs a key, so neither the agent nor an approval is involved.
+func showOrSetMeta(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let clearsDescription = options.flag("--clear-desc")
+    let change = MetaChange(try options.meta(), clearsDescription: clearsDescription)
+    let key = try options.positional("键名")
+    try options.finish()
+    guard !clearsDescription || change.given.description == nil else { throw UsageError(message: "--desc 和 --clear-desc 不能同时使用") }
+
+    let file = try argument.resolve(forWriting: change.isEmpty ? nil : "meta").path
+    let load = { try Vault(path: file, config: KeyStore.standard.loadConfig()) }
+    var vault = try load()
+    guard vault.keys.contains(key) else { throw NanoKeyError("保险库里没有「\(DisplayText.plain(key))」") }
+    if !change.isEmpty {
+        try vault.requireName(of: key, with: change)
+        try vault.levels.saveMeta(change, of: key)
+        vault = try load()
+    }
+    let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
+    let describe = { (title: String, text: String?, saved: String?) in
+        print("\(title)：" + (text.map { "\(DisplayText.plain($0))（\(saved == nil ? "文件注释" : ".nanokey.json")）" } ?? "未填写"))
+    }
+    describe("名称", meta.name, saved.name)
+    describe("描述", meta.description, saved.description)
+    if clearsDescription, meta.description != nil { fputs("nanokey: 已清除 .nanokey.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
@@ -617,13 +667,17 @@ func main(_ arguments: [String]) throws {
     case "list": try listVaults(&options)
     case "keys":
         let argument = try options.vault()
+        let showsMeta = options.flag("--desc")
         try options.finish()
         let vault = try Vault(path: argument.resolve().path, config: KeyStore.standard.loadConfig())
         for key in vault.keys {
             let level = vault.levels.level(of: key)
-            print(DisplayText.plain(key) + (level == .standard ? "" : " [\(level.rawValue)]"))
+            let meta = showsMeta ? vault.meta(of: key) : nil
+            let columns = meta.map { [$0.name, $0.description].map { "\t" + DisplayText.plain($0 ?? "") }.joined() } ?? ""
+            print(DisplayText.plain(key) + (level == .standard ? "" : " [\(level.rawValue)]") + columns)
         }
     case "set": try setValue(&options)
+    case "meta": try showOrSetMeta(&options)
     case "risk": try showOrSetRisk(&options)
     case "run": try run(&options, command: split.command)
     case "revoke":

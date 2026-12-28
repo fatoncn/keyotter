@@ -10,6 +10,8 @@ public struct VaultFile: Sendable {
     let requestedPath: String
     public let format: VaultFormat
     public let keys: [String]
+    /// What the plain comments right above a variable say about it. Nothing vouches for them.
+    let comments: [String: KeyMeta]
     /// The age public keys the file says it is encrypted to.
     public let recipients: [String]
     /// Also considers the requested name: a link called `prod.yaml` is production wherever it leads.
@@ -36,6 +38,7 @@ public struct VaultFile: Sendable {
         let contents = try SopsKeyParser.contents(of: data, format: format)
         keys = contents.entries.map(\.name)
         recipients = contents.recipients
+        comments = Dictionary(uniqueKeysWithValues: contents.entries.lazy.filter { !$0.meta.isEmpty }.map { ($0.name, $0.meta) })
     }
 
     /// Like `tier`, and in `directory`, a vault directory, every directory above the requested name counts too.
@@ -224,29 +227,30 @@ public struct SopsAdapter: Sendable {
         var plain = try JSONEncoder().encode(value)
         let input = SecretBuffer(consuming: &plain)
         defer { input.wipe() }
-        try edit(vault, "set", ["--value-stdin"], key: key, input: input, secret: secret, broker: broker) {
+        try edit(vault, vault.data, "set", ["--value-stdin"], key: key, input: input, secret: secret, broker: broker) {
             try Self.requireEncrypted(key, in: $0, format: vault.format)
             return true
         }
     }
 
-    /// Deletes a variable, and the file along with its last one: an empty vault would only be in the way of a new one.
+    /// Deletes a variable with the comments that describe it, and the file along with its last one: an empty vault would only be in the way of a new one.
     func remove(_ vault: VaultFile, key: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
-        try edit(vault, "unset", [], key: key, input: SecretBuffer(text: ""), secret: secret, broker: broker) {
+        let data = try SopsKeyParser.removingMeta(of: key, from: vault.data, format: vault.format)
+        try edit(vault, data, "unset", [], key: key, input: SecretBuffer(text: ""), secret: secret, broker: broker) {
             let left = try SopsKeyParser.contents(of: $0, format: vault.format).entries.map(\.name)
             guard left == vault.keys.filter({ $0 != key }) else { throw NanoKeyError("sops 没有正确删除「\(key)」，已放弃写入") }
             return !left.isEmpty
         }
     }
 
-    /// Edits a ciphertext copy next to the vault, then renames it into place, or deletes the vault when `check`
+    /// Edits `data`, a ciphertext copy, next to the vault, then renames it into place, or deletes the vault when `check`
     /// returns false.
     private func edit(
-        _ vault: VaultFile, _ command: String, _ options: [String], key: String, input: SecretBuffer, secret: SecretBuffer,
+        _ vault: VaultFile, _ data: Data, _ command: String, _ options: [String], key: String, input: SecretBuffer, secret: SecretBuffer,
         broker: SopsKeyBroker, check: (Data) throws -> Bool
     ) throws {
         let copy = AtomicFile.temporarySibling(of: vault.path)
-        try AtomicFile.write(vault.data, to: copy, mode: 0o600, replacing: false)
+        try AtomicFile.write(data, to: copy, mode: 0o600, replacing: false)
         defer { unlink(copy) }
         let type = vault.format.rawValue
         _ = try runWithKey(
@@ -268,7 +272,7 @@ public struct SopsAdapter: Sendable {
 
     /// Refuses to store a value that sops left in plain text, e.g. because of a vault's own encryption rules.
     private static func requireEncrypted(_ key: String, in data: Data, format: VaultFormat) throws {
-        guard try SopsKeyParser.contents(of: data, format: format).entries.contains(.init(name: key, isEncrypted: true)) else {
+        guard try SopsKeyParser.contents(of: data, format: format).entries.contains(where: { $0.name == key && $0.isEncrypted }) else {
             throw NanoKeyError("sops 没有加密「\(key)」，已放弃写入")
         }
     }

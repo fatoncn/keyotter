@@ -34,7 +34,7 @@
 2. **登录钥匙串挡不住同一用户的进程。** 用 `/usr/bin/security` 存进去的条目默认信任这个工具本身，任何以你的身份运行的程序都能调用它静默读取。NanoKey 的主密钥由安全隔区封存，每次解封都要通过 Touch ID 或登录密码。
 3. **没有后端，也不锁定你。** 保险库就是标准的 SOPS 文件，放进私有 Git 仓库即可同步。有恢复码就能脱离 NanoKey，在任何平台用原生 `sops` 解密。
 
-**工作方式**：进程执行 `nanokey run` → 弹窗用三行说清用哪些密钥、执行什么命令、从哪里来 → 你选择放行范围并验证 Touch ID → `sops` 解密，变量注入弹窗里展示的那个程序。点「查看完整路径与进程链」可以核对[全部细节](docs/images/approval-details.png)；要执行的程序不在常规位置时，会给出警示并自动展开。
+**工作方式**：进程执行 `nanokey run` → 弹窗说清用哪些密钥（名称、用途和变量名）、执行什么命令、从哪里来 → 你选择放行范围并验证 Touch ID → `sops` 解密，变量注入弹窗里展示的那个程序。点「查看完整路径与进程链」可以核对[全部细节](docs/images/approval-details.png)；要执行的程序不在常规位置时，会给出警示并自动展开。
 
 ## 安装与快速开始
 
@@ -97,7 +97,7 @@ open /Applications/NanoKey.app
 3. 存一个密钥，用起来：
 
    ```sh
-   nanokey set -p webapp -e dev API_TOKEN
+   nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
    nanokey run -p webapp -e dev --reason '跑集成测试' -- pnpm test:integration
    ```
 
@@ -108,7 +108,7 @@ open /Applications/NanoKey.app
 要把密钥填进网页或其他应用的输入框，不用打开终端：
 
 1. 光标停在输入框里，按 `⌥⌘K`，或点菜单栏的「快速填密…」。
-2. 搜索框为空时列出最近使用的 5 条；输入变量名或项目名可跨保险库搜索，例如 `webapp token`。
+2. 搜索框为空时列出最近使用的 5 条；输入名称、变量名、描述或项目名可跨保险库搜索，例如 `webapp token`。
 3. 用 `↑` `↓` 选择，按 `↵` 填入，按 `⌥↵` 仅复制，按 `Esc` 关闭。每次都要验证 Touch ID，标为「配置」的变量除外。
 
 自动填入需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许 NanoKey；安装包没有开发者签名，升级后需要重新允许一次。没有授权也能用：密钥会复制到剪贴板，由你按 `⌘V` 粘贴，30 秒后自动清空。面板搜索所有密钥库，有多个时会标出每一条属于哪个。
@@ -185,7 +185,7 @@ nanokey import --key work --vault-dir ~/work-secrets
 恢复码同样只显示一次，请与个人的分开保存。原来的主密钥和默认目录不受影响，它们的名称都是 `default`。
 
 ```sh
-nanokey set -v work -p api -e dev API_TOKEN
+nanokey set -v work -p api -e dev --name '接口令牌' API_TOKEN
 nanokey run -v work -p api -e dev -- pnpm dev
 nanokey list --all                 # default:webapp/dev.yaml、work:api/dev.yaml …
 nanokey recipient --key work       # 公钥，发给同事用来加密文件
@@ -214,7 +214,7 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 - 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
 - 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
 - 退出码 1 且 stderr 以 `nanokey: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
-- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev API_TOKEN`；有多个密钥库或多把主密钥时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
+- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN`；新密钥必须带 `--name`，写人能看懂的名称；有多个密钥库或多把主密钥时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
 ```
 
 ### 4. 用危险等级区分配置、普通和资产类
@@ -241,17 +241,48 @@ nanokey risk -p webapp -e dev                          # 查看每个变量的�
 nanokey risk --file shared/billing.yaml asset          # 整个文件
 nanokey risk -p webapp -e dev STRIPE_API_KEY asset     # 单个变量，优先于文件的设置
 nanokey risk -p webapp -e dev STRIPE_API_KEY default   # 取消单独设置
-nanokey set -p webapp -e dev --risk asset STRIPE_API_KEY
-printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config API_BASE_URL
+nanokey set -p webapp -e dev --risk asset --name '支付密钥' STRIPE_API_KEY
+printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config --name '接口地址' API_BASE_URL
 ```
 
 - 从资产类降为普通，或把已加密的变量降为配置时，要在弹窗里用 Touch ID 确认，且只能单次放行。普通调为资产类不用确认；配置调回普通或资产类要写入保险库，需要一次写入授权。
 - 配置和加密变量可以混在同一个保险库里，`run` 会合并注入，只为加密的部分弹窗。同一个变量名不能两边都有，否则 NanoKey 会停止操作。
-- 设置存在密钥库目录的 `.nanokey.json` 里，请和保险库一起提交到 Git。它含路径、变量名、等级，以及配置变量的明文值。文件损坏时 NanoKey 会停止操作，不会当成普通处理。
-- 给保险库文件改名或移动后，要重新设置等级。
+- 设置存在密钥库目录的 `.nanokey.json` 里，请和保险库一起提交到 Git。它含路径、变量名、等级、名称和描述，以及配置变量的明文值。文件损坏时 NanoKey 会停止操作，不会当成普通处理。
+- 给保险库文件改名或移动后，要重新设置等级、名称和描述。
 - 不在任何密钥库里的文件不能设置等级，只按最后一级目录名和文件名判断。
 
-### 5. 四档授权范围怎么选
+### 5. 给每个密钥起一个看得懂的名称
+
+弹窗和快速填密先显示名称和描述，再显示变量名，这样不用猜 `API_TOKEN` 是哪一个。
+
+```sh
+nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
+nanokey meta -p webapp -e dev API_TOKEN                        # 查看名称、描述和来源
+nanokey meta -p webapp -e dev API_TOKEN --name '新名称'         # 修改；描述用 --desc 或 --clear-desc
+nanokey keys -p webapp -e dev --desc                           # 变量名、名称、描述，以制表符分隔
+```
+
+- **名称必填**：用 `set` 新建变量，或修改还没有名称的旧变量时，必须带 `--name`，否则报错。已有名称的变量改值时可以省略，名称不变。描述选填。读取和运行不受影响，没有名称的旧变量在弹窗里标「未填名称」。
+- 名称最长 60 字符，描述最长 200 字符，都是一行**明文**，随 Git 同步，不要写入秘密。
+- 它们存在 `.nanokey.json` 的 `meta` 里。用 `nanokey meta` 修改不弹窗，不改动保险库文件，已有授权继续有效：
+
+  ```json
+  { "version": 1, "meta": { "webapp/dev.yaml": { "API_TOKEN": { "name": "测试环境接口令牌", "description": "仅只读权限" } } } }
+  ```
+
+- 没有填写的那一项，改用 YAML 或 `.env` 文件里变量正上方的明文注释，中间不能有空行：
+
+  ```yaml
+  # 名称：测试环境接口令牌
+  # 用途：仅只读权限
+  API_TOKEN: ENC[…]
+  ```
+
+  名称可写作「名称」「名字」「Name」，描述可写作「用途」「描述」「说明」「Purpose」「Description」，中英文冒号都可以。SOPS 默认会加密注释，加密后就读不到了；想保留明文注释，文件要用 `--encrypted-regex` 之类的规则加密。NanoKey 新建的文件请用 `--name` 和 `--desc`。
+- 不在任何密钥库里的文件没有地方保存名称：`set` 仍要求 `--name` 并显示在弹窗里，但不会保存。
+- 多台设备同步时，请先全部升级到 v0.7.0：更早的版本遇到 `meta` 会停止读写这个密钥库。
+
+### 6. 四档授权范围怎么选
 
 | 范围 | 适合 | 有效期 | 风险边界 |
 | --- | --- | --- | --- |
@@ -268,7 +299,7 @@ printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk conf
 - 要立即收回**全部**授权，打开菜单按 `⌘L`（即「授权管理与收回 → 收回全部免弹授权（清内存）」），或执行 `nanokey lock`。
 - 没有 Touch ID 或指纹识别失败时，系统会改用登录密码。
 
-### 6. 多台设备与其他平台
+### 7. 多台设备与其他平台
 
 **第二台 Mac**：安装 NanoKey，选「导入恢复码…」，克隆私有仓库，再执行 `nanokey config --vault-dir`。两台机器用同一把主密钥，各自由本机的安全隔区封存。其他主密钥用 `nanokey import --key <名称> --vault-dir <目录>` 逐把导入。
 
@@ -300,9 +331,10 @@ unset SOPS_AGE_KEY
 | `nanokey status` | 运行状态、主密钥、密钥库、现有授权 | 否 |
 | `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
 | `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
-| `nanokey keys -p webapp -e dev` | 列出变量名，不解密；资产类标 `[asset]`，配置标 `[config]` | 否 |
+| `nanokey keys -p webapp -e dev` | 列出变量名，不解密；资产类标 `[asset]`，配置标 `[config]`；加 `--desc` 附上名称和描述 | 否 |
+| `nanokey meta -p webapp -e dev API_TOKEN`，后面可加 `--name <名称>`、`--desc <描述>` 或 `--clear-desc` | 查看或修改名称和描述。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 否 |
 | `nanokey risk -p webapp -e dev`，后面可加 `[变量名] [config\|standard\|asset\|default]` | 查看或修改危险等级。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 降低等级，或把配置改为加密时 |
-| `nanokey set -p webapp -e dev API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时，配置除外 |
+| `nanokey set -p webapp -e dev --name <名称> [--desc <描述>] API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。已有名称时可省略 `--name`。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时，配置除外 |
 | `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时，配置除外 |
 | `nanokey log`，可加 `--limit <条数>`、`--json` | 查看本机的调用日志，默认最近 50 条，最多 1000 条 | 否 |
 | `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
@@ -316,7 +348,7 @@ unset SOPS_AGE_KEY
 
 | 选项 | 说明 |
 | --- | --- |
-| `-v <密钥库>` | 在这个密钥库里找，`list`、`keys`、`set` 也支持。不写时用当前目录所在的密钥库，否则用默认的；多个密钥库或多把主密钥时，`set` 不能省略 |
+| `-v <密钥库>` | 在这个密钥库里找，`list`、`keys`、`set`、`meta`、`risk` 也支持。不写时用当前目录所在的密钥库，否则用默认的；多个密钥库或多把主密钥时，写入和修改不能省略 |
 | `-p <项目> -e <环境>` | 密钥库目录里的 `<项目>/<环境>.yaml`，没有时依次找 `.yml`、`.json`、`.env`。与 `--file` 同用时排在最后，同名变量以它为准 |
 | `--file <保险库>` | 可重复。在密钥库目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有密钥库时，按普通路径处理 |
 | `--only K1,K2` | 只取这几个变量 |
@@ -374,6 +406,7 @@ NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文
 - **命令再去调用的程序。** 弹窗核实的是直接执行的那个程序。脚本内部调用的其他命令仍按继承来的 `PATH` 查找，去掉注入变量的名单也无法穷尽所有工具。对来源不可信的调用方，请要求 `--pristine`。
 - **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `NanoKey.app` 会拿到密钥；被替换的 `keystore.json`、`keys/` 或 `config.json` 会让新建的保险库加密给别人。
 - **直接改动等级设置。** `.nanokey.json` 是明文，同一用户的程序或一次 `git pull` 都能把资产类改成普通，不会弹窗；只有通过 `nanokey` 降级才需要确认。合并别人的改动前请看清这个文件。
+- **改动名称和描述。** `.nanokey.json` 的 `meta` 和保险库里的注释都是没有签名的仓库内容，SOPS 也不校验注释。同一用户的程序或一次 `git pull` 都能把它们改成误导人的文字，所以弹窗始终同时显示变量名和文件；放行前请一并核对。
 - **读取配置变量。** 标为配置的变量是明文，同一用户的任何程序都能直接读写 `.nanokey.json`，既不弹窗，也不会留下日志。
 - **改动调用日志。** 日志用来事后回看，不是防篡改的证据：同一用户的程序可以修改或删除它，绕过 NanoKey 直接用 `sops` 解密也不会被记录。
 - **剪贴板。** 快速填密会短暂经过剪贴板：自动填入 2 秒，仅复制 30 秒。这段时间里，同一用户的其他程序可以读到它；不遵守防历史标记的剪贴板管理器也可能记录下来。

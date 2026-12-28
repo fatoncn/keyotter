@@ -5,7 +5,7 @@ public enum AgentRequest: Codable, Sendable {
     case status
     /// `executable` is what the client will execute once it gets the values.
     case run(files: [String], only: [String]?, executable: ResolvedExecutable, pristine: Bool, hints: RequestHints)
-    case set(file: String, key: String, value: String, risk: RiskLevel?, hints: RequestHints)
+    case set(file: String, key: String, value: String, meta: MetaChange?, risk: RiskLevel?, hints: RequestHints)
     /// Only needed when the master key is: to lower a level, or to move a `config` variable into an existing vault.
     case risk(file: String, change: RiskChange, hints: RequestHints)
     case revoke(id: String?)

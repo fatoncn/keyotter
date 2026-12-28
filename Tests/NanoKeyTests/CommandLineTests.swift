@@ -86,7 +86,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     }
 
     func testSetRejectsValueInArguments() throws {
-        let output = try cli("set", "--file", directory + "/a.env", "KEY", "hunter2")
+        let output = try cli("set", "--name", "示例", "--file", directory + "/a.env", "KEY", "hunter2")
         XCTAssertEqual(output.status, 2)
         XCTAssertFalse((output.stdout + output.stderr).contains("hunter2"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/a.env"))
@@ -123,8 +123,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let mode = try FileManager.default.attributesOfItem(atPath: directory + "/config.json")[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
 
-        XCTAssertEqual(try cli("set", "--file", "work.yaml", "IN_DEFAULT", input: "v", in: other).status, 0)
-        XCTAssertEqual(try cli("set", "--file", "./work.yaml", "IN_CWD", input: "v", in: other).status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "work.yaml", "IN_DEFAULT", input: "v", in: other).status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "./work.yaml", "IN_CWD", input: "v", in: other).status, 0)
         XCTAssertEqual(try cli("keys", "--file", "work.yaml", in: other).stdout, "IN_DEFAULT\n")
         XCTAssertEqual(try cli("keys", "--file", vaults + "/work.yaml").stdout, "IN_DEFAULT\n")
         XCTAssertEqual(try cli("keys", "--file", "./work.yaml", in: other).stdout, "IN_CWD\n")
@@ -138,8 +138,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try KeyStore(directory: directory).create(
             secret: try SopsAdapter().generateMasterKey(), sealer: InMemoryKeySealer(), sops: SopsAdapter(), vaultDirectory: vaults
         )
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "ONE", input: "v").stderr, "")
-        XCTAssertEqual(try cli("set", "--file", "llm.yaml", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "llm.yaml", "ONE", input: "v").stderr, "")
         XCTAssertEqual(try cli("list").stdout, "llm.yaml\nweb/dev.yaml\n")
     }
 
@@ -213,7 +213,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     }
 
     func testSetExplainsAMissingDirectory() throws {
-        let output = try cli("set", "--file", directory + "/missing/x.yaml", "KEY", input: "v")
+        let output = try cli("set", "--name", "示例", "--file", directory + "/missing/x.yaml", "KEY", input: "v")
         XCTAssertEqual(output.status, 1)
         XCTAssertEqual(output.stderr, "nanokey: 目录不存在：\(directory)/missing，请先创建目录或改用 -p/-e\n")
     }
@@ -229,7 +229,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             XCTAssertEqual(try start(Self.cliPath, arguments)().status, 2, "\(arguments)")
         }
         // Refused before anything is created.
-        XCTAssertEqual(try cli("set", "-p", "web", "-e", "dev", "KEY", input: "v").status, 1)
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "KEY", input: "v").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/web"))
     }
 

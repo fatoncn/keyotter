@@ -351,12 +351,19 @@ struct QuickFillView: View {
     private func row(_ entry: VaultKeyEntry, isSelected: Bool) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: DisplayText.plain(entry.keyName)).font(.system(.body, design: .monospaced).weight(.medium))
-                    .foregroundStyle(isSelected ? Color.white : Color.primary)
-                Text(verbatim: Self.vaultName(entry, showsVault: model.showsVaultNames)).font(.caption)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let name = entry.displayName {
+                        Text(verbatim: DisplayText.plain(name)).font(.body.weight(.medium)).truncationMode(.tail)
+                        Text(verbatim: DisplayText.plain(entry.keyName)).font(.caption.monospaced()).opacity(0.7)
+                    } else {
+                        Text(verbatim: DisplayText.plain(entry.keyName)).font(.system(.body, design: .monospaced).weight(.medium))
+                    }
+                }
+                .foregroundStyle(isSelected ? Color.white : Color.primary).truncationMode(.middle)
+                Text(verbatim: Self.subtitle(entry, showsVault: model.showsVaultNames)).font(.caption).truncationMode(.tail)
                     .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
             }
-            .lineLimit(1).truncationMode(.middle)
+            .lineLimit(1)
             Spacer(minLength: 8)
             // The tinted badges would vanish on the selection color.
             TierBadge(tier: entry.tier, risk: entry.risk).background(isSelected ? Color.white : .clear, in: .capsule)
@@ -366,6 +373,10 @@ struct QuickFillView: View {
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    static func subtitle(_ entry: VaultKeyEntry, showsVault: Bool) -> String {
+        vaultName(entry, showsVault: showsVault) + (entry.description.map { " · " + DisplayText.plain($0) } ?? "")
     }
 
     /// "webapp / dev" for `webapp/dev.yaml`, or "work · webapp / dev" when there are several vault directories.

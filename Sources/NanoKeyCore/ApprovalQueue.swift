@@ -5,6 +5,10 @@ public struct VaultSummary: Equatable, Sendable {
     public let keys: [String]
     /// The bound directory it lies in, if any.
     public var vaultName: String?
+    /// What to call the variables, as far as known. The same name in another vault has its own.
+    public var meta: [String: KeyMeta] = [:]
+    /// Those of level `asset`.
+    public var assetKeys: Set<String> = []
 }
 
 /// What the user is asked to verify. Everything except `vaults` and `hints` comes from the kernel.

@@ -406,11 +406,11 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
 
     func testEachDirectoryUsesItsOwnKey() throws {
         try startService(deciding: .once)
-        XCTAssertEqual(try cli("set", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "mine").stderr, "")
-        XCTAssertEqual(try cli("set", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "theirs").stderr, "")
-        XCTAssertEqual(try cli("set", "--file", work + "/full.json", "ONE", input: "full").stderr, "")
-        XCTAssertEqual(try cli("set", "-v", "work", "-p", "cwd", "-e", "dev", "ONE", input: "cwd").stderr, "")
-        XCTAssertEqual(try cli("set", "--file", "./here.env", "ONE", input: "here", in: work + "/web").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "mine").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "theirs").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", work + "/full.json", "ONE", input: "full").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "work", "-p", "cwd", "-e", "dev", "ONE", input: "cwd").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", "./here.env", "ONE", input: "here", in: work + "/web").stderr, "")
         XCTAssertEqual(try recipients(personal + "/web/dev.yaml"), [defaultKey])
         for name in ["web/dev.yaml", "full.json", "cwd/dev.yaml", "web/here.env"] { XCTAssertEqual(try recipients(work + "/" + name), [workKey], name) }
 
@@ -424,7 +424,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertFalse(ApprovalSummary(request).label(for: request.vaults[0]).isExternal)
 
         // Updating keeps the key as well.
-        XCTAssertEqual(try cli("set", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "new").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "new").stderr, "")
         XCTAssertEqual(sealer.recipients.values.last, workKey)
         XCTAssertEqual(try recipients(work + "/web/dev.yaml"), [workKey])
         XCTAssertEqual(try read("-v", "work", "-p", "web", "-e", "dev").stdout, "new\n")
@@ -441,11 +441,11 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         }
         refuse(try read("--file", personal + "/a.yaml", "--file", work + "/b.yaml"), "一次 run 只能使用一把主密钥", #line)
         refuse(try read("--file", work + "/misplaced.yaml"), "收件人属于主密钥「default」", #line)
-        refuse(try cli("set", "--file", work + "/misplaced.yaml", "ONE", input: "x"), "收件人属于主密钥「default」", #line)
-        refuse(try cli("set", "--file", directory + "/new.yaml", "ONE", input: "x"), "--key <名称>", #line)
-        refuse(try cli("set", "--file", work + "/new.yaml", "--key", "default", "ONE", input: "x"), "只能使用主密钥「work」", #line)
-        refuse(try cli("set", "--file", work + "/b.yaml", "--key", "default", "ONE", input: "x"), "属于主密钥「work」", #line)
-        refuse(try cli("set", "-v", "work", "--file", personal + "/a.yaml", "ONE", input: "x"), "不在 -v 指定的密钥库里", #line)
+        refuse(try cli("set", "--name", "示例", "--file", work + "/misplaced.yaml", "ONE", input: "x"), "收件人属于主密钥「default」", #line)
+        refuse(try cli("set", "--name", "示例", "--file", directory + "/new.yaml", "ONE", input: "x"), "--key <名称>", #line)
+        refuse(try cli("set", "--name", "示例", "--file", work + "/new.yaml", "--key", "default", "ONE", input: "x"), "只能使用主密钥「work」", #line)
+        refuse(try cli("set", "--name", "示例", "--file", work + "/b.yaml", "--key", "default", "ONE", input: "x"), "属于主密钥「work」", #line)
+        refuse(try cli("set", "--name", "示例", "-v", "work", "--file", personal + "/a.yaml", "ONE", input: "x"), "不在 -v 指定的密钥库里", #line)
         refuse(try cli("keys", "-v", "gone", "--file", "a.yaml"), "没有名为「gone」的密钥库", #line)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/new.yaml"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: work + "/new.yaml"))
@@ -453,7 +453,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(presented.values.count, 0)
         XCTAssertEqual(sealer.recipients.values, [])
 
-        XCTAssertEqual(try cli("set", "--file", directory + "/new.yaml", "--key", "work", "ONE", input: "x").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", directory + "/new.yaml", "--key", "work", "ONE", input: "x").stderr, "")
         XCTAssertEqual(try recipients(directory + "/new.yaml"), [workKey])
     }
 
@@ -472,7 +472,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
                 ["-p", "web", "-e", "dev"], ["-p", "api", "-e", "dev"], ["--file", "web/dev.yaml"], ["--file", "api/dev.yaml"],
                 ["--file", "new.yaml"], ["--file", ".hidden.yaml"], ["-p", "web", "-e", "dev", "--key", "work"]
             ] {
-                let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: "x", directory: place)()
+                let output = try start(Self.cliPath, ["set", "--name", "示例"] + target + ["ONE"], input: "x", directory: place)()
                 XCTAssertEqual(output.status, 1, "\(target) in \(place)")
                 XCTAssertTrue(output.stderr.contains("set 必须用 -v <密钥库>") && output.stderr.hasSuffix("可选的密钥库：default、work\n"), output.stderr)
             }
@@ -483,7 +483,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
             (["--unknown", "ONE"], "缺少键名"), (["ONE", "--unknown"], "无法识别的参数"), (["--key"], "--key 缺少取值"),
             (["--file", "a.yaml", "ONE"], "二选一")
         ] {
-            let output = try start(Self.cliPath, ["set", "-p", "web", "-e", "dev"] + arguments, input: "x")()
+            let output = try start(Self.cliPath, ["set", "--name", "示例", "-p", "web", "-e", "dev"] + arguments, input: "x")()
             XCTAssertEqual(output.status, 2, "\(arguments)")
             XCTAssertTrue(output.stderr.split(separator: "\n")[0].contains(part), output.stderr)
             XCTAssertFalse(output.stderr.contains("secretval"))
@@ -502,7 +502,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
                 (["-v", "work", "--file", "llm.yaml"], personal), (["--file", work + "/full/dev.yaml"], personal),
                 (["--file", "./dot.yaml"], work), (["--file", "../up.yaml"], work + "/web")
             ] {
-                let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: value, directory: place)()
+                let output = try start(Self.cliPath, ["set", "--name", "示例"] + target + ["ONE"], input: value, directory: place)()
                 XCTAssertEqual(output.stderr, "", "\(target)")
             }
         }
@@ -526,16 +526,16 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
     func testSetHasToSayWhereItWritesWithOneDirectoryOrOneKey() throws {
         try addKey("default", vaultDirectory: personal)
         try addKey("work")
-        let unbound = try cli("set", "-p", "web", "-e", "dev", "ONE", input: "x")
+        let unbound = try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "ONE", input: "x")
         XCTAssertEqual(unbound.status, 1)
         XCTAssertTrue(unbound.stderr.contains("可选的密钥库：default；主密钥 work 还没有绑定密钥库，可用 nanokey config --bind-vault work --vault-dir <目录> 绑定\n"), unbound.stderr)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: personal), [])
-        XCTAssertEqual(try cli("set", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "x").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "x").stderr, "")
 
         // Not even a directory to fall back to.
         try store.updateConfig { $0.defaultVaultDir = nil }
         for target in [["-p", "web", "-e", "dev"], ["--file", "new.yaml", "--key", "work"]] {
-            let output = try start(Self.cliPath, ["set"] + target + ["ONE"], input: "x", directory: personal)()
+            let output = try start(Self.cliPath, ["set", "--name", "示例"] + target + ["ONE"], input: "x", directory: personal)()
             XCTAssertEqual(output.status, 1)
             XCTAssertTrue(output.stderr.hasSuffix(
                 "可选的密钥库：无；主密钥 default 还没有绑定密钥库，可用 nanokey config --vault-dir <目录> 绑定"
@@ -550,13 +550,13 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
             $0.defaultVaultDir = self.personal
             try $0.bind(self.store.binding(name: "more", directory: self.directory + "/more", key: "default"))
         }
-        let shared = try cli("set", "-p", "api", "-e", "dev", "ONE", input: "x")
+        let shared = try cli("set", "--name", "示例", "-p", "api", "-e", "dev", "ONE", input: "x")
         XCTAssertEqual(shared.status, 1)
         XCTAssertTrue(shared.stderr.hasSuffix("可选的密钥库：default、more\n"), shared.stderr)
         let outside = directory + "/outside.yaml"
-        XCTAssertTrue(try cli("set", "--file", outside, "ONE", input: "x").stderr.contains("--key <名称>"))
+        XCTAssertTrue(try cli("set", "--name", "示例", "--file", outside, "ONE", input: "x").stderr.contains("--key <名称>"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: outside))
-        XCTAssertEqual(try cli("set", "--file", outside, "--key", "default", "ONE", input: "x").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", outside, "--key", "default", "ONE", input: "x").stderr, "")
     }
 
     /// With `asset` variables, because grants for the others keep no master key.
@@ -647,7 +647,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         try startService(deciding: .once, withBothKeys: false)
         XCTAssertEqual(service.status.keys.map(\.name), ["default"])
         let recipient = try addKey("work", vaultDirectory: work)
-        XCTAssertEqual(try cli("set", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "v").stderr, "")
+        XCTAssertEqual(try cli("set", "--name", "示例", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: "v").stderr, "")
         XCTAssertEqual(try read("-v", "work", "-p", "web", "-e", "dev").stdout, "v\n")
         XCTAssertEqual(sealer.recipients.values, [recipient])
         XCTAssertEqual(service.status.keys.map(\.name), ["default", "work"])
@@ -664,7 +664,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertGreaterThan(recipient.count, 1900)
         for name in ["a.yaml", "a.json", "a.env"] {
             for value in ["first", "second"] {
-                XCTAssertEqual(try cli("set", "-v", "work", "--file", name, "ONE", input: value).stderr, "", name)
+                XCTAssertEqual(try cli("set", "--name", "示例", "-v", "work", "--file", name, "ONE", input: value).stderr, "", name)
                 XCTAssertEqual(try recipients(work + "/" + name), [recipient], name)
                 XCTAssertEqual(try read("-v", "work", "--file", name).stdout, value + "\n", name)
             }
@@ -697,7 +697,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
             try createVault(path, ["ONE": "secretvalue"], for: defaultKey)
             let forged = try String(contentsOfFile: path, encoding: .utf8).replacingOccurrences(of: defaultKey, with: workKey)
             try forged.write(toFile: path, atomically: true, encoding: .utf8)
-            for output in [try read("--file", path), try cli("set", "--file", path, "TWO", input: "othervalue")] {
+            for output in [try read("--file", path), try cli("set", "--name", "示例", "--file", path, "TWO", input: "othervalue")] {
                 XCTAssertEqual(output.status, 1)
                 XCTAssertTrue(output.stderr.contains("主密钥与保险库的收件人不匹配"), output.stderr)
                 for leaked in ["secretvalue", "othervalue", "AGE-SECRET-KEY", "Group 0"] { XCTAssertFalse(output.stderr.contains(leaked), leaked) }
