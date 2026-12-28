@@ -437,6 +437,46 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertTrue(keys.stdout.contains("ONE"), keys.stdout)
     }
 
+    /// Moving a variable changes two files. When one of them is ignored, neither is committed until that is sorted out.
+    func testAMoveIntoOrOutOfAnIgnoredFileIsHeldBack() throws {
+        let set = { [self] (file: String, key: String, risk: String) in
+            try start(Self.cliPath, ["set", "-v", "work", "--file", file, "--name", "x", "--risk", risk, key], input: canary, environment: environment)()
+        }
+        let warning = "提交失败：dev.env 被 .gitignore 排除，相关改动都没有提交"
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try write("*.env\n", to: work + "/.gitignore")
+        try git("add", ".gitignore")
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
+        XCTAssertEqual(try set("dev.env", "ONE", "config").status, 0)
+        try waitUntil("the first push") { try subjects(bare).count == 2 }
+
+        // Without the app: `config` to encrypted, then a write to another file that would take the same settings along.
+        let risk = try start(Self.cliPath, ["risk", "-v", "work", "--file", "dev.env", "ONE", "standard"], environment: environment)()
+        XCTAssertEqual(risk.status, 0, "the write itself is done")
+        XCTAssertTrue(risk.stderr.contains("nanokey: 已写入，但 Git 同步没有完成：\(warning)\n"), risk.stderr)
+        XCTAssertTrue(try set("b.yaml", "TWO", "standard").stderr.contains(warning))
+        XCTAssertEqual(try git("status", "--short"), " M .nanokey.json\n?? b.yaml", "neither committed nor staged")
+        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary), "the remote keeps what it has")
+
+        // With the app, back to `config`. Nothing is missing at the remote then, but this is still one half.
+        try startService()
+        try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "config")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work + "/dev.env"))
+        XCTAssertEqual(service.status.syncs, [VaultSyncStatus(vaultName: "work", unpushed: 0, failure: warning)])
+        try nanokey("risk", "-v", "work", "--file", "dev.env", "ONE", "standard")
+        XCTAssertEqual(service.status.syncs.map(\.failure), [warning])
+        XCTAssertTrue(try cli("status").stdout.contains("Git 同步 work：\(warning)"))
+        XCTAssertEqual(try subjects().count, 2)
+        XCTAssertEqual(try git("ls-files"), ".gitignore\n.nanokey.json", "never forced")
+
+        // Once the rule is gone, both halves go out together.
+        try write("", to: work + "/.gitignore")
+        service.retrySync(vaultName: "work")
+        try waitUntil("the retry") { try service.status.syncs.isEmpty && subjects(bare).count == 3 }
+        XCTAssertEqual(try files(), ["M .nanokey.json", "A dev.env"])
+    }
+
     /// Several at once, by the app and by processes of their own.
     func testWritesAtTheSameTime() throws {
         try setUpBothKeys()

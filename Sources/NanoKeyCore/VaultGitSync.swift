@@ -184,11 +184,17 @@ public struct VaultRepository: Sendable {
         guard let relative = VaultBinding.relativePath(of: change.vault, below: root), !relative.isEmpty else { return false }
         let touched = (change.touchesFile ? [relative] : []) + (change.touchesSettings ? [RiskPolicy.fileName] : [])
         return try locked(commonDirectory, timeout: Self.localTimeout) {
-            let paths = try committable(touched)
+            let (paths, excluded) = try sorted(touched)
             guard !paths.isEmpty else { return false }
             let unfinished = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
             guard !unfinished.contains(where: { RiskPolicy.exists(gitDirectory + "/" + $0) }) else {
                 throw NanoKeyError("提交失败：仓库正在合并或变基")
+            }
+            // One half of a change would take a variable away from everyone who pulls it.
+            let isChanged = try hasChanges(paths)
+            if isChanged, let missing = try excluded.first ?? vaultLeftBehind(paths) {
+                let name = DisplayText.shortened(DisplayText.plain(missing), to: 200)
+                throw NanoKeyError("提交失败：\(name) 被 .gitignore 排除，相关改动都没有提交")
             }
             // An earlier attempt may have staged the deletion of a file already. `add` does not know such a path any more, `commit` does.
             let present = try paths.filter { try RiskPolicy.exists(root + "/" + $0) || isListed($0, ["ls-files"]) }
@@ -204,19 +210,47 @@ public struct VaultRepository: Sendable {
         }
     }
 
-    /// Leaves out what `.gitignore` excludes and files that git has never seen and that are gone again.
-    private func committable(_ paths: [String]) throws -> [String] {
-        let hasHead = try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0
-        return try paths.filter { path in
-            if try isListed(path, ["ls-files"]) { return true }
-            if hasHead, try isListed(path, ["ls-tree", "--name-only", "HEAD"]) { return true }
-            guard RiskPolicy.exists(root + "/" + path) else { return false }
-            // Does not know literal paths, but takes one that starts with "./" as it is.
-            let ignored = try GitCommand(environment).run(
-                ["check-ignore", "--quiet", "--stdin", "-z"], in: root, input: "./" + path + "\0", timeout: Self.localTimeout
-            )
-            return ignored.status != 0
+    /// What can be committed and what `.gitignore` excludes. Leaves out files that git has never seen and that are gone again.
+    private func sorted(_ touched: [String]) throws -> (paths: [String], excluded: [String]) {
+        var (paths, excluded) = ([String](), [String]())
+        for path in touched {
+            if try isExcluded(path) { excluded.append(path) } else if try RiskPolicy.exists(root + "/" + path) || isTracked(path) { paths.append(path) }
         }
+        return (paths, excluded)
+    }
+
+    private func isExcluded(_ path: String) throws -> Bool {
+        if try isTracked(path) { return false }
+        // Does not know literal paths, but takes one that starts with "./" as it is.
+        let ignored = try GitCommand(environment).run(
+            ["check-ignore", "--quiet", "--stdin", "-z"], in: root, input: "./" + path + "\0", timeout: Self.localTimeout
+        )
+        guard ignored.status == 0 || ignored.status == 1 else { throw Self.commitFailure(ignored) }
+        return ignored.status == 0
+    }
+
+    /// Also true for a file whose deletion is staged.
+    private func isTracked(_ path: String) throws -> Bool {
+        if try isListed(path, ["ls-files"]) { return true }
+        return try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 && isListed(path, ["ls-tree", "--name-only", "HEAD"])
+    }
+
+    /// `.nanokey.json` is committed as a whole. This finds an excluded vault that took over a `config` value in an
+    /// earlier write, which was held back and must not go out with a later one.
+    private func vaultLeftBehind(_ paths: [String]) throws -> String? {
+        guard paths.contains(RiskPolicy.fileName) else { return nil }
+        let committed = try git(["cat-file", "blob", "HEAD:" + RiskPolicy.fileName])
+        guard committed.status == 0, let before = try? JSONDecoder().decode(RiskPolicy.self, from: Data(committed.output.utf8)) else { return nil }
+        let now = try RiskPolicy.load(from: root).policy.configs
+        return try before.configs.keys.sorted().first { file in
+            try before.configs[file]?.keys.contains { now[file]?[$0] == nil } == true && RiskPolicy.exists(root + "/" + file) && isExcluded(file)
+        }
+    }
+
+    private func hasChanges(_ paths: [String]) throws -> Bool {
+        let result = try git(["status", "--porcelain", "--untracked-files=all", "--"] + paths)
+        guard result.status == 0 else { throw Self.commitFailure(result) }
+        return !result.output.isEmpty
     }
 
     private func isListed(_ path: String, _ command: [String]) throws -> Bool {
