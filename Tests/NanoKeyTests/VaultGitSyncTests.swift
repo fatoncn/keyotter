@@ -164,6 +164,34 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertNoThrow(try repository.push())
     }
 
+    func testABranchThatFollowsALocalOneIsNotPublished() throws {
+        try makeRepository(work, remote: bare)
+        try write("1", to: work + "/a.yaml")
+        XCTAssertTrue(try repository.commit(change()))
+        try repository.push()
+        try git("checkout", "--quiet", "--track", "-b", "draft", "main")
+        XCTAssertEqual(try git("config", "branch.draft.remote"), ".")
+        try write("2", to: work + "/a.yaml")
+        XCTAssertTrue(try repository.commit(change()))
+        XCTAssertEqual(try repository.unpushedCount(), 0)
+        try repository.push()
+        XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
+
+        // Its upstream is known, although nothing is ever fetched from there.
+        let other = directory + "/other.git"
+        try git("init", "--quiet", "--bare", other)
+        try git("config", "remote.team.url", other)
+        try git("config", "branch.draft.remote", "team")
+        try repository.push()
+        XCTAssertEqual(try git("for-each-ref", "--format=%(refname)", in: bare), "refs/heads/main")
+        XCTAssertEqual(try git("rev-parse", "main", in: other), try git("rev-parse", "draft"))
+
+        // Not being able to tell is no reason to take `origin`, nor to report success.
+        let opened = try repository
+        try write("[", to: work + "/.git/config")
+        assertThrows("推送失败：无法读取分支和上游") { try opened.push() }
+    }
+
     func testReasonsNeverQuoteTheRemote() throws {
         try makeRepository(work, remote: bare)
         try write("1", to: work + "/a.yaml")

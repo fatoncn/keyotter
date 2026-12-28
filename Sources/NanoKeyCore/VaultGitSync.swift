@@ -250,21 +250,25 @@ public struct VaultRepository: Sendable {
         let tracking: String
     }
 
-    /// The upstream of the current branch, or else the branch of the same name in `origin`. Nil without either, or without a branch.
+    /// The upstream of the current branch, or else the branch of the same name in `origin`. Nil without either, without a
+    /// branch, and when the upstream is another branch of this same repository: that one is not published from here.
     private func remote() throws -> Remote? {
-        let head = try git(["symbolic-ref", "--quiet", "HEAD"])
-        let reference = head.output.trimmingCharacters(in: .newlines)
-        guard head.status == 0, reference.hasPrefix("refs/heads/") else { return nil }
-        let format = "--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)"
-        let upstream = try git(["for-each-ref", format, reference])
-        for line in upstream.output.split(separator: "\n") {
-            let fields = line.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-            // "." is another branch of this same repository.
-            guard fields.count == 4, fields[0] == reference, !fields[2].isEmpty, fields[2] != ".", !fields[3].isEmpty else { continue }
-            return Remote(name: fields[2], branch: fields[3], tracking: fields[1])
+        guard let reference = try answer(["symbolic-ref", "--quiet", "HEAD"]).first, reference.hasPrefix("refs/heads/") else { return nil }
+        let name = String(reference.dropFirst("refs/heads/".count))
+        let upstream = try answer(["config", "--get-all", "branch.\(name).remote"]).last
+        if upstream == "." { return nil }
+        if let upstream, let branch = try answer(["config", "--get-all", "branch.\(name).merge"]).first {
+            return Remote(name: upstream, branch: branch, tracking: try answer(["for-each-ref", "--format=%(upstream)", reference]).first ?? "")
         }
-        guard try git(["config", "--get", "remote.origin.url"]).status == 0 else { return nil }
-        return Remote(name: "origin", branch: reference, tracking: "refs/remotes/origin/" + reference.dropFirst("refs/heads/".count))
+        guard try !answer(["config", "--get", "remote.origin.url"]).isEmpty else { return nil }
+        return Remote(name: "origin", branch: reference, tracking: "refs/remotes/origin/" + name)
+    }
+
+    /// The lines that git answers with, none when it says that there is nothing. Not being able to tell is an error.
+    private func answer(_ arguments: [String]) throws -> [String] {
+        let result = try git(arguments)
+        guard result.status == 0 || result.status == 1 else { throw NanoKeyError("推送失败：无法读取分支和上游，git 退出码 \(result.status)") }
+        return result.status == 0 ? result.output.split(separator: "\n").map(String.init) : []
     }
 
     /// Commits that the remote does not have, as far as known without asking it.
