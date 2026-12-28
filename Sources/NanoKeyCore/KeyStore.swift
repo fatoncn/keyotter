@@ -66,11 +66,31 @@ public struct KeyStore: Sendable {
     // MARK: Master keys
 
     /// Names of keys and vault directories: `^[a-z0-9][a-z0-9_-]{0,31}$`.
+    public static func isValidKeyName(_ name: String) -> Bool {
+        (1...maximumNameLength).contains(name.utf8.count) && name.utf8.first.map(isAlphanumeric) == true
+            && name.utf8.allSatisfy { isAlphanumeric($0) || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-") }
+    }
+
+    private static let maximumNameLength = 32
+
+    private static func isAlphanumeric(_ byte: UInt8) -> Bool { (48...57).contains(byte) || (97...122).contains(byte) }
+
+    /// The name that a directory suggests for its vault, or an empty string when nothing in it can be used.
+    public static func suggestedName(forDirectory path: String) -> String {
+        var bytes: [UInt8] = []
+        for character in (path as NSString).lastPathComponent.lowercased() {
+            if let byte = character.asciiValue, isAlphanumeric(byte) || byte == UInt8(ascii: "_") || byte == UInt8(ascii: "-") {
+                bytes.append(byte)
+            } else if bytes.last != UInt8(ascii: "-") {
+                bytes.append(UInt8(ascii: "-"))
+            }
+        }
+        let name = bytes.drop { !isAlphanumeric($0) }.prefix(maximumNameLength)
+        return String(decoding: name.reversed().drop { !isAlphanumeric($0) }.reversed(), as: UTF8.self)
+    }
+
     static func validate(name: String) throws {
-        let isAlphanumeric = { (byte: UInt8) in (48...57).contains(byte) || (97...122).contains(byte) }
-        guard (1...32).contains(name.utf8.count), name.utf8.first.map(isAlphanumeric) == true,
-              name.utf8.allSatisfy({ isAlphanumeric($0) || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-") })
-        else {
+        guard isValidKeyName(name) else {
             throw NanoKeyError("名称只能包含小写字母、数字、_ 和 -，以字母或数字开头，最长 32 个字符：\(DisplayText.plain(String(name.prefix(64))))")
         }
     }
@@ -89,8 +109,15 @@ public struct KeyStore: Sendable {
     public func key(named name: String) throws -> MasterKey {
         if let sealed = try load(name) { return MasterKey(name: name, sealed: sealed) }
         throw NanoKeyError(name == Self.defaultName
-            ? "还没有主密钥，请先在 NanoKey 菜单栏里初始化"
-            : "没有名为「\(name)」的主密钥，请先执行 nanokey init --key \(name) 或 nanokey import --key \(name)")
+            ? "没有名为「default」的主密钥，\(Self.setupHint)"
+            : "没有名为「\(name)」的主密钥，请先执行 nanokey init -v \(name) --vault-dir <目录> 或 nanokey import -v \(name) --vault-dir <目录>")
+    }
+
+    private static let setupHint = "请先执行 nanokey init -v <密钥库> --vault-dir <目录>，或在 NanoKey 菜单栏里选择「新建密钥库…」或「接入已有密钥库…」"
+
+    /// How to give a directory to a master key that has none.
+    public static func bindingCommand(forKey name: String) -> String {
+        "nanokey config \(name == defaultName ? "" : "--bind-vault \(name) ")--vault-dir <目录>"
     }
 
     /// Every master key, the default one first. An unreadable one is an error, unless it is only about showing them.
@@ -129,7 +156,7 @@ public struct KeyStore: Sendable {
             } ?? "文件位于密钥库「\(binding.name)」，但不是加密给它的主密钥「\(binding.key)」的，收件人是 \(shown)：\(DisplayText.plain(vault.path))")
         }
         let keys = try loadKeys(skippingUnreadable: true)
-        guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，请先在 NanoKey 菜单栏里初始化") }
+        guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，\(Self.setupHint)") }
         let matching = keys.filter { vault.recipients.contains($0.recipient) }
         guard let key = matching.first else {
             throw NanoKeyError("本机没有能打开这个保险库的主密钥，它的收件人是 \(shown)：\(DisplayText.plain(vault.path))")
@@ -153,7 +180,7 @@ public struct KeyStore: Sendable {
         }
         if let requested { return try key(named: requested) }
         let keys = try loadKeys()
-        guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，请先初始化") }
+        guard !keys.isEmpty else { throw NanoKeyError("还没有主密钥，\(Self.setupHint)") }
         guard keys.map(\.name) == [Self.defaultName], try loadConfig().allVaults.count <= 1 else {
             throw NanoKeyError("本机主密钥有 \(keys.map(\.name).joined(separator: "、"))，而目标不在任何已绑定的密钥库里：请用 --key <名称> 指定主密钥，或用 -v <密钥库> 写入对应的密钥库")
         }
@@ -264,7 +291,7 @@ public struct KeyStore: Sendable {
         let names = vaults.isEmpty ? "无" : vaults.map(\.name).joined(separator: "、")
         // Otherwise the vaults on offer would look like the only choice.
         let note = keys.filter { key in !vaults.contains { $0.key == key } }.map {
-            "；主密钥 \($0) 还没有绑定密钥库，可用 nanokey config \($0 == Self.defaultName ? "" : "--bind-vault \($0) ")--vault-dir <目录> 绑定"
+            "；主密钥 \($0) 还没有绑定密钥库，可用 \(Self.bindingCommand(forKey: $0)) 绑定"
         }.joined()
         throw NanoKeyError("本机有多个密钥库或多把主密钥，\(command) 必须用 -v <密钥库> 指明写到哪里，或用 /、~/、./、../ 开头的 --file 路径。可选的密钥库：\(names)\(note)")
     }
@@ -290,7 +317,7 @@ public struct KeyStore: Sendable {
             throw NanoKeyError("项目名和环境名只能包含字母、数字、_ 和 -，且不能以 - 开头：\(DisplayText.plain(name))")
         }
         guard let vault else {
-            throw NanoKeyError("使用 -p/-e 前，请先设置密钥库目录：nanokey config --vault-dir <目录>")
+            throw NanoKeyError("使用 -p/-e 前，请先新建密钥库：nanokey init -v <密钥库> --vault-dir <目录>；default 主密钥已在本机时，用 nanokey config --vault-dir <目录> 绑定目录")
         }
         let candidates = try Self.vaultExtensions.map { try Self.path("\(project)/\(environment).\($0)", inside: vault) }
         if let existing = candidates.first(where: { access($0, F_OK) == 0 }) { return existing }
@@ -391,6 +418,60 @@ public struct KeyStore: Sendable {
         }
     }
 
+    // MARK: New vault directories
+
+    private enum VaultSetup { case new, existing }
+
+    /// Creates a vault directory with a new master key of the same name. The secret is the recovery code, to be shown once.
+    public func createVault(
+        name: String, directory: String, sealer: KeySealer, sops: SopsAdapter
+    ) throws -> (key: SealedKey, secret: SecretBuffer) {
+        try add(name, secret: nil, directory: directory, .new, sealer: sealer, sops: sops)
+    }
+
+    /// Binds a directory that exists, e.g. a cloned repository, to the master key that its files are encrypted to.
+    @discardableResult
+    public func attachVault(
+        secret: SecretBuffer, name: String, directory: String, sealer: KeySealer, sops: SopsAdapter
+    ) throws -> SealedKey {
+        try add(name, secret: secret, directory: directory, .existing, sealer: sealer, sops: sops).key
+    }
+
+    /// Reads whatever could be a vault, one after the other: the files that `listVaults` finds, within the same bounds.
+    /// One that cannot be read is an error.
+    private func forEachCandidate(in directory: String, _ body: (_ path: String, _ data: Data) throws -> Void) throws {
+        for relative in try listVaults(in: VaultBinding(name: "", path: directory, key: "")) {
+            // Links have been checked to stay inside.
+            guard let path = canonicalPath(directory + "/" + relative),
+                  let file = try RegularFile(path: path, maximumSize: VaultFile.maximumSize) else { continue }
+            try body(relative, file.data)
+        }
+    }
+
+    /// A new key could open none of the files that are there already.
+    private func requireNoVaults(in directory: String) throws {
+        try forEachCandidate(in: directory) { _, data in
+            guard !SopsKeyParser.hasTraces(in: data) else {
+                throw NanoKeyError("该目录已有加密密钥文件，请改用「接入已有密钥库…」导入对应的恢复码")
+            }
+        }
+    }
+
+    /// Compares public keys only; nothing is decrypted.
+    private func requireVaults(in directory: String, encryptedTo recipient: String) throws {
+        try forEachCandidate(in: directory) { path, data in
+            let recipients: [String]?
+            do {
+                recipients = try SopsKeyParser.recipients(in: data, format: VaultFormat(path: path))
+            } catch {
+                throw NanoKeyError("无法识别目录里的保险库文件 \(DisplayText.plain(path))：\(error.localizedDescription)。请先修复或移走它，再接入")
+            }
+            guard recipients?.contains(recipient) != false else {
+                throw NanoKeyError("恢复码对应的公钥与该目录内现有加密文件不匹配，请核对恢复码或目录：\(DisplayText.plain(path))")
+            }
+        }
+    }
+
     // MARK: New master keys
 
     /// Seals a master key and, with `vaultDirectory`, binds that directory to it, under the same name. Either all of
@@ -399,25 +480,57 @@ public struct KeyStore: Sendable {
     public func create(
         secret: SecretBuffer, sealer: KeySealer, sops: SopsAdapter, name: String = KeyStore.defaultName, vaultDirectory: String? = nil
     ) throws -> SealedKey {
+        try add(name, secret: secret, directory: vaultDirectory, nil, sealer: sealer, sops: sops).key
+    }
+
+    /// - Parameters:
+    ///   - setup: nil for the key alone, without a look at what the directory holds.
+    ///   - secret: nil to generate one, once nothing speaks against the name and the directory.
+    private func add(
+        _ name: String, secret given: SecretBuffer?, directory vaultDirectory: String?, _ setup: VaultSetup?, sealer: KeySealer, sops: SopsAdapter
+    ) throws -> (key: SealedKey, secret: SecretBuffer) {
         try Self.validate(name: name)
         return try withConfigLock {
-            guard try load(name) == nil else {
-                throw NanoKeyError("\(name == Self.defaultName ? "已经初始化过" : "主密钥「\(name)」已存在")，不会覆盖现有主密钥：\(path(ofKey: name))")
-            }
-            let recipient = try sops.recipient(for: secret)
-            if let same = try loadKeys().first(where: { $0.recipient == recipient }) {
-                throw NanoKeyError("这把主密钥已经以「\(same.name)」的名称保存在本机，不能重复导入")
-            }
             var config = try loadConfig()
+            let bindingHint = { [config] (key: String) in
+                config.allVaults.contains { $0.key == key } ? "" : "。要给它绑定目录，请执行 \(Self.bindingCommand(forKey: key))"
+            }
+            guard try load(name) == nil else {
+                throw NanoKeyError("主密钥「\(name)」已存在，不会覆盖现有主密钥：\(path(ofKey: name))\(bindingHint(name))")
+            }
+            let recipientOfNewKey = { (secret: SecretBuffer) in
+                let recipient = try sops.recipient(for: secret)
+                if let same = try loadKeys().first(where: { $0.recipient == recipient }) {
+                    throw NanoKeyError("这把主密钥已经以「\(same.name)」的名称保存在本机，不能重复导入\(bindingHint(same.name))")
+                }
+                return recipient
+            }
+            let known = try given.map { ($0, try recipientOfNewKey($0)) }
+            let isFirstVault = config.allVaults.isEmpty && config.defaultVault == nil
+            // First of all, because the advice on permissions would only lead on into the wrong form.
+            if setup == .new, let path = vaultDirectory.flatMap({ try? Self.existingVaultDirectory($0) }) { try requireNoVaults(in: path) }
             let directory = try vaultDirectory.map(Self.newVaultDirectory)
             if let directory {
+                guard setup != .existing || !directory.isMissing else {
+                    throw NanoKeyError("目录不存在：\(DisplayText.plain(directory.path))。请先把密钥库克隆或复制到本机")
+                }
                 if name == Self.defaultName {
+                    if setup != nil, let bound = config.defaultVaultDir, (canonicalPath(bound) ?? bound) != directory.path {
+                        throw NanoKeyError("密钥库「default」已绑定到 \(DisplayText.plain(bound))，请选择这个目录或换一个名称")
+                    }
                     config.defaultVaultDir = directory.path
                 } else {
                     try config.bind(VaultBinding(name: name, path: directory.path, key: name))
                 }
+                if setup != nil, isFirstVault { try config.chooseDefaultVault(name) }
                 try config.validate()
             }
+
+            let (secret, recipient) = try known ?? {
+                let secret = try sops.generateMasterKey()
+                return (secret, try recipientOfNewKey(secret))
+            }()
+            if setup == .existing, let directory { try requireVaults(in: directory.path, encryptedTo: recipient) }
 
             let sealed = try sealer.seal(secret, recipient: recipient)
             let encoder = JSONEncoder()
@@ -440,7 +553,7 @@ public struct KeyStore: Sendable {
                 undo.reversed().forEach { $0() }
                 throw error
             }
-            return sealed
+            return (sealed, secret)
         }
     }
 

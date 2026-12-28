@@ -31,10 +31,31 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     }
 
     func testInitRefusesToPrintRecoveryCodeWithoutATerminal() throws {
-        let output = try cli("init")
+        let output = try cli("init", "-v", "personal", "--vault-dir", directory + "/personal-secrets")
         XCTAssertEqual(output.status, 1)
+        XCTAssertTrue(output.stderr.contains("新建密钥库…"), output.stderr)
         XCTAssertFalse((output.stdout + output.stderr).contains("AGE-SECRET-KEY"))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+    }
+
+    func testInitAndImportNeedANameAndADirectory() throws {
+        let vault = directory + "/vault"
+        for command in ["init", "import"] {
+            for arguments in [
+                [], ["-v", "work"], ["--key", "work"], ["--vault-dir", vault], ["-v", "", "--vault-dir", vault], ["-v", "work", "--vault-dir", ""],
+                ["-v", "work", "--key", "other", "--vault-dir", vault], ["-v", "work", "--vault", "work", "--vault-dir", vault]
+            ] {
+                let output = try start(Self.cliPath, [command] + arguments, input: fakeKey)()
+                XCTAssertEqual(output.status, 2, "\(command) \(arguments)")
+                XCTAssertTrue(output.stderr.contains("nanokey init | import -v <密钥库> --vault-dir <目录>"))
+            }
+            XCTAssertTrue(try cli(command).stderr.hasPrefix("nanokey: \(command) 需要同时给出密钥库名称和目录：nanokey \(command) -v <密钥库> --vault-dir <目录>\n"))
+            // One name in both spellings is no contradiction: this gets as far as the terminal or the recovery code.
+            for name in [["-v", "work"], ["--vault", "work"], ["--key", "work"], ["-v", "work", "--key", "work"]] {
+                XCTAssertEqual(try start(Self.cliPath, [command] + name + ["--vault-dir", vault], input: "x")().status, 1, "\(command) \(name)")
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
     }
 
     /// Creating a user-presence key needs a login password on the machine, which hosted CI runners may lack.
@@ -50,18 +71,22 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     /// Creating a user-presence key does not prompt; only using it would.
     func testInitShowsRecoveryCodeOnATerminal() throws {
         try skipUnlessKeysCanBeSealed()
-        let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init"])()
+        let personal = directory + "/personal-secrets"
+        let output = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init", "-v", "personal", "--vault-dir", personal])()
         XCTAssertEqual(try countRecoveryCodes(output.stdout), 1)
+        XCTAssertTrue(output.stdout.contains("密钥库 personal：\(personal) · 主密钥 personal"), output.stdout)
         let store = KeyStore(directory: directory)
-        XCTAssertNotNil(try store.load())
+        XCTAssertEqual(try store.loadKeys().map(\.name), ["personal"])
+        XCTAssertEqual(try store.loadConfig().defaultVault, "personal")
 
-        // A second key with its vault directory, in one step.
+        // A second one, with the earlier spelling.
         let work = directory + "/work-secrets"
         let named = try start("/usr/bin/script", ["-q", "/dev/null", Self.cliPath, "init", "--key", "work", "--vault-dir", work])()
         XCTAssertEqual(try countRecoveryCodes(named.stdout), 1)
         XCTAssertTrue(named.stdout.contains("密钥库 work：\(work) · 主密钥 work"), named.stdout)
-        XCTAssertEqual(try store.loadConfig().vaults, [VaultBinding(name: "work", path: work, key: "work")])
-        XCTAssertNotEqual(try store.load("work")?.recipient, try store.load()?.recipient)
+        XCTAssertEqual(try store.loadConfig().allVaults.map(\.name), ["personal", "work"])
+        XCTAssertEqual(try store.loadConfig().defaultVault, "personal")
+        XCTAssertNotEqual(try store.load("work")?.recipient, try store.load("personal")?.recipient)
     }
 
     func testImportReadsStandardInputOnly() throws {
@@ -71,15 +96,24 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
 
         try skipUnlessKeysCanBeSealed()
         let key = try SopsAdapter().generateMasterKey()
-        let imported = try cli("import", input: key.text + "\n")
+        let (personal, work) = (directory + "/personal-secrets", directory + "/work-secrets")
+        for path in [personal, work] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        let recipient = try SopsAdapter().recipient(for: key)
+        try SopsAdapter().createVault(at: personal + "/llm.yaml", key: "ONE", value: "v", recipient: recipient)
+        let mismatch = try cli("import", "-v", "personal", "--vault-dir", personal, input: SopsAdapter().generateMasterKey().text)
+        XCTAssertEqual(mismatch.status, 1)
+        XCTAssertTrue(mismatch.stderr.contains("不匹配"), mismatch.stderr)
+        let imported = try cli("import", "-v", "personal", "--vault-dir", personal, input: key.text + "\n")
         XCTAssertEqual(imported.status, 0, imported.stderr)
         XCTAssertFalse((imported.stdout + imported.stderr).contains("AGE-SECRET-KEY"))
-        XCTAssertEqual(try KeyStore(directory: directory).load()?.recipient, try SopsAdapter().recipient(for: key))
+        XCTAssertEqual(try KeyStore(directory: directory).load("personal")?.recipient, recipient)
+        XCTAssertEqual(try KeyStore(directory: directory).loadConfig().defaultVault, "personal")
 
-        let again = try cli("import", "--key", "work", input: key.text)
+        let again = try cli("import", "-v", "work", "--vault-dir", work, input: key.text)
         XCTAssertEqual(again.status, 1)
-        XCTAssertTrue(again.stderr.contains("已经以「default」的名称保存"), again.stderr)
-        let work = directory + "/work-secrets"
+        XCTAssertTrue(again.stderr.contains("已经以「personal」的名称保存"), again.stderr)
         let named = try cli("import", "--key", "work", "--vault-dir", work, input: SopsAdapter().generateMasterKey().text)
         XCTAssertEqual(named.status, 0, named.stderr)
         XCTAssertEqual(try KeyStore(directory: directory).loadConfig().vault(named: "work").path, work)
@@ -95,7 +129,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     func testKeystoreLocationCannotBeChosen() throws {
         for command in ["init", "import"] {
             XCTAssertEqual(try cli(command, "--keystore", directory).status, 2, command)
-            XCTAssertEqual(try cli(command, "--key", "../x", input: fakeKey).status, 1, command)
+            XCTAssertEqual(try cli(command, "--key", "../x", "--vault-dir", directory + "/x", input: fakeKey).status, 1, command)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
     }

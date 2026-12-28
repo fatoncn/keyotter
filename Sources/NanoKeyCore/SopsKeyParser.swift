@@ -75,6 +75,23 @@ public enum SopsKeyParser {
         return contents
     }
 
+    /// Whether anything looks as if sops had written it, also in a file that is cut short or in a form that NanoKey does not support.
+    static func hasTraces(in data: Data) -> Bool {
+        let metadata = #"(?m)^\x{FEFF}?(["']?sops["']?[ \t]*:|sops_[a-z0-9_]+[ \t]*=)|"sops"\s*:"#
+        let text = String(decoding: data, as: UTF8.self)
+        return text.contains("ENC[AES256_GCM,") || text.range(of: metadata, options: .regularExpression) != nil
+    }
+
+    /// The recipients of a file that may just as well have nothing to do with sops. Throws when it cannot be told or is damaged.
+    /// - Returns: nil when it is not encrypted.
+    static func recipients(in data: Data, format: VaultFormat) throws -> [String]? {
+        if hasTraces(in: data) { return try contents(of: data, format: format).recipients }
+        let text = try text(data)
+        guard format != .json || text.allSatisfy(\.isWhitespace) || (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) != nil
+        else { throw NanoKeyError("不是有效的 JSON") }
+        return nil
+    }
+
     /// `data` without the comments that describe `key`. sops leaves comments behind when it deletes a variable, and they
     /// would then seem to describe the next one.
     static func removingMeta(of key: String, from data: Data, format: VaultFormat) throws -> Data {

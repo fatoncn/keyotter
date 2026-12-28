@@ -4,11 +4,11 @@ import SwiftUI
 
 @MainActor
 final class SetupWindow: NSObject, NSWindowDelegate {
-    enum Mode { case generate, importCode }
     private let service: AgentService
     private let clipboard: SecureClipboard
     private let willShow: () -> Void
     private var window: NSWindow?
+    private(set) var model: SetupModel?
     var isOpen: Bool { window != nil }
     /// Replaceable so that tests show nothing.
     var present: @MainActor (NSWindow) -> Void = {
@@ -22,44 +22,135 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         self.willShow = willShow
     }
 
-    func windowWillClose(_ notification: Notification) { window = nil }
+    func windowWillClose(_ notification: Notification) {
+        model?.onResize = nil
+        model?.forgetSecrets()
+        (window, model) = (nil, nil)
+    }
 
-    /// - Parameter isNamed: for a master key besides the default one, which needs a name.
-    func show(_ mode: Mode, isNamed: Bool = false) {
+    func show(_ mode: SetupModel.Mode) {
         willShow()
+        // The menu must not take away a recovery code that nobody has saved yet.
+        if let window, model?.recoveryCode != nil { return present(window) }
         window?.close()
-        let view = SetupView(mode: mode, isNamed: isNamed, service: service, clipboard: clipboard) { [weak self] in self?.window?.close() }
-        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        let model = SetupModel(mode: mode, service: service)
+        let host = NSHostingController(rootView: SetupView(model: model, clipboard: clipboard) { [weak self] in self?.window?.close() })
+        // Sized by `fit` alone: SwiftUI may do it only after the window has been centered and presented.
+        host.sizingOptions = []
+        let window = NSWindow(contentViewController: host)
         window.styleMask = [.titled, .closable]
-        window.title = isNamed ? (mode == .generate ? "新建其他主密钥" : "导入其他恢复码") : (mode == .generate ? "初始化 NanoKey" : "导入恢复码")
+        window.title = mode.title
         window.isReleasedWhenClosed = false
         window.delegate = self
         // Keeps the recovery code out of screenshots and screen recordings.
         window.sharingType = .none
+        Self.fit(window, to: host)
         window.center()
-        self.window = window
+        model.onResize = { [weak window, weak host] in
+            // SwiftUI learns of the change only after this call.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let window, let host { Self.fit(window, to: host) }
+                }
+            }
+        }
+        (self.window, self.model) = (window, model)
         present(window)
+    }
+
+    /// Gives the window the height that its content needs now. The title bar stays where it is, unless the window would leave the screen.
+    static func fit(_ window: NSWindow, to host: NSHostingController<SetupView>) {
+        let size = host.sizeThatFits(in: NSSize(width: SetupView.width, height: .greatestFiniteMagnitude))
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+        if let screen = window.screen?.visibleFrame { frame.origin = ApprovalWindow.origin(of: frame, on: screen) }
+        window.setFrame(frame, display: true)
+    }
+}
+
+/// What the user has entered so far, and how it went.
+@MainActor
+final class SetupModel: ObservableObject {
+    enum Mode {
+        case create, attach
+        var title: String { self == .create ? "新建密钥库" : "接入已有密钥库" }
+    }
+
+    let mode: Mode
+    private let service: AgentService
+    /// Called when the content may need another height.
+    var onResize: (() -> Void)?
+    @Published private(set) var directory: String?
+    @Published private(set) var name = ""
+    @Published var recoveryInput = ""
+    /// Of the new master key. Shown once.
+    @Published private(set) var recoveryCode: String? { didSet { onResize?() } }
+    @Published private(set) var isAttached = false { didSet { onResize?() } }
+    @Published private(set) var error: String? { didSet { onResize?() } }
+    private var hasEditedName = false
+
+    init(mode: Mode, service: AgentService) {
+        self.mode = mode
+        self.service = service
+    }
+
+    var isNameAcceptable: Bool { name.isEmpty || KeyStore.isValidKeyName(name) }
+    var canSubmit: Bool {
+        directory != nil && !name.isEmpty && isNameAcceptable && (mode == .create || !recoveryInput.isEmpty)
+    }
+
+    func choose(directory path: String) {
+        directory = path
+        if !hasEditedName { name = KeyStore.suggestedName(forDirectory: path) }
+    }
+
+    /// Text fields also report the text they were given, which is not an edit.
+    func edit(name: String) {
+        guard name != self.name else { return }
+        (self.name, hasEditedName) = (name, true)
+    }
+
+    func submit() {
+        guard canSubmit, let directory else { return }
+        do {
+            switch mode {
+            case .create:
+                let secret = try service.createVault(name: name, directory: directory)
+                defer { secret.wipe() }
+                recoveryCode = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
+            case .attach:
+                var data = Data(recoveryInput.utf8)
+                defer { data.wipe() }
+                let secret = try SopsAdapter.masterKey(in: data)
+                defer { secret.wipe() }
+                try service.attachVault(with: secret, name: name, directory: directory)
+                recoveryInput = ""
+                isAttached = true
+            }
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func forgetSecrets() {
+        recoveryCode = nil
+        recoveryInput = ""
     }
 }
 
 struct SetupView: View {
-    let mode: SetupWindow.Mode
-    var isNamed = false
-    let service: AgentService
+    static let width: CGFloat = 480
+
+    @ObservedObject var model: SetupModel
     let clipboard: SecureClipboard
     let close: () -> Void
-    @State private var input = ""
-    @State private var name = ""
-    @State private var directory: String?
-    @State private var recoveryCode: String?
-    @State private var finished = false
-    @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let recoveryCode {
+            if let recoveryCode = model.recoveryCode {
                 Text("恢复码只显示这一次").font(.title3.bold())
-                Text("请抄到纸上或存进密码本。换机、重置或 NanoKey 数据丢失后，只有它能解密用\(isNamed ? "主密钥「\(name)」" : "这把主密钥")加密的保险库。")
+                Text("密钥库「\(model.name)」已建好。请把恢复码抄到纸上或存进密码本：换机、重置或 NanoKey 数据丢失后，只有它能解密这个密钥库。")
                 Text(recoveryCode).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     .padding(10).background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 6))
                 HStack {
@@ -67,71 +158,68 @@ struct SetupView: View {
                     Spacer()
                     Button("我已保存") { close() }
                 }
-            } else if finished {
-                Text("主密钥已导入，并由安全隔区封存。")
-                HStack { Spacer(); Button("完成") { close() } }
+            } else if model.isAttached {
+                Text("密钥库「\(model.name)」已接入").font(.title3.bold())
+                Text("主密钥已导入，并由本机安全隔区封存。")
+                HStack { Spacer(); Button("完成") { close() }.keyboardShortcut(.defaultAction) }
             } else {
-                Text(mode == .generate
-                    ? "将生成新的 age 主密钥，由本机安全隔区封存，解封需要通过 Touch ID 或登录密码。"
-                    : "粘贴 AGE-SECRET-KEY-1… 或 AGE-SECRET-KEY-PQ-1… 恢复码，它会由本机安全隔区封存。")
-                if isNamed { nameAndDirectory }
-                if mode == .importCode { SecureField("AGE-SECRET-KEY-…", text: $input) }
-                HStack {
-                    Spacer()
-                    Button(mode == .generate ? "生成" : "导入", action: submit)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled((mode == .importCode && input.isEmpty) || (isNamed && name.isEmpty))
-                }
+                form
             }
-            if let error { Text(error).foregroundStyle(.red) }
+            if let error = model.error { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(18)
-        .frame(width: 480)
-        .onDisappear { recoveryCode = nil }
+        .frame(width: Self.width)
+        .onDisappear { model.forgetSecrets() }
     }
 
-    @ViewBuilder private var nameAndDirectory: some View {
-        TextField("主密钥名称，如 work（小写字母、数字、_ 和 -）", text: $name)
-        HStack {
-            Text(verbatim: directory.map { "密钥库目录：\(DisplayText.path($0))" } ?? "密钥库目录：未选择（可稍后绑定）")
-                .lineLimit(1).truncationMode(.middle)
-            Spacer()
-            if directory != nil { Button("清除") { directory = nil } }
-            Button("选择文件夹…", action: chooseDirectory)
+    @ViewBuilder private var form: some View {
+        Text(model.mode == .create
+            ? "一个密钥库就是一个目录加一把专属主密钥。主密钥现在生成，由本机安全隔区封存，解封需要通过 Touch ID 或登录密码。"
+            : "选择已克隆或复制到本机的密钥库目录，再填写它的恢复码。主密钥会由本机安全隔区封存。")
+        VStack(alignment: .leading, spacing: 6) {
+            Text("密钥库目录").font(.headline)
+            HStack {
+                Text(verbatim: model.directory.map { DisplayText.path($0) } ?? "未选择")
+                    .foregroundStyle(model.directory == nil ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(model.directory.map(DisplayText.plain) ?? "")
+                Spacer()
+                Button("选择文件夹…", action: chooseDirectory)
+            }
         }
-        Text("选择后，这个目录会成为与主密钥同名的密钥库，里面的文件只用这把主密钥加密。").font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("密钥库名称").font(.headline)
+            TextField("如 personal、work", text: Binding { model.name } set: { model.edit(name: $0) })
+                .textFieldStyle(.roundedBorder)
+            Text("小写字母、数字、_ 和 -，以字母或数字开头，最长 32 个字符。主密钥与密钥库同名。")
+                .font(.caption).foregroundStyle(model.isNameAcceptable ? Color.secondary : .red)
+        }
+        if model.mode == .attach {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("恢复码").font(.headline)
+                SecureField("AGE-SECRET-KEY-1… 或 AGE-SECRET-KEY-PQ-1…", text: $model.recoveryInput)
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+        HStack {
+            Spacer()
+            Button(model.mode == .create ? "创建并生成主密钥" : "导入并接入密钥库", action: model.submit)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!model.canSubmit)
+        }
     }
 
     private func chooseDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.message = "选择或新建存放保险库文件的目录"
+        panel.canCreateDirectories = model.mode == .create
+        panel.message = model.mode == .create ? "选择或新建存放保险库文件的目录" : "选择已有的密钥库目录"
         panel.prompt = "选择"
         // Not modal: approval requests have to stay answerable while it is open.
-        panel.begin { if $0 == .OK { directory = panel.url?.path } }
-    }
-
-    private func submit() {
-        let name = isNamed ? name : KeyStore.defaultName
-        do {
-            switch mode {
-            case .generate:
-                let secret = try SopsAdapter().generateMasterKey()
-                try service.initialize(with: secret, name: name, vaultDirectory: directory)
-                recoveryCode = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
-            case .importCode:
-                var data = Data(input.utf8)
-                defer { data.wipe() }
-                try service.initialize(with: SopsAdapter.masterKey(in: data), name: name, vaultDirectory: directory)
-                input = ""
-                finished = true
-            }
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
+        panel.begin { [model] in
+            if $0 == .OK, let path = panel.url?.path { model.choose(directory: path) }
         }
     }
 }
