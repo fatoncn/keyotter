@@ -63,8 +63,14 @@ final class UpdateCheckerTests: XCTestCase {
     func testCurrentVersion() {
         let version = { UpdateChecker.currentVersion($0)?.description }
         XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2"]), "0.4.2")
+        XCTAssertEqual(version(["CFBundleIdentifier": "com.fatoncn.nanokey", "CFBundleShortVersionString": "0.8.0"]), "0.8.0")
         XCTAssertEqual(version(["CFBundleShortVersionString": "0.4.2", "NanoKeyDisplayVersion": "0.4.2-beta.1"]), "0.4.2")
-        for info in [nil, [:], ["CFBundleShortVersionString": "dev"], ["CFBundleShortVersionString": 4]] as [[String: Any]?] {
+        for info in [
+            nil, [:], ["CFBundleShortVersionString": "dev"], ["CFBundleShortVersionString": 4],
+            ["CFBundleIdentifier": "com.apple.dt.xctest.tool", "CFBundleShortVersionString": "16.0.0"],
+            ["CFBundleIdentifier": "com.example.other", "CFBundleShortVersionString": "0.8.0"],
+            ["CFBundleIdentifier": 123, "CFBundleShortVersionString": "0.8.0"]
+        ] as [[String: Any]?] {
             XCTAssertNil(version(info))
         }
     }

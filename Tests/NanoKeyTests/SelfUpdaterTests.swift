@@ -327,6 +327,62 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         } catch let error as SelfUpdateError {
             guard case .fileTooLarge = error else { return XCTFail("Unexpected error: \(error)") }
         }
+
+        // Explicit port and parent traversal paths rejected
+        for badURLString in [
+            "https://github.com:443/fatoncn/nanokey/releases/download/v0.8.0/a.zip",
+            "https://github.com:8443/fatoncn/nanokey/releases/download/v0.8.0/a.zip",
+            "https://github.com/fatoncn/nanokey/../other/a.zip",
+            "https://github.com/fatoncn/nanokey/%2e%2e/other/a.zip",
+            "https://github.com/fatoncn/nanokey/%2E./other/a.zip"
+        ] {
+            let badURL = try XCTUnwrap(URL(string: badURLString))
+            XCTAssertFalse(UpdateChecker.isAllowedDownloadURL(badURL), badURLString)
+            do {
+                _ = try await SelfUpdater.downloadResponse(for: URLRequest(url: badURL), maxBytes: 1024, configuration: makeMockConfig())
+                XCTFail("Expected rejection for \(badURLString)")
+            } catch let error as SelfUpdateError {
+                guard case .disallowedURL = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
+
+        // Redirect count exceeding maxRedirects (10) rejected
+        let redirectCounter = Recorder<Int>()
+        MockURLProtocol.handler = { req in
+            let step = redirectCounter.values.count + 1
+            redirectCounter.append(step)
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 302,
+                httpVersion: nil,
+                headerFields: ["Location": "https://objects.githubusercontent.com/hop/\(step)"]
+            )!
+            return (resp, Data())
+        }
+        do {
+            let req = URLRequest(url: URL(string: "https://github.com/fatoncn/nanokey/releases/download/v0.8.0/a.zip")!)
+            _ = try await SelfUpdater.downloadResponse(for: req, maxBytes: 1024, configuration: makeMockConfig())
+            XCTFail("Expected maxRedirects rejection")
+        } catch let error as SelfUpdateError {
+            guard case .downloadFailed(let detail) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertTrue(detail.contains("重定向次数超过上限"))
+            XCTAssertEqual(redirectCounter.values.count, 11)
+        }
+
+        // Disallowed final response.url rejected in didReceive response
+        MockURLProtocol.handler = { _ in
+            let evilRespURL = URL(string: "https://evil.example.com/spoofed.zip")!
+            let resp = HTTPURLResponse(url: evilRespURL, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("evil".utf8))
+        }
+        do {
+            let req = URLRequest(url: URL(string: "https://github.com/fatoncn/nanokey/releases/download/v0.8.0/a.zip")!)
+            _ = try await SelfUpdater.downloadResponse(for: req, maxBytes: 1024, configuration: makeMockConfig())
+            XCTFail("Expected final response.url rejection")
+        } catch let error as SelfUpdateError {
+            guard case .disallowedURL(let url) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertTrue(url.contains("evil.example.com"))
+        }
     }
 
     // MARK: - 3. Anonymous 200 vs 404 gh Fallback & Tag Validation

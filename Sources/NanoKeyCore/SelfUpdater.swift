@@ -769,11 +769,15 @@ private final class LockedDataBox: @unchecked Sendable {
     func get() -> Data { lock.withLock { data } }
 }
 
-/// Enforces HTTPS + official GitHub host allowlist on every redirect and caps response bytes as they stream in.
+/// Enforces HTTPS + official GitHub host allowlist on every redirect (capped at `maxRedirects`) and on the
+/// final response URL, while capping response bytes as they stream in.
 private final class RedirectGuardSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let maxRedirects = 10
+
     private let lock = NSLock()
     private let maxBytes: Int
     private let label: String
+    private var redirectCount = 0
     private var buffer = Data()
     private var response: URLResponse?
     private var overrideError: Error?
@@ -799,6 +803,21 @@ private final class RedirectGuardSessionDelegate: NSObject, URLSessionDataDelega
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        let exceededRedirects: Bool = lock.withLock {
+            redirectCount += 1
+            if redirectCount > Self.maxRedirects {
+                if overrideError == nil {
+                    overrideError = SelfUpdateError.downloadFailed("重定向次数超过上限（\(Self.maxRedirects)）")
+                }
+                return true
+            }
+            return false
+        }
+        if exceededRedirects {
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
         guard let url = request.url, UpdateChecker.isAllowedDownloadURL(url) else {
             lock.withLock {
                 if overrideError == nil {
@@ -818,14 +837,17 @@ private final class RedirectGuardSessionDelegate: NSObject, URLSessionDataDelega
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        let disallowedFinalURL = response.url.map { !UpdateChecker.isAllowedDownloadURL($0) } ?? true
         let tooLarge = response.expectedContentLength > 0 && response.expectedContentLength > Int64(maxBytes)
         lock.withLock {
             self.response = response
-            if tooLarge && overrideError == nil {
+            if disallowedFinalURL && overrideError == nil {
+                overrideError = SelfUpdateError.disallowedURL(response.url?.absoluteString ?? "")
+            } else if tooLarge && overrideError == nil {
                 overrideError = SelfUpdateError.fileTooLarge(label, maxBytes)
             }
         }
-        if tooLarge {
+        if disallowedFinalURL || tooLarge {
             completionHandler(.cancel)
         } else {
             completionHandler(.allow)

@@ -79,10 +79,13 @@ public enum UpdateChecker {
     public static let releasesHomeURL = URL(string: "https://github.com/fatoncn/nanokey/releases")!
     static let maxMetadataBytes = 2 * 1024 * 1024
 
-    /// A pre-release build counts as the version it leads up to. nil without a bundle, as with `swift run`:
-    /// a build of unknown age has nothing to compare, so it never asks.
+    /// A pre-release build counts as the version it leads up to. nil without a bundle, as with `swift run`,
+    /// or when `CFBundleIdentifier` is present and belongs to another host (such as `xctest`).
     public static func currentVersion(_ info: [String: Any]?) -> SemVer? {
-        ["NanoKeyDisplayVersion", "CFBundleShortVersionString"].lazy.compactMap { (info?[$0] as? String).flatMap(SemVer.init) }.first
+        if let rawID = info?["CFBundleIdentifier"] {
+            guard (rawID as? String) == SelfUpdater.expectedBundleIdentifier else { return nil }
+        }
+        return ["NanoKeyDisplayVersion", "CFBundleShortVersionString"].lazy.compactMap { (info?[$0] as? String).flatMap(SemVer.init) }.first
     }
 
     /// Strict release tag format `^v[0-9]+\.[0-9]+\.[0-9]+$`, never starting with `-`.
@@ -93,11 +96,25 @@ public enum UpdateChecker {
         return "v\(version)" == tag
     }
 
-    /// Validates that a URL uses HTTPS on an official GitHub host without embedded credentials.
+    /// Validates that a URL uses HTTPS on an official GitHub host without embedded credentials,
+    /// explicit ports, or parent path traversal (`..`) segments.
     public static func isAllowedDownloadURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https",
-              let host = url.host?.lowercased(), allowedDownloadHosts.contains(host),
-              url.user == nil, url.password == nil else { return false }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = components.scheme?.lowercased(), scheme == "https",
+              let host = components.host?.lowercased(), allowedDownloadHosts.contains(host),
+              components.user == nil, components.password == nil,
+              components.port == nil, url.port == nil else { return false }
+        if url.pathComponents.contains("..") { return false }
+        let rawSegments = components.percentEncodedPath.split(separator: "/")
+        for segment in rawSegments {
+            let lower = segment.lowercased()
+            if lower == ".." || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." {
+                return false
+            }
+            if let decoded = String(segment).removingPercentEncoding, decoded == ".." {
+                return false
+            }
+        }
         return true
     }
 
