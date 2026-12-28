@@ -83,6 +83,9 @@ struct GitCommand {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         try process.run()
+        // `Process` puts every child into a group of its own. Looked up now, because the number is of no use once git is gone.
+        let pid = process.processIdentifier
+        let target = getpgid(pid) == pid ? -pid : pid
         if let input {
             // A few paths at most, which always fit into the pipe.
             _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -116,11 +119,11 @@ struct GitCommand {
             drain()
         }
         guard hasExited else {
-            // `Process` puts every child into a group of its own. Asked first, git removes its lock files.
-            let pid = process.processIdentifier
-            let target = getpgid(pid) == pid ? -pid : pid
+            // Asked first, git removes its lock files. What it started may ignore that and outlive it.
             kill(target, SIGTERM)
-            if exited.wait(timeout: .now() + 1) != .success { kill(target, SIGKILL) }
+            let grace = monotonicNow() + 1
+            while kill(target, 0) == 0, monotonicNow() < grace { usleep(20_000) }
+            kill(target, SIGKILL)
             throw NanoKeyError("超过 \(Int(timeout.rounded(.up))) 秒未完成，已终止")
         }
         return Result(

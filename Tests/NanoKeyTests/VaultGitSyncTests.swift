@@ -199,6 +199,16 @@ final class VaultRepositoryTests: GitTestCase {
         for (name, value) in SystemProxy.environment() { XCTAssertTrue(lines.contains("\(name)=\(value)"), name) }
         XCTAssertTrue(lines.contains("GIT_TERMINAL_PROMPT=0"))
 
+        // git and the hook go when asked. The child of the hook does not.
+        XCTAssertEqual(unlink(directory + "/pid"), 0)
+        try write("#!/bin/sh\n(trap '' TERM; exec sleep 60) &\necho $! > \(directory)/pid\nwait\n", to: hook)
+        assertThrows("推送失败：超过 1 秒未完成，已终止") { try repository.push(timeout: 1) }
+        let stubborn = try XCTUnwrap(pid_t(String(contentsOfFile: directory + "/pid", encoding: .utf8).trimmingCharacters(in: .newlines)))
+        defer { kill(stubborn, SIGKILL) }
+        let killed = monotonicNow()
+        waitUntil("the stubborn child is gone") { kill(stubborn, 0) != 0 }
+        XCTAssertLessThan(monotonicNow() - killed, 5)
+
         try write("#!/bin/sh\nsleep 6 &\nexit 0\n", to: hook)
         began = monotonicNow()
         XCTAssertNoThrow(try repository.push())
