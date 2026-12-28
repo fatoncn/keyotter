@@ -644,6 +644,36 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").status, 0)
     }
 
+    /// Asking for the value can take as long as the user likes.
+    func testAMoveIsCheckedAgainOnceTheValueIsThere() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try nanokey("set", "-v", "work", "--file", "dev.env", "--name", "x", "--risk", "config", "ONE", input: canary)
+        try waitUntil("the first push") { try subjects(bare).count == 1 }
+
+        let (process, stdin, stderr) = (Process(), Pipe(), Pipe())
+        process.executableURL = URL(fileURLWithPath: Self.cliPath)
+        process.arguments = ["set", "-v", "work", "--file", "dev.env", "--risk", "standard", "ONE"]
+        process.environment = ProcessInfo.processInfo.environment.merging(["NANOKEY_DATA_DIR": directory]) { $1 }.merging(environment) { $1 }
+        (process.standardInput, process.standardOutput, process.standardError) = (stdin, FileHandle.nullDevice, stderr)
+        try process.run()
+        usleep(1_500_000)
+        XCTAssertTrue(process.isRunning, "past the first check, waiting for the value")
+        try write("*.env\n", to: work + "/.gitignore")
+        let before = try contents()
+        try stdin.fileHandleForWriting.write(contentsOf: Data("new".utf8))
+        try stdin.fileHandleForWriting.close()
+        let errors = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 1)
+        XCTAssertTrue(errors.contains("Git 忽略规则不一致"), errors)
+        XCTAssertEqual(try contents(), before)
+
+        try nanokey("set", "-v", "work", "--file", "b.yaml", "--name", "x", "--risk", "config", "TWO", input: "v")
+        try waitUntil("the other file") { try subjects(bare).count == 2 }
+        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary), "the remote keeps the variable")
+    }
+
     /// What a refused move or an ignored vault leaves behind holds up no other file, and what is pushed can be read.
     func testOtherFilesGoOnAfterARefusedMove() throws {
         try setUpAnIgnoredVault()

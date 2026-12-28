@@ -342,6 +342,8 @@ func setValue(_ options: inout Options) throws {
     } else if let masterKey {
         var riskFailure: Error?
         let wasConfig = vault.configs[key] != nil
+        // Again: the rules may have changed while the value was typed.
+        if wasConfig { try VaultRepository.requireMovable(vault.path, store.loadConfig()) }
         try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) { _ in
             if wasConfig {
                 try vault.encryptIntoNewFile(value, change, meta: meta, recipient: masterKey.recipient, sops: SopsAdapter())
