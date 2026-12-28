@@ -404,7 +404,6 @@ func syncGit(_ change: VaultChange) {
 
 /// Starts this program again without a terminal, so that neither the caller waits nor closing the window ends the push.
 func pushInBackground(_ push: VaultPush, _ vault: VaultBinding) throws {
-    guard push.isExact else { throw NanoKeyError("推送失败：上游不是一个分支") }
     var (attributes, actions) = (posix_spawnattr_t(nil as OpaquePointer?), posix_spawn_file_actions_t(nil as OpaquePointer?))
     posix_spawnattr_init(&attributes)
     posix_spawn_file_actions_init(&actions)
@@ -753,7 +752,6 @@ func main(_ arguments: [String]) throws {
             remote: try options.positional("远端"), remoteBranch: try options.positional("远端分支")
         )
         try options.finish()
-        guard push.isExact else { throw UsageError(message: "提交、分支或远端的格式不正确") }
         try VaultRepository(KeyStore.standard.loadConfig().vault(named: name).path)?.push(push)
     case "help", "--help", "-h": print(usage)
     default: throw UsageError(message: "未知命令")
