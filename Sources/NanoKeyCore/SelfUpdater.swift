@@ -634,12 +634,51 @@ public enum SelfUpdater {
 
     // MARK: Startup Cleanup
 
-    /// Moves leftover `.NanoKey.app.old.*` and stale `.NanoKey.app.new.<dead-pid>` directories next to the bundle
-    /// into Trash (falling back to direct removal if Trash is unavailable).
+    /// Parses a canonical positive ASCII integer PID (digits only, no leading zero, > 0).
+    static func parseCanonicalPID(_ suffix: String) -> pid_t? {
+        guard !suffix.isEmpty, !suffix.hasPrefix("0"),
+              suffix.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+              let pid = pid_t(suffix), pid > 0 else { return nil }
+        return pid
+    }
+
+    private static func isRealDirectory(atPath path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func bundleIdentifierIfValidRegularPlist(atPath plistPath: String) -> String? {
+        guard let file = try? RegularFile(path: plistPath, maximumSize: 256 * 1024),
+              let plist = try? PropertyListSerialization.propertyList(from: file.data, format: nil) as? [String: Any],
+              let bundleID = plist["CFBundleIdentifier"] as? String else { return nil }
+        return bundleID
+    }
+
+    private static func isOwnedUpdateArtifact(at candidateURL: URL, isOld: Bool) -> Bool {
+        guard isRealDirectory(atPath: candidateURL.path) else { return false }
+        let contentsPath = candidateURL.appendingPathComponent("Contents").path
+        guard isRealDirectory(atPath: contentsPath) else { return false }
+        let plistPath = candidateURL.appendingPathComponent("Contents/Info.plist").path
+        if isOld {
+            return bundleIdentifierIfValidRegularPlist(atPath: plistPath) == expectedBundleIdentifier
+        }
+        var plistInfo = stat()
+        if lstat(plistPath, &plistInfo) == 0 || errno != ENOENT {
+            return bundleIdentifierIfValidRegularPlist(atPath: plistPath) == expectedBundleIdentifier
+        }
+        guard let topEntries = try? FileManager.default.contentsOfDirectory(atPath: candidateURL.path),
+              topEntries == ["Contents"] else { return false }
+        return true
+    }
+
+    /// Moves leftover `.NanoKey.app.old.<pid>` and stale `.NanoKey.app.new.<dead-pid>` NanoKey bundles
+    /// next to the app into Trash (falling back to direct removal if Trash is unavailable).
+    /// Any entry whose NanoKey ownership cannot be verified is skipped untouched.
     public static func cleanupStaleArtifacts(
         beside appURL: URL,
         trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
-        isProcessAlive: (pid_t) -> Bool = { pid in kill(pid, 0) == 0 || errno == EPERM }
+        isProcessAlive: (pid_t) -> Bool = { pid in kill(pid, 0) == 0 || errno == EPERM },
+        currentPID: pid_t = getpid()
     ) {
         let parent = appURL.standardizedFileURL.deletingLastPathComponent()
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else { return }
@@ -647,21 +686,23 @@ public enum SelfUpdater {
         let newPrefix = ".NanoKey.app.new."
 
         for name in entries {
-            let shouldClean: Bool
+            let isOld: Bool
+            let suffix: String
             if name.hasPrefix(oldPrefix) {
-                shouldClean = true
+                isOld = true
+                suffix = String(name.dropFirst(oldPrefix.count))
             } else if name.hasPrefix(newPrefix) {
-                let suffix = String(name.dropFirst(newPrefix.count))
-                if let pid = pid_t(suffix), pid > 0, !isProcessAlive(pid) {
-                    shouldClean = true
-                } else {
-                    shouldClean = false
-                }
+                isOld = false
+                suffix = String(name.dropFirst(newPrefix.count))
             } else {
-                shouldClean = false
+                continue
             }
-            guard shouldClean else { continue }
+
+            guard let pid = parseCanonicalPID(suffix), pid != currentPID else { continue }
+            if !isOld && isProcessAlive(pid) { continue }
+
             let target = parent.appendingPathComponent(name)
+            guard isOwnedUpdateArtifact(at: target, isOld: isOld) else { continue }
             do {
                 try trash(target)
             } catch {

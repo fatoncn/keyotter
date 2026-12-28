@@ -802,21 +802,66 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(child.terminationStatus, SIGTERM)
     }
 
-    // MARK: - 8. Startup Cleanup of Stale `.old.*` and `.new.*`
+    // MARK: - 8. Startup Cleanup of Stale `.old.<pid>` and `.new.<pid>`
 
-    func testStartupCleanupRemovesOldAndStaleNewWhilePreservingLiveNew() throws {
+    private func makeMinimalBundle(at url: URL, bundleID: String?) throws {
+        let contents = url.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        if let bundleID {
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>\(bundleID)</string></dict></plist>
+            """
+            try Data(plist.utf8).write(to: contents.appendingPathComponent("Info.plist"))
+        }
+    }
+
+    func testStartupCleanupRemovesOnlyVerifiedNanoKeyArtifacts() throws {
         let appsDir = URL(fileURLWithPath: directory).appendingPathComponent("CleanupApps")
         let appURL = appsDir.appendingPathComponent("NanoKey.app")
-        let oldOne = appsDir.appendingPathComponent(".NanoKey.app.old.111")
-        let staleNew = appsDir.appendingPathComponent(".NanoKey.app.new.222")
+        let currentPID = getpid()
+
+        // Should be cleaned
+        let oldValid = appsDir.appendingPathComponent(".NanoKey.app.old.111")
+        let staleNewValid = appsDir.appendingPathComponent(".NanoKey.app.new.222")
+        let halfCopiedNew = appsDir.appendingPathComponent(".NanoKey.app.new.888")
+
+        // Must be preserved
         let liveNew = appsDir.appendingPathComponent(".NanoKey.app.new.333")
         let unrelated = appsDir.appendingPathComponent("Other.app")
+        let regularFile = appsDir.appendingPathComponent(".NanoKey.app.old.401")
+        let symlinkEntry = appsDir.appendingPathComponent(".NanoKey.app.old.402")
+        let manualBackup = appsDir.appendingPathComponent(".NanoKey.app.old.backup")
+        let leadingZeroOld = appsDir.appendingPathComponent(".NanoKey.app.old.0123")
+        let leadingZeroNew = appsDir.appendingPathComponent(".NanoKey.app.new.0456")
+        let currentPIDOld = appsDir.appendingPathComponent(".NanoKey.app.old.\(currentPID)")
+        let currentPIDNew = appsDir.appendingPathComponent(".NanoKey.app.new.\(currentPID)")
+        let foreignOld = appsDir.appendingPathComponent(".NanoKey.app.old.444")
+        let foreignNew = appsDir.appendingPathComponent(".NanoKey.app.new.555")
+        let oldWithoutPlist = appsDir.appendingPathComponent(".NanoKey.app.old.666")
+        let newWithoutPlistExtra = appsDir.appendingPathComponent(".NanoKey.app.new.777")
 
-        for url in [appURL, oldOne, staleNew, liveNew, unrelated] {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        }
+        try makeMinimalBundle(at: appURL, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: oldValid, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: staleNewValid, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: halfCopiedNew, bundleID: nil) // only Contents subdir, no Info.plist
 
-        // First test trash path (simulated so we never touch the user's real ~/.Trash)
+        try makeMinimalBundle(at: liveNew, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: unrelated, bundleID: "com.example.other")
+        try Data("user notes".utf8).write(to: regularFile)
+        XCTAssertEqual(symlink(appURL.path, symlinkEntry.path), 0)
+        try makeMinimalBundle(at: manualBackup, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: leadingZeroOld, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: leadingZeroNew, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: currentPIDOld, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: currentPIDNew, bundleID: SelfUpdater.expectedBundleIdentifier)
+        try makeMinimalBundle(at: foreignOld, bundleID: "com.example.other")
+        try makeMinimalBundle(at: foreignNew, bundleID: "com.example.other")
+        try makeMinimalBundle(at: oldWithoutPlist, bundleID: nil)
+        try makeMinimalBundle(at: newWithoutPlistExtra, bundleID: nil)
+        try Data("user file".utf8).write(to: newWithoutPlistExtra.appendingPathComponent("keep.txt"))
+
         let trashed = Recorder<String>()
         SelfUpdater.cleanupStaleArtifacts(
             beside: appURL,
@@ -824,24 +869,39 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
                 trashed.append(url.lastPathComponent)
                 try FileManager.default.removeItem(at: url)
             },
-            isProcessAlive: { pid in pid == 333 }
+            isProcessAlive: { pid in pid == 333 },
+            currentPID: currentPID
         )
-        XCTAssertEqual(Set(trashed.values), [".NanoKey.app.old.111", ".NanoKey.app.new.222"])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: oldOne.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staleNew.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: liveNew.path), "Live PID's .new must not be removed")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: appURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
 
-        // Test fallback to removeItem when trash fails
+        XCTAssertEqual(
+            Set(trashed.values),
+            [".NanoKey.app.old.111", ".NanoKey.app.new.222", ".NanoKey.app.new.888"]
+        )
+        for removed in [oldValid, staleNewValid, halfCopiedNew] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path), removed.lastPathComponent)
+        }
+        for preserved in [
+            appURL, liveNew, unrelated, regularFile, symlinkEntry, manualBackup,
+            leadingZeroOld, leadingZeroNew, currentPIDOld, currentPIDNew,
+            foreignOld, foreignNew, oldWithoutPlist, newWithoutPlistExtra
+        ] {
+            var info = stat()
+            XCTAssertEqual(lstat(preserved.path, &info), 0, "Must preserve \(preserved.lastPathComponent)")
+        }
+
+        // Test fallback to removeItem when trash fails (only for verified NanoKey bundle; unowned files stay safe)
         let oldFallback = appsDir.appendingPathComponent(".NanoKey.app.old.999")
-        try FileManager.default.createDirectory(at: oldFallback, withIntermediateDirectories: true)
+        try makeMinimalBundle(at: oldFallback, bundleID: SelfUpdater.expectedBundleIdentifier)
         SelfUpdater.cleanupStaleArtifacts(
             beside: appURL,
             trash: { _ in throw NanoKeyError("trash unavailable") },
-            isProcessAlive: { _ in false }
+            isProcessAlive: { pid in pid == 333 },
+            currentPID: currentPID
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldFallback.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: regularFile.path), "Fallback removeItem must never delete unowned user files")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manualBackup.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: foreignOld.path))
     }
 
     // MARK: - 9. End-to-End Successful Pre-Flight + Staging

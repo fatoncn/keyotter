@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { NSApp.terminate(nil) }
         }
         let bundleURL = Bundle.main.bundleURL
-        if bundleURL.pathExtension == "app" {
+        if bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier == SelfUpdater.expectedBundleIdentifier {
             DispatchQueue.global(qos: .utility).async {
                 SelfUpdater.cleanupStaleArtifacts(beside: bundleURL)
             }
