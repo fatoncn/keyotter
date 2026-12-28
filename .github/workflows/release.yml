@@ -102,18 +102,54 @@ jobs:
           pkgutil --expand-full "dist/${PKG}" "${TMP_VERIFY}/pkg"
           codesign --verify --deep --strict --all-architectures "${TMP_VERIFY}/pkg/NanoKey-component.pkg/Payload/NanoKey.app"
 
-          # Verify scripts/sign-release.swift round-trip with an ephemeral test key pair.
+          # Verify scripts/sign-release.swift round-trip with an in-memory ephemeral key pair
+          # (private key stays in Swift memory and reaches sign-release.swift via stdin pipe only).
           cp "dist/${ZIP}" "${TMP_VERIFY}/test.zip"
-          KEY_PAIR="$(swift -e 'import CryptoKit; import Foundation; let k = Curve25519.Signing.PrivateKey(); print(k.rawRepresentation.base64EncodedString()); print(k.publicKey.rawRepresentation.base64EncodedString())')"
-          TEST_PRIV="$(printf '%s\n' "$KEY_PAIR" | sed -n '1p')"
-          TEST_PUB="$(printf '%s\n' "$KEY_PAIR" | sed -n '2p')"
-          printf '%s' "$TEST_PRIV" | swift scripts/sign-release.swift sign "${TMP_VERIFY}/test.zip" "$TEST_PUB"
-          swift scripts/sign-release.swift verify "${TMP_VERIFY}/test.zip" "${TMP_VERIFY}/test.zip.sig" "$TEST_PUB"
-          printf 'x' >> "${TMP_VERIFY}/test.zip"
-          if swift scripts/sign-release.swift verify "${TMP_VERIFY}/test.zip" "${TMP_VERIFY}/test.zip.sig" "$TEST_PUB" 2>/dev/null; then
-            echo "Expected verification of tampered zip to fail" >&2
-            exit 1
-          fi
+          swift - "${TMP_VERIFY}/test.zip" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+
+          let zipPath = CommandLine.arguments[1]
+          let sigPath = zipPath + ".sig"
+          let key = Curve25519.Signing.PrivateKey()
+          let pub = key.publicKey.rawRepresentation.base64EncodedString()
+
+          func runSwift(_ args: [String], stdinData: Data? = nil) throws -> Int32 {
+              let p = Process()
+              p.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+              p.arguments = args
+              if let stdinData {
+                  let pipe = Pipe()
+                  p.standardInput = pipe
+                  try p.run()
+                  pipe.fileHandleForWriting.write(stdinData)
+                  try pipe.fileHandleForWriting.close()
+              } else {
+                  p.standardInput = FileHandle.nullDevice
+                  try p.run()
+              }
+              p.waitUntilExit()
+              return p.terminationStatus
+          }
+
+          let privData = Data(key.rawRepresentation.base64EncodedString().utf8)
+          guard try runSwift(["scripts/sign-release.swift", "sign", zipPath, pub], stdinData: privData) == 0 else {
+              fputs("sign-release.swift sign failed\n", stderr)
+              exit(1)
+          }
+          guard try runSwift(["scripts/sign-release.swift", "verify", zipPath, sigPath, pub]) == 0 else {
+              fputs("sign-release.swift verify failed\n", stderr)
+              exit(1)
+          }
+          let fh = try FileHandle(forUpdating: URL(fileURLWithPath: zipPath))
+          try fh.seekToEnd()
+          try fh.write(contentsOf: Data("x".utf8))
+          try fh.close()
+          guard try runSwift(["scripts/sign-release.swift", "verify", zipPath, sigPath, pub]) != 0 else {
+              fputs("Expected verification of tampered zip to fail\n", stderr)
+              exit(1)
+          }
+          SWIFT
 
       - name: Extract release notes from CHANGELOG
         run: |
@@ -132,18 +168,36 @@ jobs:
             echo "No matching CHANGELOG section for ${VERSION}; will fall back to generated notes."
           fi
 
-      - name: Publish GitHub Release
+      - name: Sign universal release archive
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [[ -z "${RELEASE_SIGNING_PRIVATE_KEY:-}" ]]; then
+          signing_key="${RELEASE_SIGNING_PRIVATE_KEY:-}"
+          export -n RELEASE_SIGNING_PRIVATE_KEY 2>/dev/null || true
+          unset RELEASE_SIGNING_PRIVATE_KEY
+          if [[ -z "$signing_key" ]]; then
             echo "Missing RELEASE_SIGNING_PRIVATE_KEY secret; refusing to publish an unsigned release." >&2
             exit 1
           fi
 
+          PUB_KEY="OAhB1aUMmlnhpLvoGVx50lNarisf/HAM6M3acNC1rOU="
+          ZIP="dist/NanoKey-${TAG}-macos-universal.zip"
+          SIG="${ZIP}.sig"
+
+          # Use shell builtin printf after unexporting/unsetting the secret so no child process inherits it in env or argv.
+          builtin printf '%s' "$signing_key" | swift scripts/sign-release.swift sign "$ZIP" "$PUB_KEY"
+          signing_key=""
+          unset signing_key
+          swift scripts/sign-release.swift verify "$ZIP" "$SIG" "$PUB_KEY"
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
           PUB_KEY="OAhB1aUMmlnhpLvoGVx50lNarisf/HAM6M3acNC1rOU="
           ZIP="dist/NanoKey-${TAG}-macos-universal.zip"
           SHA="${ZIP}.sha256"
@@ -151,7 +205,7 @@ jobs:
           PKG="dist/NanoKey-${TAG}-macos-universal.pkg"
           SIG_NAME="NanoKey-${TAG}-macos-universal.zip.sig"
 
-          printf '%s' "$RELEASE_SIGNING_PRIVATE_KEY" | swift scripts/sign-release.swift sign "$ZIP" "$PUB_KEY"
+          test -f "$SIG"
           swift scripts/sign-release.swift verify "$ZIP" "$SIG" "$PUB_KEY"
 
           API_OUT="$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)" && API_RC=0 || API_RC=$?
