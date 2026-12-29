@@ -334,7 +334,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             service.refresh()
             XCTAssertEqual(service.status.grants, [], "ends with its session, always or not")
         }
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "ONE", input: "canary-1", in: project).status, 0)
         XCTAssertEqual(try cli("risk", "--file", file, "TWO", "asset").status, 0)
         try assertRead("TWO", windows: 1, unseals: 1)
@@ -350,19 +350,19 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         // One asset variable makes the whole request one.
         XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
-        // More than 2 hours for them is refused, whatever the limit and whoever decides.
-        for duration in [GrantDuration.eightHours, .ninetyDays, .always] {
+        // More than 30 minutes for them is refused, whatever the limit and whoever decides.
+        for duration in [GrantDuration.oneDay, .sevenDays, .ninetyDays, .oneYear, .always] {
             service.lockForScreenSleep()
             decide(.allow(.project, duration))
-            XCTAssertTrue(try read("TWO").stderr.contains("最长 2 小时"))
-            XCTAssertTrue(try cli("set", "--name", "示例", "--file", file, "ONE", input: "x", in: project).stderr.contains("最长 2 小时"))
+            XCTAssertTrue(try read("TWO").stderr.contains("最长 30 分钟"))
+            XCTAssertTrue(try cli("set", "--name", "示例", "--file", file, "ONE", input: "x", in: project).stderr.contains("最长 30 分钟"))
         }
         XCTAssertEqual(service.status.grants, [], "gone with the lock")
     }
 
     func testLocksKeepSavedGrantsAndRevocationsDoNot() throws {
         try assertRead(windows: 1, unseals: 1)
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         // A new variable: the same value within the same second leaves the file, and so the grant, as it was.
         XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "THREE", input: "canary-3", in: project).status, 0)
         XCTAssertEqual(service.status.state, .unlocked)
@@ -780,11 +780,11 @@ final class GrantHandoverTests: PersistedGrantTestCase {
             try approveAlways()
             if !isRunning { service.stop() }
             freeze(true)
-            let output = try cli("config", "--max-grant-ttl", "90d", "--grant-ttl", "8h")
+            let output = try cli("config", "--max-grant-ttl", "90d", "--grant-ttl", "24h")
             XCTAssertEqual(output.status, 1)
             XCTAssertTrue(output.stderr.contains("设置已保存，但没有确认应用到已有授权"), output.stderr)
             XCTAssertFalse(output.stdout.contains("收紧"), output.stdout)
-            XCTAssertTrue(output.stdout.contains("默认预选时长：8 小时"), "what did work is still said")
+            XCTAssertTrue(output.stdout.contains("默认预选时长：24 小时"), "what did work is still said")
             XCTAssertEqual(try store.loadConfig().grantLimit, .ninetyDays)
             let revoked = try cli("revoke", "--all")
             XCTAssertEqual([revoked.status == 1, revoked.stdout.isEmpty], [true, true], revoked.stderr)

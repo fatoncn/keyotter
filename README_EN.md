@@ -123,18 +123,18 @@ Copied secrets are marked so that clipboard managers following [nspasteboard.org
 
 ### Preferences
 
-All of them are in the menu bar menu: the vault directories under 「密钥库」 (vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone, except for a lower maximum duration. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
+All of them are in the menu bar menu: the vault directories under 「密钥库」 (vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone, except for a lower maximum duration. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 30 minutes at most, whatever is selected here.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
 | 默认密钥库 (preferred vault directory) | Any bound vault directory | `keyotter config --default-vault <name>` |
-| 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default), 90 days, 365 days, always | `keyotter config --grant-ttl <30m\|2h\|8h\|24h\|7d\|90d\|365d\|always>` |
+| 默认预选时长 (preselected duration) | 30 minutes, 24 hours, 7 days (default), long-term (follows maximum duration) | `keyotter config --grant-ttl <30m\|24h\|7d\|max>` |
 | 最长授权上限 (maximum duration) | 90 days (default), 365 days, always | `keyotter config --max-grant-ttl <90d\|365d\|always>` |
 | 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `keyotter config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
 
-The maximum duration is only about reading `standard` variables. The window does not offer anything longer, and a longer preselected duration is cut to it. Lowering it tightens existing grants at once, counted from when they were approved, and revokes those that are already over. Raising it again does not bring them back.
+The maximum duration is only about reading `standard` variables. The fourth duration slot in the approval window and the long-term (`max`) preference follow it (90 days, 365 days, or always). Lowering it tightens existing grants at once, counted from when they were approved, and revokes those that are already over. Raising it again does not bring them back.
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
@@ -240,7 +240,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 | --- | --- | --- | --- |
 | By default | Never, only variable by variable | Every other file | Any directory or file name inside the vault directory contains `prod` or `production` |
 | Stored | In **plain text**, in `.keyotter.json` | Encrypted by SOPS | Encrypted by SOPS |
-| Reading | No prompt, only logged | Approved, for your maximum duration at most (90 days by default) | Approved, for 2 hours at most |
+| Reading | No prompt, only logged | Approved, for your maximum duration at most (90 days by default) | Approved, for 30 minutes at most |
 | Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
 | Restarting KeyOtter or the Mac | Not affected | `project` and `host` reads come back with one Touch ID, others end | Grants end |
 | Can be opened to `host` | Needs no grant | Yes | No |
@@ -250,7 +250,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 > **`config` is not encrypted.** Its values are written to `.keyotter.json` in plain text and synced through Git, so the vault repository must stay **private**. Real credentials (passwords, tokens, private keys, connection strings with a password) must be `standard` or `asset`.
 > If a real secret ends up in `config`, raising its level **does not erase the old plain text from Git history**: rotate the secret at once and clean up the history.
 
-For encrypted variables, write grants last 2 hours at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
+For encrypted variables, write grants last 30 minutes at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
 
 ```sh
 keyotter risk -p webapp -e dev                          # every variable's level and where it comes from
@@ -309,7 +309,7 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 | `host` | Rarely needed; you trust every session in the application | Chosen in the window | Every session in that terminal, editor or orchestrator |
 
 - Grants cover only the approved variables. Other variables and writes need their own approval.
-- Choose 30 minutes, 2 hours, 8 hours, 24 hours, 7 days, 90 days, 365 days or always in the window, up to your maximum duration (90 days by default). Approving a variable again never shortens an existing grant. "Always" only removes the time limit; everything else below that ends a grant still does.
+- Choose 30 minutes, 24 hours, 7 days, or your current maximum duration (90 days by default, or 365 days / always) in a single row of 4 options in the window. Approving a variable again never shortens an existing grant. "Always" only removes the time limit; everything else below that ends a grant still does.
 - **After a restart**, `project` and `host` grants for reading `standard` variables are still valid, whether KeyOtter was updated or the Mac restarted. The first read asks for one Touch ID without an approval window, and the remaining time goes on. Grants recognize an application by its code signature, so a terminal or orchestrator may restart or update as well; an ad-hoc signed program needs a new approval for every new build. For shells and interpreters such as `python` or `node` that macOS starts directly, `host` grants end with the process, while `project` grants can be kept.
 - **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
 - Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.

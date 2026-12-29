@@ -265,10 +265,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func addPreferences(_ config: KeyOtterConfig, startsAtLogin: Bool, to menu: NSMenu) {
         let durations = addSubmenu("默认预选时长：\(config.grantDurationTitle)", to: menu)
-        for duration in GrantDuration.allCases {
-            let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
+        for duration in DefaultGrantDuration.allCases {
+            let item = add(
+                duration.title(for: config.grantLimit) + (duration == .standard ? "（默认）" : ""),
+                #selector(setGrantDuration), to: durations
+            )
             item.representedObject = duration
-            item.state = duration == config.grantDuration ? .on : .off
+            item.state = duration == config.defaultGrantDuration ? .on : .off
         }
         durations.addItem(.separator())
         addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
@@ -395,8 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func refreshSync() { service.refreshSync() }
 
     @objc private func setGrantDuration(_ sender: NSMenuItem) {
-        guard let duration = sender.representedObject as? GrantDuration else { return }
-        updateConfig { $0.grantDuration = duration }
+        guard let duration = sender.representedObject as? DefaultGrantDuration else { return }
+        updateConfig { $0.defaultGrantDuration = duration }
     }
 
     @objc private func setGrantLimit(_ sender: NSMenuItem) {

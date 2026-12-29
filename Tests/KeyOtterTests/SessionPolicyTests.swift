@@ -88,7 +88,7 @@ final class SessionPolicyTests: XCTestCase {
 
     /// Approving one key must neither lengthen nor shorten what was approved for another.
     func testEveryKeyKeepsItsOwnExpiry() {
-        for (first, second) in [(GrantDuration.halfHour, GrantDuration.eightHours), (.eightHours, .halfHour)] {
+        for (first, second) in [(GrantDuration.halfHour, GrantDuration.oneDay), (.oneDay, .halfHour)] {
             nonisolated(unsafe) var now: TimeInterval = 0
             var store = SessionPolicyStore(now: { now })
             let chain = workerChain(100)
@@ -97,7 +97,7 @@ final class SessionPolicyTests: XCTestCase {
             store.add(target, label: "", keyName: "default", vaultPath: "/v", operation: .read, keys: ["B"], lifetime: second.seconds)
             XCTAssertTrue(allows(store, chain, "/v", keys: ["A", "B"]))
             XCTAssertEqual(store.active.map(\.hasMixedExpiries), [true])
-            XCTAssertEqual(store.active.map(\.expiresAt), [GrantDuration.eightHours.seconds])
+            XCTAssertEqual(store.active.map(\.expiresAt), [GrantDuration.oneDay.seconds])
 
             now = 31 * 60
             let (gone, left) = first == .halfHour ? ("A", "B") : ("B", "A")
@@ -107,7 +107,7 @@ final class SessionPolicyTests: XCTestCase {
             XCTAssertEqual(store.active.map(\.allowedKeys), [[left]])
             XCTAssertEqual(store.active.map(\.hasMixedExpiries), [false])
 
-            now = GrantDuration.eightHours.seconds
+            now = GrantDuration.oneDay.seconds
             XCTAssertTrue(store.active.isEmpty)
         }
     }

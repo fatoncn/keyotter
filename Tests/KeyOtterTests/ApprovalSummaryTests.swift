@@ -118,17 +118,17 @@ final class ApprovalSummaryTests: XCTestCase {
         let summary = ApprovalSummary(request())
         XCTAssertEqual(GrantScope.allCases.map(summary.title), ["仅本次", "当前会话", "当前项目", "整个 Orca"])
         XCTAssertEqual(ApprovalSummary(request(hasHost: false)).title(of: .host), "整个宿主")
-        XCTAssertTrue(summary.note(for: .session, lasting: .twoHours).hasSuffix("当前 Claude 会话读这 2 个变量免弹窗，锁屏与休眠继续有效。"))
-        XCTAssertTrue(summary.note(for: .project, lasting: .twoHours).contains("Orca 下 web 内"))
-        XCTAssertTrue(summary.note(for: .host, lasting: .twoHours).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
-        XCTAssertEqual(summary.confirmation(for: .once, lasting: .twoHours), "Touch ID 单次放行")
-        XCTAssertEqual(summary.confirmation(for: .project, lasting: .twoHours), "Touch ID 放行 (2h)")
+        XCTAssertTrue(summary.note(for: .session, lasting: .halfHour).hasSuffix("当前 Claude 会话读这 2 个变量免弹窗，锁屏与休眠继续有效。"))
+        XCTAssertTrue(summary.note(for: .project, lasting: .halfHour).contains("Orca 下 web 内"))
+        XCTAssertTrue(summary.note(for: .host, lasting: .halfHour).hasPrefix("⚠️ 30 分钟内 Orca 所有窗口/项目"))
+        XCTAssertEqual(summary.confirmation(for: .once, lasting: .halfHour), "Touch ID 单次放行")
+        XCTAssertEqual(summary.confirmation(for: .project, lasting: .halfHour), "Touch ID 放行 (30m)")
     }
 
     func testTextsFollowTheChosenDuration() {
         let summary = ApprovalSummary(request())
         let texts = [
-            (GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h"), (.oneDay, "24 小时", "24h"),
+            (GrantDuration.halfHour, "30 分钟", "30m"), (.oneDay, "24 小时", "24h"),
             (.sevenDays, "7 天", "7d"), (.ninetyDays, "90 天", "90d"), (.oneYear, "365 天", "365d"), (.always, "始终允许", "always")
         ]
         XCTAssertEqual(texts.map(\.0), GrantDuration.allCases)
@@ -142,8 +142,8 @@ final class ApprovalSummaryTests: XCTestCase {
         }
     }
 
-    func testProductionGrantsLastTwoHoursAtMost() {
-        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.twoHours, .twoHours), (.eightHours, .twoHours), (.sevenDays, .twoHours)] {
+    func testProductionGrantsLastHalfHourAtMost() {
+        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.oneDay, .halfHour), (.sevenDays, .halfHour), (.ninetyDays, .halfHour)] {
             let prod = request(tier: .prod, duration: preferred)
             XCTAssertEqual(prod.grantDuration, granted)
             XCTAssertTrue(ApprovalSummary(prod).note(for: .session, lasting: granted).hasSuffix("免弹窗，锁屏即失效。"))
@@ -164,16 +164,20 @@ final class ApprovalSummaryTests: XCTestCase {
                     )
                 }
                 let read = build(.read, .standard)
+                XCTAssertEqual(read.durationOptions, [.halfHour, .oneDay, .sevenDays, limit.duration])
                 XCTAssertEqual(read.grantDuration, min(preferred, limit.duration))
                 XCTAssertEqual(GrantDuration.allCases.filter(read.allows), GrantDuration.allCases.filter { $0 <= limit.duration })
+                XCTAssertTrue(read.durationOptions.allSatisfy(read.allows))
                 for strict in [build(.read, .asset), build(.write, .standard), build(.write, .asset)] {
-                    XCTAssertEqual(strict.grantDuration, min(preferred, .twoHours))
-                    XCTAssertEqual(GrantDuration.allCases.filter(strict.allows), [.halfHour, .twoHours])
+                    XCTAssertEqual(strict.durationOptions, [.halfHour, .oneDay, .sevenDays, limit.duration])
+                    XCTAssertEqual(strict.grantDuration, .halfHour)
+                    XCTAssertEqual(GrantDuration.allCases.filter(strict.allows), [.halfHour])
+                    XCTAssertEqual(strict.durationOptions.filter(strict.allows), [.halfHour])
                 }
             }
         }
         XCTAssertEqual(GrantDuration.allCases, GrantDuration.allCases.sorted())
-        XCTAssertEqual(GrantDuration.allCases.map(\.finiteSeconds), [1800, 7200, 28800, 86400, 604_800, 7_776_000, 31_536_000, nil])
+        XCTAssertEqual(GrantDuration.allCases.map(\.finiteSeconds), [1800, 86400, 604_800, 7_776_000, 31_536_000, nil])
         for duration in GrantDuration.allCases { XCTAssertEqual(GrantDuration(shortName: duration.shortName), duration) }
     }
 
@@ -274,12 +278,12 @@ final class ApprovalSummaryTests: XCTestCase {
 
     func testStandardDurationIsSevenDaysButNotForAssetsAndWrites() {
         XCTAssertEqual(GrantDuration.standard, .sevenDays)
-        XCTAssertEqual(GrantDuration.strictLimit, .twoHours)
-        XCTAssertEqual(SessionPolicyStore.lifetime, 7200, "a grant without a stated duration stays within every limit")
+        XCTAssertEqual(GrantDuration.strictLimit, .halfHour)
+        XCTAssertEqual(SessionPolicyStore.lifetime, 1800, "a grant without a stated duration stays within every limit")
         XCTAssertEqual(request().grantDuration, .sevenDays)
-        XCTAssertEqual(request(tier: .prod).grantDuration, .twoHours)
-        XCTAssertEqual(request(operation: .write).grantDuration, .twoHours)
-        XCTAssertEqual(request(operation: .write, tier: .prod).grantDuration, .twoHours)
+        XCTAssertEqual(request(tier: .prod).grantDuration, .halfHour)
+        XCTAssertEqual(request(operation: .write).grantDuration, .halfHour)
+        XCTAssertEqual(request(operation: .write, tier: .prod).grantDuration, .halfHour)
     }
 
     private func grant(

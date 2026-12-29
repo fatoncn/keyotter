@@ -303,7 +303,7 @@ struct ApprovalView: View {
     /// Always there, so that choosing a scope does not move the buttons. A one-time approval has no duration.
     private var durationPicker: some View {
         SegmentRow(
-            options: GrantDuration.allCases, columns: 4, selection: $duration, title: \.title, tint: { _ in .accentColor },
+            options: request.durationOptions, selection: $duration, title: \.title, tint: { _ in .accentColor },
             isAvailable: { scope != .once && request.allows($0) }, unavailableReason: unavailableReason
         )
     }
@@ -311,7 +311,7 @@ struct ApprovalView: View {
     /// As high as the longest text any available choice would show, within reason, so that a long project name does not move the buttons.
     private var note: some View {
         ZStack(alignment: .topLeading) {
-            ForEach(GrantScope.allCases.filter(request.allows), id: \.self) { Text(summary.note(for: $0, lasting: .halfHour)).lineLimit(2).hidden() }
+            ForEach(GrantScope.allCases.filter(request.allows), id: \.self) { Text(summary.note(for: $0, lasting: .strictLimit)).lineLimit(2).hidden() }
             Text(summary.note(for: scope, lasting: duration)).foregroundStyle(scope == .host ? Color.orange : Color.secondary)
         }
         .font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -434,8 +434,6 @@ struct ApprovalDetails: View {
 /// A segmented `Picker` cannot disable single segments, so this draws its own.
 struct SegmentRow<Option: Hashable>: View {
     let options: [Option]
-    /// More options than that go on further rows of the same height.
-    var columns = Int.max
     @Binding var selection: Option
     let title: (Option) -> String
     let tint: (Option) -> Color
@@ -443,14 +441,6 @@ struct SegmentRow<Option: Hashable>: View {
     let unavailableReason: (Option) -> String
 
     var body: some View {
-        VStack(spacing: 2) {
-            ForEach(Array(stride(from: 0, to: options.count, by: min(columns, options.count))), id: \.self) { row(options.dropFirst($0).prefix(columns)) }
-        }
-        .padding(2)
-        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
-    }
-
-    private func row(_ options: ArraySlice<Option>) -> some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.self) { option in
                 let (isSelected, isAvailable) = (option == selection, isAvailable(option))
@@ -471,6 +461,8 @@ struct SegmentRow<Option: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .padding(2)
+        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
     }
 }
 

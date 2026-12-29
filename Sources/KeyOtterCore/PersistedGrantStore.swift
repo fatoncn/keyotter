@@ -38,7 +38,7 @@ struct GrantRecord: Codable, Equatable, Sendable {
     }
 
     /// The longest one that is left.
-    var duration: GrantDuration { signatures.keys.compactMap(GrantDuration.init(shortName:)).max() ?? .halfHour }
+    var duration: GrantDuration { signatures.keys.compactMap(GrantDuration.init(shortName:)).max() ?? .strictLimit }
 
     /// How long it still lasts, by whichever clock says less. Infinite for `always`.
     func remaining(now: TimeInterval, wall: TimeInterval) -> TimeInterval {

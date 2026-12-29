@@ -90,6 +90,9 @@ public struct ApprovalRequest: Identifiable, Sendable {
         scope == .once || (!isOneTime && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
     }
 
+    /// The four duration buttons in the approval window; the fourth follows `grantLimit`.
+    public var durationOptions: [GrantDuration] { [.halfHour, .oneDay, .sevenDays, grantLimit.duration] }
+
     public func allows(_ duration: GrantDuration) -> Bool { !isOneTime && duration <= grantLimit.longest(for: risk, operation) }
 
     /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.

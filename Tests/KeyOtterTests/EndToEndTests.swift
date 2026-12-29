@@ -236,7 +236,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.env", ["ONE": "v"])
         let read = [["run", "--file", path, "--", "/usr/bin/true"]]
         var asked = 0
-        for (name, duration) in [("30m", GrantDuration.halfHour), ("2h", .twoHours), ("8h", .eightHours), ("24h", .oneDay), ("7d", .sevenDays)] {
+        for (name, duration) in [("30m", GrantDuration.halfHour), ("24h", .oneDay), ("7d", .sevenDays), ("max", .ninetyDays)] {
             XCTAssertEqual(try cli("config", "--grant-ttl", name).status, 0)
             XCTAssertEqual(try worker(read).stderr, "")
             asked += 1
@@ -248,16 +248,21 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             offset += 60
             XCTAssertEqual(service.status.grants, [], "expired: \(name)")
         }
+        // `max` follows a new `--max-grant-ttl` right away.
+        XCTAssertEqual(try cli("config", "--max-grant-ttl", "365d").status, 0)
+        XCTAssertEqual(try worker(read).stderr, "")
+        XCTAssertEqual(presented.values.last?.grantDuration, .oneYear)
+        XCTAssertEqual(presented.values.last?.durationOptions, [.halfHour, .oneDay, .sevenDays, .oneYear])
     }
 
-    func testProductionGrantExpiresAfterTwoHours() throws {
+    func testProductionGrantExpiresAfterHalfHour() throws {
         nonisolated(unsafe) var offset: TimeInterval = 0
         try startService(deciding: .session, now: { monotonicNow() + offset })
         let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
-        XCTAssertTrue(try cli("config", "--grant-ttl", "8h").stdout.contains("资产类密钥和写入最长 2 小时"))
+        XCTAssertTrue(try cli("config", "--grant-ttl", "24h").stdout.contains("资产类密钥和写入最长 30 分钟"))
         for path in [dev, prod] { XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "") }
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev, prod])
-        offset = GrantDuration.twoHours.seconds
+        offset = GrantDuration.halfHour.seconds
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev])
     }
 
@@ -266,10 +271,10 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         nonisolated(unsafe) var offset: TimeInterval = 0
         try startService(deciding: nil, now: { monotonicNow() + offset })
         let path = try vault("a.env", ["ONE": "v"])
-        try service.updateConfig { $0.grantDuration = .halfHour }
+        try service.updateConfig { $0.defaultGrantDuration = .halfHour }
         service.approvals.onPresent = { [service = service!] request in
             guard let request else { return }
-            try? service.updateConfig { $0.grantDuration = .eightHours }
+            _ = try? service.updateConfig { $0.defaultGrantDuration = .oneDay }
             service.approvals.decide(request.id, .allow(.host, request.grantDuration))
         }
         XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "")
@@ -293,7 +298,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try cli("config", "--default-scope", "host").status, 0)
         XCTAssertEqual(try preselected(["--file", dev]), .host)
         XCTAssertEqual(try preselected(["--file", prod]), .once)
-        XCTAssertEqual(presented.values.last?.grantDuration, .twoHours)
+        XCTAssertEqual(presented.values.last?.grantDuration, .halfHour)
         XCTAssertEqual(presented.values.last?.allows(.host), false)
         XCTAssertEqual(try preselected(["--file", prod, "--scope", "session"]), .once)
     }

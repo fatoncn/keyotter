@@ -223,11 +223,11 @@ final class RemovalTests: RemovalTestCase {
     /// A grant that covers writes says nothing about deleting, and approving a deletion leaves no grant.
     func testNoGrantCoversADeletion() throws {
         try setUpBothKeys()
-        try startService(deciding: .allow(.host, .twoHours))
+        try startService(deciding: .allow(.host, .halfHour))
         for key in ["ONE", "TWO", "THREE"] { try set("a.yaml", key) }
         for (index, scope) in [GrantScope.session, .project, .host].enumerated() {
             service.revoke(id: nil)
-            decide(.allow(scope, .twoHours))
+            decide(.allow(scope, .halfHour))
             // Below one shell, so that the session is the same for all of them.
             let script = """
             for i in 1 2; do printf w | "$0" set -v work --file a.yaml ONE || exit 9; done
@@ -509,7 +509,7 @@ final class RemovalTests: RemovalTestCase {
             XCTAssertNotNil(summary.warning)
             XCTAssertTrue(request.isOneTime)
             XCTAssertEqual(request.initialScope, .once)
-            XCTAssertTrue(GrantScope.allCases.allSatisfy { summary.note(for: $0, lasting: .twoHours).contains("不保留免弹授权") })
+            XCTAssertTrue(GrantScope.allCases.allSatisfy { summary.note(for: $0, lasting: .halfHour).contains("不保留免弹授权") })
             let view = ApprovalView(request: request) { _ in }
             XCTAssertEqual([view.unavailableReason(GrantScope.host), view.unavailableReason(GrantDuration.halfHour)], [reason, reason])
             XCTAssertEqual(NSHostingView(rootView: view).fittingSize.width, 520)

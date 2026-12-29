@@ -465,7 +465,7 @@ final class KeyMetaWindowTests: XCTestCase {
         vaults.append(VaultSummary(path: "/v/c.yaml", keys: vaults[0].keys))
         XCTAssertEqual(ApprovalSummary(request(vaults)).overview, "共 3 个保险库 · 6 个变量")
         XCTAssertEqual(ApprovalSummary(request(vaults)).overlapNote, "同名变量以后面的文件为准")
-        XCTAssertTrue(ApprovalSummary(request(vaults)).note(for: .session, lasting: .twoHours).contains("这 6 个变量"))
+        XCTAssertTrue(ApprovalSummary(request(vaults)).note(for: .session, lasting: .halfHour).contains("这 6 个变量"))
     }
 
     func testTheWindowStaysOnTheScreen() {

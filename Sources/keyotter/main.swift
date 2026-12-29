@@ -8,7 +8,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter status
   keyotter init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
   keyotter recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|2h|8h|24h|7d|90d|365d|always>] [--max-grant-ttl <90d|365d|always>] [--default-scope <once|session|project|host>]
+  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|24h|7d|max>] [--max-grant-ttl <90d|365d|always>] [--default-scope <once|session|project|host>]
   keyotter config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   keyotter list [-v <密钥库> | --all]
   keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
@@ -51,7 +51,7 @@ AI agent 调用规范（你组装请求，人只把关）：
      project  同一应用里，在同一项目目录下的会话；当前目录不能当作项目时，自动收窄为 session
      host     整个应用的所有会话；不要主动要求，除非用户明说
    默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长为用户设的上限（出厂 90 天），锁屏后仍有效；project 和 host 的授权在重启后也有效，首次读取由用户用一次 Touch ID 恢复，不弹窗。
-   资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
+   资产类总是预选 once，不能选 host，最长 30 分钟，锁屏即失效；写入同样最长 30 分钟、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
@@ -749,8 +749,8 @@ func applyToGrants(offline: () throws -> Bool) throws {
 func configure(_ options: inout Options) throws {
     let directory = try options.value("--vault-dir")
     let duration = try options.value("--grant-ttl").map { name in
-        guard let duration = GrantDuration(shortName: name) else {
-            throw UsageError(message: "--grant-ttl 只能是 \(GrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
+        guard let duration = DefaultGrantDuration(shortName: name) else {
+            throw UsageError(message: "--grant-ttl 只能是 \(DefaultGrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
         }
         return duration
     }
@@ -785,7 +785,7 @@ func configure(_ options: inout Options) throws {
         }
         if let unbound { try $0.unbind(unbound) }
         if let preferred { try $0.chooseDefaultVault(preferred) }
-        if let duration { $0.grantDuration = duration }
+        if let duration { $0.defaultGrantDuration = duration }
         if let limit { $0.maxGrantDuration = limit }
         if let scope { $0.defaultScope = scope }
     }
@@ -816,7 +816,7 @@ func showStatus() throws {
         print("密钥库 \(vault.name)\(vault.name == preferred ? "（默认）" : "")：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
     }
     for sync in status.syncs { print("云同步 \(sync.vaultName)：\(sync.note)") }
-    print("默认预选时长：\(config.grantDurationTitle)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
+    print("默认预选时长：\(config.grantDurationTitle)\(config.defaultGrantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
     print("最长授权上限：\(config.grantLimit.title)\(config.grantLimit == .standard ? "（默认）" : "")")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == KeyOtterConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
