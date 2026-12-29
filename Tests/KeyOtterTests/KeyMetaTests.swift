@@ -230,7 +230,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
 
         // Reading never depends on a name.
         try createCommentedVault("b.yaml", "BARE: v\n")
-        XCTAssertEqual(try cli("run", "--file", "a.yaml", "--file", "b.yaml", "--", "/usr/bin/true").status, 0)
+        XCTAssertEqual(try cli("run", "--file", "a.yaml", "--file", "b.yaml", "--reason", "测试", "--", "/usr/bin/true").status, 0)
         let shown = try XCTUnwrap(presented.values.last?.vaults)
         XCTAssertEqual(shown.map(\.meta), [
             ["ONE": try KeyMeta(name: "旧名", description: "旧用途"), "TWO": try KeyMeta(name: "新名", description: "只有用途")], [:]
@@ -277,7 +277,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
     func testMetaChangesNeitherVaultNorGrants() throws {
         try startService(deciding: .allow(.session, .sevenDays))
         try createCommentedVault("a.yaml", demo)
-        XCTAssertEqual(try cli("run", "--file", "a.yaml", "--", "/usr/bin/true").status, 0)
+        XCTAssertEqual(try cli("run", "--file", "a.yaml", "--reason", "测试", "--", "/usr/bin/true").status, 0)
         let (before, unseals) = (try digest(), sealer.recipients.values.count)
         XCTAssertEqual(service.status.grants.count, 1)
 

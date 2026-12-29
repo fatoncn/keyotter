@@ -155,7 +155,7 @@ vaults/
 ├── .gitignore            # .env*  *.agekey  keys.txt  *.dec.*  *.tmp
 ├── shared/llm.yaml       # used by several projects
 └── webapp/
-    ├── dev.yaml          # keyotter run -p webapp -e dev
+    ├── dev.yaml          # -p webapp -e dev
     ├── staging.yaml
     └── prod.yaml
 ```
@@ -163,7 +163,7 @@ vaults/
 Layer shared and project secrets; for duplicate names the `-p/-e` vault wins:
 
 ```sh
-keyotter run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
+keyotter run --file shared/llm.yaml -p webapp -e dev --reason 'local development' -- pnpm dev
 ```
 
 **Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk`, `meta` or `rm` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
@@ -202,7 +202,7 @@ keyotter init -v work --vault-dir ~/work-secrets
 keyotter import -v work --vault-dir ~/work-secrets
 
 keyotter set -v work -p api -e dev --name 'API token' API_TOKEN
-keyotter run -v work -p api -e dev -- pnpm dev
+keyotter run -v work -p api -e dev --reason 'local development' -- pnpm dev
 keyotter list --all                 # personal:webapp/dev.yaml, work:api/dev.yaml …
 keyotter recipient --key work       # the public key
 ```
@@ -224,7 +224,7 @@ Paste this into your project's `AGENTS.md` or `CLAUDE.md` and replace `webapp`:
 KeyOtter manages this project's secrets in the vaults `-p webapp -e <dev|staging|prod>`. Full rules: `keyotter --help`.
 
 - Look first: `keyotter status`, `keyotter list` and `keyotter keys -p webapp -e dev` neither decrypt nor prompt.
-- Request only the variables you need, and say why:
+- Request only the variables you need, and say why with `--reason`, which `run` requires:
   `keyotter run -p webapp -e dev --only API_TOKEN,DB_URL --reason 'integration tests' -- pnpm test`
 - Normally leave out `--scope`: reads then start at the user's preference, and writes (`set`) at `once`. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
@@ -358,7 +358,7 @@ keyotter risk -p webapp -e dev                   # show levels; add [variable] a
 keyotter set -p webapp -e dev --name 'Test API token' API_TOKEN   # hidden prompt, or read from a pipe
 keyotter rm -p webapp -e dev API_TOKEN           # delete a variable, or the whole file with --all; asks every time, except for config
 keyotter sync                                    # push now and wait; or -v <directory>, --all; --allow-delete for deletions, which asks
-keyotter run -p webapp -e dev -- <command>       # inject and run
+keyotter run -p webapp -e dev --reason <text> -- <command>   # inject and run; --reason is required
 keyotter revoke --all                            # or --id <grant>
 keyotter log                                     # calls logged on this Mac; or --limit <n>, --json
 keyotter lock                                    # wipe the keys, revoke asset and write grants; standard reads stay
@@ -370,7 +370,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 ```
 
 - **`-v <directory>`** selects a bound vault directory by name for `list`, `keys`, `set`, `meta`, `risk` and `run`. Without it, the one around the working directory is used, or else the preferred one. With more than one vault directory or master key, `set` and changes with `meta` or `risk` do not fall back and need `-v` or an explicit `--file` path.
-- **`run` options**: `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--reason <text>` (up to 120 characters), `--pristine` (inherit nothing, not even `PATH`).
+- **`run` options**: `--reason <text>` (required, up to 120 characters, shown in the approval window; optional for `set`, `rm`, `risk` and `sync`), `--file <vault>` (repeatable), `--only K1,K2`, `--scope <scope>`, `--pristine` (inherit nothing, not even `PATH`).
 - **Exit codes**: `0` success; `1` denied or failed; `2` bad arguments; `126` cannot execute, or the command's symlink changed while waiting; `127` command not found. Once the command starts, its own exit code is passed through.
 - **Environment**: inherited, minus common code-injection variables such as `BASH_ENV`, `PYTHONPATH`, `NODE_OPTIONS`, `GIT_SSH` and `DYLD_*`.
 - **Python virtual environments**: `-- .venv/bin/python app.py` works as is.

@@ -70,7 +70,7 @@ final class DefaultVaultTests: MultiKeyTestCase {
         let outside = directory + "/elsewhere"
         try makeDirectory(outside)
         let conf = { (place: String) in
-            try self.cli("run", "-p", "web", "-e", "conf", "--pristine", "--", "/usr/bin/env", in: place).stdout
+            try self.cli("run", "-p", "web", "-e", "conf", "--pristine", "--reason", "测试", "--", "/usr/bin/env", in: place).stdout
         }
         XCTAssertEqual(try cli("recipient", in: outside).stdout, defaultKey + "\n")
         XCTAssertEqual(try conf(outside), "URL=personal-secrets\n")
@@ -82,7 +82,7 @@ final class DefaultVaultTests: MultiKeyTestCase {
             if isRunning {
                 try startService()
                 for (place, name) in [(outside, "work-secrets"), (personal + "/web", "personal-secrets")] {
-                    XCTAssertEqual(try cli("run", "-p", "web", "-e", "dev", "--", "/usr/bin/printenv", "ONE", in: place).stdout, name + "\n")
+                    XCTAssertEqual(try cli("run", "-p", "web", "-e", "dev", "--reason", "测试", "--", "/usr/bin/printenv", "ONE", in: place).stdout, name + "\n")
                 }
                 XCTAssertEqual(sealer.recipients.values, [workKey, defaultKey])
                 let status = try cli("status").stdout

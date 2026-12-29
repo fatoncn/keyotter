@@ -14,7 +14,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let rules = [
             "AI agent 调用规范", "不解密、不弹窗", "keyotter status", "keyotter keys --file", "keyotter list --all", "-v <密钥库>", "一次 run 不能混用两把",
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
-            "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
+            "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符", "[--scope <范围>] --reason <用途> -- <命令>", "run 必填 --reason", "写操作可以不写",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
             "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 30 分钟", "--grant-ttl <30m|24h|7d|max>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | keyotter set -p", "keyotter risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "keyotter log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
@@ -274,7 +274,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         for arguments in [
             ["keys"], ["keys", "-p", "web"], ["keys", "-e", "dev"], ["keys", "--file", "a.yaml", "-p", "web", "-e", "dev"],
             ["set", "--file", "a.yaml", "-p", "web", "-e", "dev", "KEY"], ["keys", "-p", "a", "--project", "b", "-e", "dev"],
-            ["run", "-p", "web", "--", "true"], ["run", "--file", "a.yaml", "--scope", "forever", "--", "true"],
+            ["run", "-p", "web", "--reason", "测试", "--", "true"], ["run", "--file", "a.yaml", "--scope", "forever", "--reason", "测试", "--", "true"],
             ["run", "--file", "a.yaml", "--reason", String(repeating: "字", count: 121), "--", "true"]
         ] {
             XCTAssertEqual(try start(Self.cliPath, arguments)().status, 2, "\(arguments)")
@@ -282,6 +282,44 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         // Refused before anything is created.
         XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "KEY", input: "v").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/web"))
+    }
+
+    func testRunNeedsAReason() throws {
+        let missing = "keyotter: run 需要 --reason <用途> 说明读取密钥的用途\n"
+        let tooLong = "keyotter: --reason 最长 120 字符\n"
+        let cases: [([String], String)] = [
+            ([], missing), (["--reason", ""], missing), (["--reason", "   "], missing), (["--reason", "\n\t "], missing),
+            (["--reason", String(repeating: " ", count: 121)], missing),
+            (["--reason", String(repeating: "字", count: 121)], tooLong)
+        ]
+        for (reason, message) in cases {
+            // The vault does not exist, which must not hide what is missing.
+            let output = try start(Self.cliPath, ["run", "--file", directory + "/a.yaml"] + reason + ["--", "/usr/bin/true"])()
+            XCTAssertEqual(output.status, 2, "\(reason)")
+            XCTAssertTrue(output.stderr.hasPrefix(message), "\(reason) \(output.stderr.prefix(100))")
+        }
+        // After `--`, it belongs to the command.
+        let misplaced = try cli("run", "--file", "a.yaml", "--", "/usr/bin/true", "--reason", "测试")
+        XCTAssertEqual(misplaced.status, 2)
+        XCTAssertTrue(misplaced.stderr.hasPrefix(missing), misplaced.stderr)
+    }
+
+    /// Only reading for a command needs one.
+    func testOtherCommandsNeedNoReason() throws {
+        try KeyStore(directory: directory).bind("default", directory)
+        let vault = ["--file", directory + "/a.yaml"]
+        func check(_ arguments: [String], status: Int32 = 0, saying text: String = "", line: UInt = #line) throws {
+            let output = try start(Self.cliPath, arguments, input: "v")()
+            XCTAssertTrue(text.isEmpty || output.stderr.contains(text), "\(arguments) \(output.stderr.prefix(200))", line: line)
+            XCTAssertEqual(output.status, status, "\(arguments) \(output.stderr.prefix(200))", line: line)
+            XCTAssertFalse(output.stderr.contains("需要 --reason"), "\(arguments)", line: line)
+        }
+        try check(["set"] + vault + ["--name", "示例", "--risk", "config", "ONE"])
+        try check(["meta"] + vault + ["ONE", "--desc", "说明"])
+        try check(["risk"] + vault + ["asset"])
+        try check(["rm"] + vault + ["ONE"])
+        // Not a repository, so there is nothing to push; but the arguments are fine.
+        try check(["sync", "-v", "default"], status: 1, saying: "仅本地（未初始化 Git）")
     }
 
     func testConfigRejectsBadInput() throws {

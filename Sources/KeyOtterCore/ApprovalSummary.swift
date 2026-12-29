@@ -236,20 +236,23 @@ extension AgentStatus.Grant {
         let fileOnly = path.folded.last ?? path.bare
         let steps = path.folded.map { ($0, max(13, room - label.count - $0.count - " []".count)) } + (9...12).reversed().map { (fileOnly, $0) } + (5...9).reversed().map { (path.bare, $0) }
         for (path, keyLimit) in steps {
-            let variables = compactVariables(keyLimit)
+            let variables = compactVariables(keyLimit, slack: keyLimit == 13 ? 1 : 0)
             if label.count + path.count + variables.count <= room { return "\(label) · \(action)\(path)\(variables)\(end)" }
         }
-        let variables = compactVariables(5)
-        let nameRoom = max(0, room - variables.count)
+        let nameRoom = max(0, room - compactVariables(5).count)
         let labelRoom = min(label.count, max(nameRoom - fileOnly.count, nameRoom / 2))
-        return "\(Self.shortenedLabel(label, to: labelRoom)) · \(action)\(path.fitted(to: nameRoom - labelRoom))\(variables)\(end)"
+        let shortLabel = Self.shortenedLabel(label, to: labelRoom)
+        let shortPath = path.fitted(to: nameRoom - labelRoom)
+        // The names may have lost more than they had to, which leaves room for more of the variable's name.
+        let variables = compactVariables(max(5, room - shortLabel.count - shortPath.count - " []".count))
+        return "\(shortLabel) · \(action)\(shortPath)\(variables)\(end)"
     }
 
-    /// A single name keeps its start, up to `limit` characters with the ellipsis. One character over is not worth cutting at first.
-    private func compactVariables(_ limit: Int) -> String {
+    /// A single name keeps its start, up to `limit` characters with the ellipsis. Up to `slack` characters over are not worth cutting.
+    private func compactVariables(_ limit: Int, slack: Int = 0) -> String {
         guard keys.count == 1 else { return "（\(keys.count) 项）" }
         let key = DisplayText.plain(keys[0])
-        return " [\(key.count > (limit == 13 ? 14 : limit) ? key.prefix(limit - 1) + "…" : key)]"
+        return " [\(key.count > limit + slack ? key.prefix(limit - 1) + "…" : key)]"
     }
 
     /// Cuts the name in "整个 name" or "项目 name（program）", not the word before it. The program is cut only when next to
@@ -257,7 +260,7 @@ extension AgentStatus.Grant {
     private static func shortenedLabel(_ label: String, to limit: Int) -> String {
         guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
         let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
-        guard kind.count <= 3, limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
+        guard ["项目 ", "整个 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
         if kind == "项目 ", let bracket = openingBracket(in: name) {
             let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
             let room = limit - kind.count - 2

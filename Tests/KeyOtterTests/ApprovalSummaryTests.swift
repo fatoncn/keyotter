@@ -388,6 +388,13 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(text("项目 web（开发）（Visual Studio Code）", short, one), "项目 web（Visual Studio Code） · work:dev [IMAP…] · 待恢复 · 剩 89 天")
         XCTAssertEqual(text("项目 my-long-workspace-name（Code（Beta））", deep, one), "项目 my-l…ame（Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
         XCTAssertEqual(text("项目 （测试）客户端（Visual Studio Code）", deep, one), "项目 …端（Visua…Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
+        // The first space of a session's name may be inside its brackets.
+        XCTAssertEqual(text("（A B）Developer Helper 会话", "/w/a-file-with-a-long-name.yaml", one), "（A B）Dev…elper 会话 · work:a-file…-name [IMAP…] · 待恢复 · 剩 89 天")
+        // What the label gives up with its brackets goes to the variable.
+        let whole = text("整个 Developer（企业内部测试版本第二阶段）", deep, ["API_TOKEN"])
+        XCTAssertEqual(whole, "整个 Developer · person…ecrets:api [API_TOKEN] · 待恢复 · 剩 89 天")
+        // One character more than what is left is cut, whatever the length.
+        for length in 5...30 { _ = text("整个 Developer（企业内部测试版本第二阶段）", deep, [String(repeating: "K", count: length)]) }
         let names = ["web", "web（开发）", "（测试）客户端", "（a）（b）", "（只有括号的名称）", "a（b（c）d）e", String(repeating: "长（名）", count: 9)]
         for project in names {
             for program in names + ["Code（Beta）", "Visual Studio Code"] {

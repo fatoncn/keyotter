@@ -161,7 +161,7 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
 
     @discardableResult
     func read(_ key: String = "ONE", in folder: String? = nil, line: UInt = #line) throws -> Output {
-        try cli("run", "--file", file, "--only", key, "--", "/bin/sh", "-c", "printf %s \"$\(key)\"", in: folder ?? project)
+        try cli("run", "--file", file, "--only", key, "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$\(key)\"", in: folder ?? project)
     }
 
     /// Reads and compares how often the user had to do something since the last look.
@@ -397,7 +397,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             try service.updateConfig { $0.maxGrantDuration = .always }
             decide(.allow(scope, .always))
             // A session needs a process of its own below the host.
-            let script = "'\(Self.cliPath)' run --file '\(file)' --only ONE -- /bin/sh -c 'printf %s \"$ONE\"'"
+            let script = "'\(Self.cliPath)' run --file '\(file)' --only ONE --reason test -- /bin/sh -c 'printf %s \"$ONE\"'"
             let output = try start("/bin/sh", ["-c", "\(script); \(script); :"], directory: project)()
             XCTAssertEqual(output.stdout, "canary-1canary-1", output.stderr)
             XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), scope.rawValue)
@@ -419,7 +419,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         XCTAssertEqual(service.status.grants, [])
         try assertRead("TWO", windows: 1, unseals: 1)
         // One asset variable makes the whole request one.
-        XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
         // More than 30 minutes for them is refused, whatever the limit and whoever decides.
         for duration in [GrantDuration.oneDay, .sevenDays, .ninetyDays, .oneYear, .always] {
@@ -460,7 +460,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             if used.count == 2 {
                 // A new approval goes on under the same id.
                 decide(.allow(.project, .halfHour))
-                XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
+                XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
             }
             XCTAssertEqual(service.status.grants.count, 1)
             XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
@@ -628,7 +628,7 @@ final class GrantHandoverTests: PersistedGrantTestCase {
     private func approveAlways(_ keys: String = "ONE") throws {
         XCTAssertEqual(try cli("config", "--max-grant-ttl", "always").status, 0)
         decide(.allow(.project, .always))
-        XCTAssertEqual(try cli("run", "--file", file, "--only", keys, "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--only", keys, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
     }
 
     override func tearDownWithError() throws {
@@ -795,7 +795,7 @@ final class GrantHandoverTests: PersistedGrantTestCase {
         try approveAlways("ONE,TWO")
         try restart()
         decide(.allow(.project, .always))
-        XCTAssertEqual(try cli("run", "--file", file, "--only", "THREE", "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--only", "THREE", "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
         let grants = service.status.grants
         XCTAssertEqual(grants.map(\.keys), [["THREE"], ["ONE", "TWO"]])
         XCTAssertEqual(Set(grants.map(\.id)).count, 1)
@@ -1117,7 +1117,7 @@ final class TamperedGrantTests: PersistedGrantTestCase {
         for leave in ["caller", "lock"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: Self.cliPath)
-            process.arguments = ["run", "--file", file, "--only", "ONE", "--", "/usr/bin/true"]
+            process.arguments = ["run", "--file", file, "--only", "ONE", "--reason", "测试", "--", "/usr/bin/true"]
             process.currentDirectoryURL = URL(fileURLWithPath: project)
             process.environment = ["KEYOTTER_DATA_DIR": directory, "PATH": "/usr/bin:/bin"]
             process.standardError = FileHandle.nullDevice
