@@ -86,9 +86,11 @@ open /Applications/KeyOtter.app
 
 - **Automatic reminder & manual check**: when a newer stable release is available, KeyOtter displays a non-activating panel in the top right corner (at most once every 30 days). You can also click 「检查更新…」 (Check for Updates…) in the menu bar at any time to bypass the 30-day cooldown.
 - **Verified replacement**: clicking 「立即更新并重启」 (Update & Restart) downloads the `.zip` and `.zip.sig`, verifies the raw `.zip` bytes with the built-in Ed25519 public key **before** extraction, checks bundle layout, zero symlinks, hardened-runtime code signatures across architectures, and version metadata, and stages `.KeyOtter.app.new.<pid>` in the target directory before exiting and relaunching. If writing to `/Applications` is denied (missing write permission or macOS **App Management** TCC), KeyOtter keeps the running daemon and in-memory grants intact and prompts you to install via `.pkg` or allow KeyOtter under **System Settings → Privacy & Security → App Management**.
-- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected**. Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
+- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected** (coming from v1.0.0, read the note below first). Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
 
-> Upgrading from v0.10.0 or earlier takes one manual installation and renaming the settings file in every vault directory. See the [changelog](./CHANGELOG.md#100---2026-12-29).
+> **Before upgrading from v1.0.0 to v1.1.0 or later**, look into `~/Library/Application Support/KeyOtter`. If it has a `keystore.json`, or a `defaultVaultDir` in `config.json`, quit KeyOtter and move them as described in the [changelog for 1.1.0](./CHANGELOG.md#110---2026-12-29) first. Otherwise the new version cannot find that master key or vault directory. The in-app update does not remind you. With neither of them, or once they are moved, update right away.
+>
+> From v0.10.0 or earlier, first install v1.0.0 by hand and start it once, so that it takes over the old data directory, and rename the settings file in every vault directory. See the [changelog for 1.0.0](./CHANGELOG.md#100---2026-12-29). Then continue as above.
 
 ### First use
 
@@ -281,7 +283,7 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 
   The labels are `Name`, `名称` or `名字`, and `Purpose`, `Description`, `用途`, `描述` or `说明`. By default SOPS encrypts comments, and those cannot be read; rules such as `--encrypted-regex` keep them plain. For files that KeyOtter creates, use `--name` and `--desc`.
 - A file outside every bound vault directory has no place for a name: `set` still asks for `--name` and shows it in the approval window, but does not save it.
-- Upgrade every device to v1.1.0 or later first, and check that the settings file in the vault directory is named `.keyotter.json`: v0.10.0 and earlier do not know that name and would treat `asset` variables as `standard`.
+- Upgrade every device to v1.1.0 or later first ([check each one before upgrading](#in-app-ed25519-verified-self-update)), and check that the settings file in the vault directory is named `.keyotter.json`: v0.10.0 and earlier do not know that name and would treat `asset` variables as `standard`.
 
 ### 6. Choosing a scope
 
@@ -331,7 +333,8 @@ unset SOPS_AGE_KEY
 ```sh
 keyotter status                                  # state, master keys, vault directories and their sync state, active grants
 keyotter list                                    # or -v <directory>, or --all
-keyotter recipient                               # public key; or --key <key>, or -v <directory>
+keyotter recipient                               # public key of the current or else the preferred directory; in scripts, or with several keys
+                                                 # and no directory, name it: --key <key>, or -v <directory>
 keyotter keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]; --desc adds names
 keyotter meta -p webapp -e dev API_TOKEN         # show name and description; add --name, --desc or --clear-desc to change them
 keyotter risk -p webapp -e dev                   # show levels; add [variable] and config, standard, asset or default to change them

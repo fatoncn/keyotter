@@ -8,11 +8,14 @@
 
 **清理旧格式。** 主密钥统一存放在 `keys/<名称>.json`，密钥库统一记录在 `config.json` 的 `vaults` 里，不再特殊对待名为 `default` 的主密钥和密钥库。
 
-- 数据目录（`~/Library/Application Support/KeyOtter`）里**没有** `keystore.json`：直接升级，不用处理。
-- **有** `keystore.json`：这一版不会自动迁移，**请在升级前**完成下面两步，否则启动后会找不到这把主密钥。
+这一版不会自动迁移旧格式。**升级前**请在数据目录（`~/Library/Application Support/KeyOtter`）里分别检查两项：
+
+- 有 `keystore.json`：做下面的第 1 步，否则新版找不到这把主密钥。
+- `config.json` 里有 `defaultVaultDir`：做第 2 步，否则新版看不到这个密钥库。只存配置变量、没有主密钥的机器也可能有这一项。
+- 两项都没有：直接升级，不用处理。
 - 从 v0.10.0 或更早版本升级：请先装 [v1.0.0](#100---2026-12-29) 并启动一次，再装这一版。这一版不再接管 NanoKey 的数据目录。
 
-先退出 KeyOtter，并确认恢复码已离线备份，然后：
+需要处理时，先退出 KeyOtter，并确认恢复码已离线备份，然后：
 
 1. 移动主密钥文件，内容不用改：
 
@@ -22,7 +25,7 @@
    mv -n keystore.json keys/default.json
    ```
 
-2. 编辑同一目录的 `config.json`：删掉 `defaultVaultDir`，把它的值作为 `path` 写进 `vaults` 数组的最前面，已有的其他条目保留。没有 `defaultVaultDir` 时跳过这一步。
+2. 编辑同一目录的 `config.json`：删掉 `defaultVaultDir`，把它的值作为 `path` 写进 `vaults` 数组的最前面，已有的其他条目保留。
 
    ```json
    "vaults": [
@@ -30,12 +33,15 @@
    ]
    ```
 
-再安装并启动新版，用 `keyotter status` 核对主密钥和密钥库。两步都要在新版保存任何设置之前完成：新版保存 `config.json` 时不会保留 `defaultVaultDir`。如果已经保存过，密钥库文件和主密钥都不受影响，移动主密钥文件后执行 `keyotter config --bind-vault default --vault-dir <目录>` 即可。
+再安装并启动新版，用 `keyotter status` 核对主密钥和密钥库。请在新版保存任何设置之前完成：新版保存 `config.json` 时不会保留 `defaultVaultDir`。如果已经保存过，丢的只是目录的绑定，密钥库文件和主密钥都还在：
+
+- 有主密钥：完成第 1 步后，执行 `keyotter config --bind-vault default --vault-dir <目录>`。
+- 没有主密钥：这条命令不可用，请退出 KeyOtter，按第 2 步的格式在 `vaults` 里手工补回这一条。
 
 ### 变更
 
 - 没有选定默认密钥库时，使用最先绑定的那个。
-- 有多把主密钥时，`keyotter recipient` 必须用 `-v <密钥库>` 或 `--key <主密钥>` 指定，不再默认输出 `default` 的公钥。
+- `keyotter recipient` 不带参数时，输出当前目录所在密钥库的公钥，不在任何密钥库里时用默认密钥库的。没有绑定任何密钥库时，只有一把主密钥才能省略参数，有多把时必须用 `--key <主密钥>` 指定，不再默认输出 `default` 的公钥。脚本需要固定的公钥时，请写明 `-v` 或 `--key`。
 - 只有一把主密钥、最多一个密钥库时，在密钥库以外新建文件不需要 `--key`，不论这把主密钥叫什么。
 - 有多个密钥库时，审批弹窗和快速填密在每个保险库名前都加上密钥库名称，包括 `default`；只有一个时都不加。
 - 快速填密的「最近使用」改为记录完整路径。旧记录里的相对路径会被忽略，重新使用一次即可恢复。
@@ -45,6 +51,7 @@
 
 - `keyotter config --clear-vault-dir`，以及单独使用的 `keyotter config --vault-dir <目录>`。请改用 `--bind-vault <名称> --vault-dir <目录>` 和 `--unbind-vault <名称>`。
 - `keyotter init` 和 `keyotter import` 里 `--key` 作为 `-v` 的旧写法。
+- 只有测试在用的裸主密钥接口 `AgentService.initialize` 和 `KeyStore.create`。新建和接入密钥库不受影响。
 - v1.0.0 的更名过渡代码：数据目录自动改名，以及安装包对旧版 App 和 `nanokey` 软链接的处理。对旧设置文件 `.nanokey.json` 的检查保留，避免资产类变量被降为普通。
 
 ## [1.0.0] - 2026-12-29
