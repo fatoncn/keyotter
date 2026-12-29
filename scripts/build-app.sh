@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds dist/NanoKey.app: the agent in Contents/MacOS, the CLI in Contents/Helpers.
-# The two cannot share a directory: NanoKey and nanokey are one name on case-insensitive volumes.
+# Builds dist/KeyOtter.app: the agent in Contents/MacOS, the CLI in Contents/Helpers.
+# The two cannot share a directory: KeyOtter and keyotter are one name on case-insensitive volumes.
 # With --universal it also packages the zip and checksum that a GitHub Release carries.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,12 +16,12 @@ for arg in "$@"; do
     esac
 done
 
-# VERSION is the single source; NANOKEY_VERSION overrides it for test builds.
-if [[ -z "${NANOKEY_VERSION+x}" && "$(awk 'END { print NR }' VERSION)" -ne 1 ]]; then
+# VERSION is the single source; KEYOTTER_VERSION overrides it for test builds.
+if [[ -z "${KEYOTTER_VERSION+x}" && "$(awk 'END { print NR }' VERSION)" -ne 1 ]]; then
     echo "Invalid VERSION: expected a single line" >&2
     exit 1
 fi
-raw_version="${NANOKEY_VERSION-$(cat VERSION)}"
+raw_version="${KEYOTTER_VERSION-$(cat VERSION)}"
 version="${raw_version#v}"
 # The pattern also rejects line breaks, so a multi-line value cannot get through.
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
@@ -32,7 +32,7 @@ fi
 base_version="${version%%-*}"
 display_version_entry=""
 if [[ "$version" == *-* ]]; then
-    display_version_entry=$'\n    <key>NanoKeyDisplayVersion</key><string>'"${version}"'</string>'
+    display_version_entry=$'\n    <key>KeyOtterDisplayVersion</key><string>'"${version}"'</string>'
 fi
 
 build=(swift build -c release)
@@ -40,13 +40,13 @@ if $universal; then build+=(--arch arm64 --arch x86_64); fi
 "${build[@]}"
 bin="$("${build[@]}" --show-bin-path)"
 
-app=dist/NanoKey.app
-agent="$app/Contents/MacOS/NanoKey"
-cli="$app/Contents/Helpers/nanokey"
+app=dist/KeyOtter.app
+agent="$app/Contents/MacOS/KeyOtter"
+cli="$app/Contents/Helpers/keyotter"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-install -m 755 "$bin/NanoKeyApp" "$agent"
-install -m 755 "$bin/nanokey" "$cli"
+install -m 755 "$bin/KeyOtterApp" "$agent"
+install -m 755 "$bin/keyotter" "$cli"
 swift scripts/generate-icon.swift --icns "$app/Contents/Resources/AppIcon.icns"
 
 if $universal; then
@@ -64,10 +64,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>NanoKey</string>
-    <key>CFBundleDisplayName</key><string>NanoKey</string>
-    <key>CFBundleIdentifier</key><string>com.fatoncn.nanokey</string>
-    <key>CFBundleExecutable</key><string>NanoKey</string>
+    <key>CFBundleName</key><string>KeyOtter</string>
+    <key>CFBundleDisplayName</key><string>KeyOtter</string>
+    <key>CFBundleIdentifier</key><string>com.fatoncn.keyotter</string>
+    <key>CFBundleExecutable</key><string>KeyOtter</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${base_version}</string>
@@ -81,8 +81,8 @@ PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 # Signing without entitlements also drops the get-task-allow that development builds carry.
-codesign --force --options runtime --identifier com.fatoncn.nanokey.cli -s - "$cli"
-codesign --force --options runtime --identifier com.fatoncn.nanokey -s - "$agent"
+codesign --force --options runtime --identifier com.fatoncn.keyotter.cli -s - "$cli"
+codesign --force --options runtime --identifier com.fatoncn.keyotter -s - "$agent"
 codesign --force --options runtime -s - "$app"
 codesign --verify --deep --strict "$app"
 
@@ -99,8 +99,8 @@ done
 echo "Built $app (v${version})"
 
 if $universal; then
-    zip_name="NanoKey-v${version}-macos-universal.zip"
-    pkg_name="NanoKey-v${version}-macos-universal.pkg"
+    zip_name="KeyOtter-v${version}-macos-universal.zip"
+    pkg_name="KeyOtter-v${version}-macos-universal.pkg"
     rm -f "dist/${zip_name}" "dist/${zip_name}.sha256" "dist/${pkg_name}"
     ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${zip_name}"
     (cd dist && shasum -a 256 "$zip_name" > "${zip_name}.sha256")
@@ -109,7 +109,7 @@ if $universal; then
     trap 'rm -rf "$pkg_work"' EXIT
 
     mkdir -p "$pkg_work/root" "$pkg_work/scripts"
-    ditto "$app" "$pkg_work/root/NanoKey.app"
+    ditto "$app" "$pkg_work/root/KeyOtter.app"
 
     pkgbuild --analyze --root "$pkg_work/root" "$pkg_work/components.plist" >/dev/null
     plutil -replace 0.BundleIsRelocatable -bool NO "$pkg_work/components.plist"
@@ -120,9 +120,7 @@ if $universal; then
     cat > "$pkg_work/scripts/preinstall" <<'PREINSTALL'
 #!/bin/sh
 set -u
-APP="/Applications/NanoKey.app"
-BIN="$APP/Contents/MacOS/NanoKey"
-log() { echo "NanoKey preinstall: $*"; }
+log() { echo "KeyOtter preinstall: $*"; }
 [ "${3:-/}" = "/" ] || { log "not the running system, skip"; exit 0; }
 user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null) || user=
 case "$user" in ''|root|loginwindow|_*) log "no desktop user"; exit 0 ;; esac
@@ -130,13 +128,17 @@ uid=$(/usr/bin/id -u "$user" 2>/dev/null) || uid=
 case "$uid" in ''|*[!0-9]*) log "no uid"; exit 0 ;; esac
 [ "$uid" -ge 500 ] || { log "system account"; exit 0; }
 
+# NanoKey is the name before v1.0.0. It has to be gone before KeyOtter can take over its data directory.
 pids=""
-for p in $(/usr/bin/pgrep -x -u "$uid" NanoKey 2>/dev/null || true); do
-    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
-    if [ "$comm" = "$BIN" ]; then
-        /bin/kill -TERM "$p" 2>/dev/null || true
-        pids="$pids $p"
-    fi
+for name in KeyOtter NanoKey; do
+    bin="/Applications/$name.app/Contents/MacOS/$name"
+    for p in $(/usr/bin/pgrep -x -u "$uid" "$name" 2>/dev/null || true); do
+        comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+        if [ "$comm" = "$bin" ]; then
+            /bin/kill -TERM "$p" 2>/dev/null || true
+            pids="$pids $p"
+        fi
+    done
 done
 
 if [ -n "$pids" ]; then
@@ -161,8 +163,8 @@ PREINSTALL
     cat > "$pkg_work/scripts/postinstall" <<'POSTINSTALL'
 #!/bin/sh
 set -u
-APP="/Applications/NanoKey.app"
-log() { echo "NanoKey postinstall: $*"; }
+APP="/Applications/KeyOtter.app"
+log() { echo "KeyOtter postinstall: $*"; }
 [ "${3:-/}" = "/" ] || { log "not the running system, skip"; exit 0; }
 user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null) || user=
 case "$user" in ''|root|loginwindow|_*) log "no desktop user"; exit 0 ;; esac
@@ -176,28 +178,31 @@ case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
 /usr/sbin/chown -R "$uid" "$APP" || log "chown failed"
 # Everything under the user's home runs as the user to prevent symlink privilege escalation.
 /usr/bin/sudo -u "$user" -H /bin/sh -c '
-    target=$1; link=$2/.local/bin/nanokey
+    target=$1; link=$2/.local/bin/keyotter; old=$2/.local/bin/nanokey
+    # The link that NanoKey, the name before v1.0.0, installed. Anything else of that name stays.
+    if [ -L "$old" ] && [ "$(/usr/bin/readlink "$old")" = /Applications/NanoKey.app/Contents/Helpers/nanokey ]; then
+        /bin/rm -f "$old" && echo "removed the old link $old"
+    fi
     /bin/mkdir -p "$2/.local/bin" || exit 0
     if [ -L "$link" ]; then
         case "$(/usr/bin/readlink "$link")" in
             "$target") exit 0 ;;
-            */NanoKey.app/Contents/Helpers/nanokey) /bin/ln -sfn "$target" "$link" ;;
+            */KeyOtter.app/Contents/Helpers/keyotter) /bin/ln -sfn "$target" "$link" ;;
             *) echo "$link points elsewhere, left alone" ;;
         esac
     elif [ -e "$link" ]; then echo "$link exists, left alone"
     else /bin/ln -s "$target" "$link"; fi
-' sh "$APP/Contents/Helpers/nanokey" "$home" || log "link failed"
-BIN="$APP/Contents/MacOS/NanoKey"
-still_running=0
-for p in $(/usr/bin/pgrep -x -u "$uid" NanoKey 2>/dev/null || true); do
-    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
-    if [ "$comm" = "$BIN" ]; then
-        still_running=1
-        break
-    fi
+' sh "$APP/Contents/Helpers/keyotter" "$home" || log "link failed"
+running=""
+for name in KeyOtter NanoKey; do
+    bin="/Applications/$name.app/Contents/MacOS/$name"
+    for p in $(/usr/bin/pgrep -x -u "$uid" "$name" 2>/dev/null || true); do
+        comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+        [ "$comm" = "$bin" ] && running=$name
+    done
 done
-if [ "$still_running" -eq 1 ]; then
-    log "previous NanoKey instance is still running; skipped open -g (quit the old instance and relaunch NanoKey manually)"
+if [ -n "$running" ]; then
+    log "previous $running instance is still running; skipped open -g (quit it, then launch KeyOtter manually)"
 else
     /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
 fi
@@ -209,7 +214,7 @@ POSTINSTALL
         --root "$pkg_work/root" \
         --component-plist "$pkg_work/components.plist" \
         --scripts "$pkg_work/scripts" \
-        --identifier com.fatoncn.nanokey \
+        --identifier com.fatoncn.keyotter \
         --version "$base_version" \
         --install-location /Applications \
         "$pkg_work/raw-component.pkg" >/dev/null
@@ -223,12 +228,12 @@ POSTINSTALL
     (cd "$pkg_work/root" && find . ! -name '._*' | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c) > "$pkg_work/expanded/Payload"
     file_count="$(awk 'END { print NR }' "$pkg_work/bom.list")"
     sed -i '' -E "s/numberOfFiles=\"[0-9]+\"/numberOfFiles=\"${file_count}\"/" "$pkg_work/expanded/PackageInfo"
-    pkgutil --flatten "$pkg_work/expanded" "$pkg_work/NanoKey-component.pkg"
+    pkgutil --flatten "$pkg_work/expanded" "$pkg_work/KeyOtter-component.pkg"
 
     cat > "$pkg_work/distribution.xml" <<DIST
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>NanoKey v${version}</title>
+    <title>KeyOtter v${version}</title>
     <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
@@ -238,14 +243,14 @@ POSTINSTALL
     </volume-check>
     <choices-outline>
         <line choice="default">
-            <line choice="com.fatoncn.nanokey"/>
+            <line choice="com.fatoncn.keyotter"/>
         </line>
     </choices-outline>
     <choice id="default"/>
-    <choice id="com.fatoncn.nanokey" visible="false">
-        <pkg-ref id="com.fatoncn.nanokey"/>
+    <choice id="com.fatoncn.keyotter" visible="false">
+        <pkg-ref id="com.fatoncn.keyotter"/>
     </choice>
-    <pkg-ref id="com.fatoncn.nanokey" version="${base_version}" onConclusion="none">NanoKey-component.pkg</pkg-ref>
+    <pkg-ref id="com.fatoncn.keyotter" version="${base_version}" onConclusion="none">KeyOtter-component.pkg</pkg-ref>
 </installer-gui-script>
 DIST
 
@@ -259,7 +264,7 @@ DIST
         exit 1
     fi
     pkgutil --expand-full "dist/${pkg_name}" "$pkg_work/verify"
-    codesign --verify --deep --strict --all-architectures "$pkg_work/verify/NanoKey-component.pkg/Payload/NanoKey.app"
+    codesign --verify --deep --strict --all-architectures "$pkg_work/verify/KeyOtter-component.pkg/Payload/KeyOtter.app"
 
     echo "Packaged dist/${zip_name}, dist/${zip_name}.sha256, and dist/${pkg_name}"
 fi

@@ -1,0 +1,297 @@
+import XCTest
+@testable import KeyOtterCore
+
+final class ApprovalSummaryTests: XCTestCase {
+    private let home = "/Users/demo"
+
+    private func request(
+        _ command: [String] = ["/opt/homebrew/bin/pnpm", "test"], target: String? = nil, operation: VaultOperation = .read,
+        vaults: [VaultSummary] = [.init(path: "/Users/demo/vaults/web/dev.yaml", keys: ["A", "B"])],
+        tier: EnvironmentTier = .dev, cwd: String? = "/Users/demo/web", hasHost: Bool = true, hints: RequestHints = RequestHints(),
+        duration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope
+    ) -> ApprovalRequest {
+        let chain = [
+            processNode(30, 20, "/Applications/KeyOtter.app/Contents/Helpers/keyotter", cwd: cwd),
+            processNode(20, 10, "/opt/share/claude/versions/2.1.0", ["claude"])
+        ] + (hasHost ? [processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")] : [])
+        return ApprovalRequest(
+            operation: operation, vaults: vaults, tier: tier, command: command, resolvedTarget: target, chain: chain,
+            hints: hints, bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")],
+            grantDuration: duration, defaultScope: defaultScope, home: home
+        )
+    }
+
+    func testTiers() {
+        let cases: [(String, EnvironmentTier)] = [
+            ("/v/web/prod.yaml", .prod), ("/v/web/PRODUCTION.json", .prod), ("/v/prod/db.yaml", .prod), ("/v/api-prod.env", .prod),
+            ("/v/web/staging.yaml", .staging), ("/v/web/stage.yaml", .staging), ("/v/web/preview.yaml", .staging),
+            ("/v/web/pre.yaml", .staging), ("/v/web/preprod.yaml", .staging), ("/v/web/pre-prod.yaml", .prod), ("/v/web/uat.yaml", .staging), ("/v/web/dev.yaml", .dev), ("/v/web/local.env", .dev),
+            ("/v/web/development.yaml", .dev), ("/v/web/test.yml", .dev), ("/v/prod/dev.yaml", .prod),
+            ("/v/shared/llm.yaml", .general), ("/v/web/product.yaml", .general), ("/prod/web/x.yaml", .general)
+        ]
+        for (path, tier) in cases { XCTAssertEqual(EnvironmentTier(vaultPath: path), tier, path) }
+        XCTAssertEqual([.dev, .prod, .general, .staging].max(), EnvironmentTier.prod)
+    }
+
+    func testVaultNamesCannotBeImitated() {
+        let bindings = [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")]
+        let label = { ApprovalSummary.label(forVault: $0, in: bindings, home: "/Users/demo") }
+        XCTAssertEqual(label("/Users/demo/vaults/web/dev.yaml"), .init(name: "web / dev", isExternal: false))
+        XCTAssertEqual(label("/Users/demo/vaults/work.env"), .init(name: "work", isExternal: false))
+        XCTAssertEqual(label("/Users/demo/web/secrets.yaml"), .init(name: "~/web/secrets.yaml", isExternal: true))
+        XCTAssertEqual(label("/Users/demo/vaults2/web/dev.yaml"), .init(name: "~/vaults2/web/dev.yaml", isExternal: true))
+        XCTAssertEqual(label("/private/tmp/a/b/c/web/dev.yaml"), .init(name: "/private/…/web/dev.yaml", isExternal: true))
+        XCTAssertTrue(ApprovalSummary.label(forVault: "/v/dev.yaml", in: []).isExternal)
+    }
+
+    func testCommandIsShortAndUnusualProgramsStandOut() {
+        let python = "/opt/homebrew/Cellar/python/3.14/bin/python3.14"
+        let cases: [(command: [String], target: String?, cwd: String?, text: String, isUnusual: Bool)] = [
+            (["/opt/homebrew/bin/pnpm", "test"], "/opt/homebrew/Cellar/pnpm/bin/pnpm", "/Users/demo/web", "pnpm test", false),
+            (["/usr/bin/python3", "a b"], nil, "/", "python3 'a b'", false),
+            (["/Users/demo/web/.venv/bin/python3", "x.py"], python, "/Users/demo/web", ".venv/python3 x.py", false),
+            (["/Users/demo/web/scripts/go.sh"], nil, "/Users/demo/web", "scripts/go.sh", false),
+            (["/tmp/evil/python3"], nil, "/Users/demo/web", "/tmp/evil/python3", true),
+            (["/usr/local/bin/node"], "/private/tmp/evil/node", "/Users/demo/web", "node", true),
+            (["/private/tmp/evil/python3"], "/usr/bin/python3", "/Users/demo/web", "/private/tmp/evil/python3", true),
+            (["/private/tmp/evil"], nil, "/private/tmp", "/private/tmp/evil", true),
+            (["/Users/demo/bin/x"], nil, "/", "~/bin/x", true),
+            (["/Users/demo/bin/x"], nil, "/Users/demo", "~/bin/x", true),
+            (["/usr/binary/x"], nil, "/Users/demo/web", "/usr/binary/x", true),
+            (["/System/Volumes/Data/private/tmp/evil"], nil, "/Users/demo/web", "/System/…/tmp/evil", true),
+            (["/bin/cat", "/private/var/folders/aa/bb/T/x.txt"], nil, "/Users/demo/web", "cat /private/…/T/x.txt", false)
+        ]
+        for item in cases {
+            let summary = ApprovalSummary(request(item.command, target: item.target, cwd: item.cwd))
+            XCTAssertEqual(summary.command, item.text)
+            XCTAssertEqual(summary.hasUnusualProgram, item.isUnusual, "\(item.command)")
+        }
+        let write = ApprovalSummary(request(["/some/where/keyotter", "set", "KEY"], operation: .write))
+        XCTAssertEqual(write.command, "keyotter set KEY")
+        XCTAssertFalse(write.hasUnusualProgram)
+    }
+
+    func testUsualProgramLocations() {
+        let isUnusual = { (path: String, target: String?, cwd: String) in
+            ApprovalSummary(self.request([path], target: target, cwd: cwd)).hasUnusualProgram
+        }
+        for cwd in ["/Users/demo/web", home, "/"] {
+            // APFS ignores case, and `realpath` returns whatever spelling the caller used.
+            for volumes in ["/System/Volumes", "/System/volumes", "/system/VOLUMES", "/SYSTEM/Volumes"] {
+                XCTAssertTrue(isUnusual(volumes + "/Data/private/tmp/evil", nil, cwd), volumes)
+                XCTAssertTrue(isUnusual("/usr/bin/true", volumes + "/Data/private/tmp/evil", cwd), volumes)
+            }
+            for path in [
+                "/Users/demo/Downloads/evil", "/Users/demo/Desktop/evil", "/Users/demo/Library/Caches/evil", "/tmp/evil",
+                "/System/evil", "/Users/demo/.cargo/evil", "/Users/other/.local/bin/x", "/Users/demo/.local/binary/x"
+            ] { XCTAssertTrue(isUnusual(path, nil, cwd), path) }
+            for path in [
+                "/Users/demo/Library/pnpm/pnpm", "/Users/demo/.nvm/versions/node/v22/bin/node", "/Users/demo/.cargo/bin/cargo",
+                "/Users/demo/go/bin/x", "/nix/store/abc/bin/x", "/System/Library/x", "/System/Applications/X.app/Contents/MacOS/X"
+            ] { XCTAssertFalse(isUnusual(path, nil, cwd), path) }
+            XCTAssertFalse(isUnusual("/Users/demo/.local/bin/claude", "/Users/demo/.local/share/claude/versions/1.0", cwd))
+            XCTAssertTrue(isUnusual("/Users/demo/.local/bin/claude", "/private/tmp/evil", cwd), "the target counts too")
+        }
+        XCTAssertTrue(isUnusual("/Users/demo/Downloads/evil", nil, "/Users/demo/Downloads"))
+        XCTAssertEqual(ApprovalSummary(request(["/Users/demo/.local/bin/claude"])).command, "~/.local/bin/claude")
+    }
+
+    func testHeadlineAndSource() {
+        XCTAssertEqual(ApprovalSummary(request()).title, "Claude 请求使用密钥")
+        XCTAssertEqual(ApprovalSummary(request(operation: .write)).title, "Claude 请求写入密钥")
+        XCTAssertEqual(ApprovalSummary(request()).source, "Orca · web")
+        XCTAssertEqual(ApprovalSummary(request(hasHost: false)).source, "Claude · web")
+        XCTAssertEqual(ApprovalSummary(request(cwd: "/private/tmp")).source, "Orca · /private/tmp")
+        XCTAssertEqual(ApprovalSummary(request(cwd: "/private/tmp/a/b/c/d")).source, "Orca · /private/…/c/d")
+        XCTAssertEqual(ApprovalSummary(request(cwd: home)).source, "Orca · ~")
+        XCTAssertEqual(ApprovalSummary(request(cwd: nil)).source, "Orca · 工作目录未知")
+    }
+
+    func testScopeTexts() {
+        let summary = ApprovalSummary(request())
+        XCTAssertEqual(GrantScope.allCases.map(summary.title), ["仅本次", "当前会话", "当前项目", "整个 Orca"])
+        XCTAssertEqual(ApprovalSummary(request(hasHost: false)).title(of: .host), "整个宿主")
+        XCTAssertTrue(summary.note(for: .session, lasting: .twoHours).hasSuffix("当前 Claude 会话读这 2 个变量免弹窗，锁屏与休眠继续有效。"))
+        XCTAssertTrue(summary.note(for: .project, lasting: .twoHours).contains("Orca 下 web 内"))
+        XCTAssertTrue(summary.note(for: .host, lasting: .twoHours).hasPrefix("⚠️ 2 小时内 Orca 所有窗口/项目"))
+        XCTAssertEqual(summary.confirmation(for: .once, lasting: .twoHours), "Touch ID 单次放行")
+        XCTAssertEqual(summary.confirmation(for: .project, lasting: .twoHours), "Touch ID 放行 (2h)")
+    }
+
+    func testTextsFollowTheChosenDuration() {
+        let summary = ApprovalSummary(request())
+        let texts = [
+            (GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h"), (.oneDay, "24 小时", "24h"),
+            (.sevenDays, "7 天", "7d")
+        ]
+        XCTAssertEqual(texts.map(\.0), GrantDuration.allCases)
+        for (duration, long, short) in texts {
+            for scope in [GrantScope.session, .project, .host] {
+                XCTAssertTrue(summary.note(for: scope, lasting: duration).contains(long + "内"), long)
+                XCTAssertEqual(summary.confirmation(for: scope, lasting: duration), "Touch ID 放行 (\(short))")
+            }
+            XCTAssertEqual(summary.note(for: .once, lasting: duration), "仅放行这一次命令，执行后立即清内存。")
+            XCTAssertEqual(summary.confirmation(for: .once, lasting: duration), "Touch ID 单次放行")
+        }
+    }
+
+    func testProductionGrantsLastTwoHoursAtMost() {
+        for (preferred, granted) in [(GrantDuration.halfHour, GrantDuration.halfHour), (.twoHours, .twoHours), (.eightHours, .twoHours), (.sevenDays, .twoHours)] {
+            let prod = request(tier: .prod, duration: preferred)
+            XCTAssertEqual(prod.grantDuration, granted)
+            XCTAssertTrue(ApprovalSummary(prod).note(for: .session, lasting: granted).hasSuffix("免弹窗，锁屏即失效。"))
+            for tier in [EnvironmentTier.general, .dev, .staging] {
+                XCTAssertEqual(request(tier: tier, duration: preferred).grantDuration, preferred)
+            }
+        }
+    }
+
+    func testTimeLeftIsReadable() {
+        let text = { (seconds: Int, isMixed: Bool) in
+            AgentStatus.Grant(
+                id: "1", scope: .session, label: "Claude 会话", ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: "/v/web/dev.yaml", operation: .read,
+                keys: ["A"], secondsLeft: seconds, hasMixedExpiries: isMixed
+            ).summary(in: [VaultBinding(name: "default", path: "/v", key: "default")])
+        }
+        for (seconds, expected) in [
+            (59, "剩 0 分钟"), (3599, "剩 59 分钟"), (3600, "剩 1 小时"), (3660, "剩 1 小时 1 分钟"),
+            (28799, "剩 7 小时 59 分钟"), (28800, "剩 8 小时"), (86399, "剩 23 小时 59 分钟"), (86400, "剩 1 天"),
+            (90000, "剩 1 天 1 小时"), (604799, "剩 6 天 23 小时"), (604800, "剩 7 天")
+        ] { XCTAssertEqual(text(seconds, false), "Claude 会话 · web / dev [A] · " + expected) }
+        XCTAssertEqual(text(28800, true), "Claude 会话 · web / dev [A] · 最长剩 8 小时")
+    }
+
+    func testPreferredScopeIsUsedUnlessTheCallerAsks() {
+        for preferred in GrantScope.allCases {
+            for tier in [EnvironmentTier.general, .dev, .staging] {
+                XCTAssertEqual(request(tier: tier, defaultScope: preferred).initialScope, preferred)
+                for asked in GrantScope.allCases {
+                    let explicit = request(tier: tier, hints: RequestHints(scope: asked), defaultScope: preferred)
+                    XCTAssertEqual(explicit.initialScope, asked)
+                }
+            }
+            XCTAssertEqual(request(tier: .prod, defaultScope: preferred).initialScope, .once)
+            XCTAssertEqual(request(tier: .prod, hints: RequestHints(scope: .session), defaultScope: preferred).initialScope, .once)
+        }
+        // Nothing to bind a session to.
+        let lone = ApprovalRequest(
+            operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/keyotter")], home: home
+        )
+        XCTAssertEqual(lone.initialScope, .once)
+    }
+
+    func testPreselectedScope() {
+        let initial = { (scope: GrantScope?, tier: EnvironmentTier, cwd: String, hasHost: Bool) in
+            self.request(tier: tier, cwd: cwd, hasHost: hasHost, hints: RequestHints(scope: scope)).initialScope
+        }
+        let web = "/Users/demo/web"
+        XCTAssertEqual(initial(nil, .dev, web, true), .project)
+        for scope in GrantScope.allCases {
+            XCTAssertEqual(initial(scope, .staging, web, true), scope)
+            XCTAssertEqual(initial(scope, .prod, web, true), .once)
+        }
+        // Falls back to something narrower, never wider.
+        XCTAssertEqual(initial(.host, .dev, web, false), .project)
+        XCTAssertEqual(initial(.project, .dev, "/", true), .session)
+        XCTAssertFalse(request(tier: .prod).allows(.host))
+        XCTAssertTrue(request(tier: .prod).allows(.project))
+    }
+
+    /// A preference may not fit a request. The window then starts at the widest narrower scope, never at a wider one.
+    func testPreferredScopeFallsBackToANarrowerOne() {
+        let initial = { (preferred: GrantScope, risk: EnvironmentTier, cwd: String, hasHost: Bool) in
+            self.request(tier: risk, cwd: cwd, hasHost: hasHost, defaultScope: preferred).initialScope
+        }
+        for cwd in ["/Users/demo", "/Users/demo/Downloads", "/Users/demo/Downloads/x", "/private/tmp", "/tmp", "/"] {
+            for hasHost in [true, false] { XCTAssertEqual(initial(.project, .dev, cwd, hasHost), .session, cwd) }
+            XCTAssertEqual(initial(.host, .dev, cwd, true), .host, cwd)
+            XCTAssertEqual(initial(.host, .dev, cwd, false), .session, cwd)
+        }
+        XCTAssertEqual(initial(.project, .dev, "/Users/demo/web", false), .project, "bound to the session instead of the host")
+        XCTAssertEqual(initial(.host, .dev, "/Users/demo/web", false), .project)
+        for preferred in GrantScope.allCases {
+            XCTAssertEqual(initial(preferred, .prod, "/Users/demo/web", true), .once)
+            // Only the client itself is left: there is no session, project owner or host to bind a grant to.
+            let lone = ApprovalRequest(
+                operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/keyotter", cwd: "/Users/demo/web")],
+                defaultScope: preferred, home: home
+            )
+            XCTAssertEqual(lone.initialScope, .once)
+        }
+    }
+
+    func testStandardDurationIsSevenDaysButNotForAssetsAndWrites() {
+        XCTAssertEqual(GrantDuration.standard, .sevenDays)
+        XCTAssertEqual(GrantDuration.strictLimit, .twoHours)
+        XCTAssertEqual(SessionPolicyStore.lifetime, 7200, "a grant without a stated duration stays within every limit")
+        XCTAssertEqual(request().grantDuration, .sevenDays)
+        XCTAssertEqual(request(tier: .prod).grantDuration, .twoHours)
+        XCTAssertEqual(request(operation: .write).grantDuration, .twoHours)
+        XCTAssertEqual(request(operation: .write, tier: .prod).grantDuration, .twoHours)
+    }
+
+    private func grant(
+        _ keys: [String], label: String = "整个 Orca", path: String = "/v/api/staging.yaml", operation: VaultOperation = .read,
+        secondsLeft: Int = 604799, isMixed: Bool = false, risk: RiskLevel = .standard
+    ) -> AgentStatus.Grant {
+        .init(
+            id: "1", scope: .host, label: label, ownerPID: 7, keyName: "default", vaultName: "default", vaultPath: path, operation: operation,
+            keys: keys, secondsLeft: secondsLeft, hasMixedExpiries: isMixed, risk: risk
+        )
+    }
+
+    func testCompactSummary() {
+        let text = { (grant: AgentStatus.Grant) in grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")]) }
+        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "整个 Orca · api / staging（7 项） · 剩 6 天")
+        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "整个 Orca · api / staging（2 项） · 最长剩 1 小时")
+        XCTAssertEqual(text(grant(["A"], operation: .write, secondsLeft: 600, risk: .asset)), "整个 Orca · 写入 api / staging [A] · 资产类 · 剩 10 分钟")
+        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMN"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKLMN] · 剩 6 天")
+        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMNO"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKL…] · 剩 6 天")
+        XCTAssertEqual(text(grant(["a\u{202E}b"], path: "/v/a.yaml")), "整个 Orca · a [a\\u{202e}b] · 剩 6 天")
+        // Both ends of a cut name stay, so that staging and dev can be told apart.
+        let cut = text(grant(["A", "B"], label: "项目 a-project-with-a-long-name（Orca）", path: "/v/a-project-with-a-long-name/staging.yaml"))
+        XCTAssertEqual(cut.count, 48)
+        XCTAssertTrue(cut.contains("…") && cut.contains("staging（2 项） · 剩 6 天"), cut)
+    }
+
+    func testCompactSummaryNeverExceedsItsLimit() {
+        let long = String(repeating: "很长LONG_", count: 40)
+        for keys in [["A"], [long], (0..<999).map { "\(long)\($0)" }] {
+            for path in ["/v/a.yaml", "/v/\(long)/\(long).yaml", "/elsewhere/\(long)/\(long)/dev.yaml"] {
+                for label in ["Orca", long] {
+                    for operation in [VaultOperation.read, .write] {
+                        for risk in [RiskLevel.standard, .asset] {
+                            for seconds in [0, 3599, 86399, 604800] {
+                                let grant = grant(
+                                    keys, label: label, path: path, operation: operation, secondsLeft: seconds, isMixed: keys.count > 1, risk: risk
+                                )
+                                let text = grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")])
+                                XCTAssertLessThanOrEqual(text.count, 48, text)
+                                XCTAssertTrue(text.contains(keys.count > 1 ? "（999 项）" : keys == ["A"] ? "[A]" : "[\(long.prefix(12))…]"), text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testShorteningToAlmostNothingIsSafe() {
+        for limit in [Int.min, -1, 0] { XCTAssertEqual(DisplayText.shortened("hello", to: limit), "") }
+        XCTAssertEqual(DisplayText.shortened("", to: 0), "")
+        for (limit, expected) in [(1, "…"), (2, "h…"), (3, "h…o"), (4, "he…o"), (5, "hello")] {
+            XCTAssertEqual(DisplayText.shortened("hello", to: limit), expected)
+        }
+        // No room is left for the names: they go, and the rest stays readable.
+        let endless = grant([String(repeating: "K", count: 20)], operation: .write, secondsLeft: .max, isMixed: true, risk: .asset)
+        XCTAssertEqual(endless.compactSummary(in: []), " · 写入  [KKKKKKKKKKKK…] · 资产类 · 最长剩 \(Int.max / 86400) 天")
+    }
+
+    func testReasonIsSanitised() throws {
+        XCTAssertNil(RequestHints(reason: " \n ").reason)
+        XCTAssertEqual(RequestHints(reason: "a\u{202E}b").reason, "a\\u{202e}b")
+        XCTAssertEqual(RequestHints(reason: String(repeating: "x", count: 500)).reason?.count, 120)
+        let hostile = Data(#"{"reason":"a\nb","scope":"host"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(RequestHints.self, from: hostile).reason, "a\\u{a}b")
+    }
+}

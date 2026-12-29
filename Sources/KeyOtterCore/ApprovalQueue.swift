@@ -1,0 +1,199 @@
+import Foundation
+
+public struct VaultSummary: Equatable, Sendable {
+    public let path: String
+    public let keys: [String]
+    /// The bound directory it lies in, if any.
+    public var vaultName: String?
+    /// What to call the variables, as far as known. The same name in another vault has its own.
+    public var meta: [String: KeyMeta] = [:]
+    /// Those of level `asset`.
+    public var assetKeys: Set<String> = []
+}
+
+/// What the user is asked to verify. Everything except `vaults` and `hints` comes from the kernel.
+public struct ApprovalRequest: Identifiable, Sendable {
+    public let id = UUID()
+    public let operation: VaultOperation
+    public let vaults: [VaultSummary]
+    public let tier: EnvironmentTier
+    /// The highest level among the requested variables.
+    public let risk: RiskLevel
+    /// Approving also lowers the level of the variables.
+    public let lowersRisk: Bool
+    /// Approving decrypts the variables for good and stores them as `config`.
+    public let storesPlainText: Bool
+    /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
+    public let command: [String]
+    /// The typed name, when it differs from that path.
+    public let typedName: String?
+    /// The file behind that path, when it is a symlink.
+    public let resolvedTarget: String?
+    public let pristine: Bool
+    public let chain: [ProcessNode]
+    public let caller: CallerContext
+    public let hints: RequestHints
+    /// The bound directories, for naming the vaults.
+    public let bindings: [VaultBinding]
+    /// The master key that opens every vault of this request.
+    public let keyName: String
+    public let recipient: String?
+    /// Preselected; the user's preference, unless this request does not allow that much.
+    public let grantDuration: GrantDuration
+    /// Preselected when the caller does not ask for a scope.
+    public let defaultScope: GrantScope
+    public let home: String
+
+    init(
+        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, command: [String],
+        typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
+        hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
+        keyName: String = KeyStore.defaultName, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
+        home: String = userHomeDirectory()
+    ) {
+        self.operation = operation
+        self.vaults = vaults
+        self.tier = tier
+        let risk = risk ?? (tier == .prod ? .asset : .standard)
+        self.risk = risk
+        self.lowersRisk = lowersRisk
+        self.storesPlainText = storesPlainText
+        self.command = command
+        self.typedName = typedName
+        self.resolvedTarget = resolvedTarget
+        self.pristine = pristine
+        self.chain = chain
+        caller = CallerContext(chain: chain, home: home)
+        self.hints = hints
+        self.bindings = bindings
+        self.keyName = keyName
+        self.recipient = recipient
+        self.grantDuration = grantDuration.isAllowed(for: risk, operation) ? grantDuration : .strictLimit
+        self.defaultScope = defaultScope
+        self.home = home
+    }
+
+    public func allows(_ scope: GrantScope) -> Bool {
+        // `asset` variables are never opened up to everything a host runs, and lowering a level is never repeated unseen.
+        scope == .once || (!lowersRisk && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
+    }
+
+    public func allows(_ duration: GrantDuration) -> Bool { !lowersRisk && duration.isAllowed(for: risk, operation) }
+
+    /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
+    /// `asset` variables always start at a one-time approval.
+    public var initialScope: GrantScope {
+        guard risk != .asset else { return .once }
+        let preferred = hints.scope ?? defaultScope
+        let wanted = GrantScope.allCases.prefix { $0 != preferred } + [preferred]
+        return wanted.last(where: allows) ?? .once
+    }
+}
+
+public enum ApprovalDecision: Equatable, Sendable {
+    case deny
+    /// The duration means nothing for `once`.
+    case allow(GrantScope, GrantDuration)
+}
+
+/// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
+/// has finished. Callers block on their own thread and always return by the deadline.
+public final class ApprovalQueue: @unchecked Sendable {
+    /// Called off the main thread with the request to present, or nil when the current one is done.
+    public var onPresent: (@Sendable (ApprovalRequest?) -> Void)?
+
+    private final class Entry {
+        let id: UUID
+        var decision: ApprovalDecision?
+        var cancelled = false
+        init(id: UUID) { self.id = id }
+    }
+
+    private static let capacity = 16
+    private let condition = NSCondition()
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    /// - Parameters:
+    ///   - shortcut: returns a result without asking, e.g. when an earlier approval now covers this request.
+    ///   - authorize: runs after the user allowed the request; receives the time left.
+    func perform<T>(
+        _ request: ApprovalRequest, timeout: TimeInterval, isAbandoned: () -> Bool,
+        shortcut: () throws -> T?, authorize: (GrantScope, GrantDuration, TimeInterval) throws -> T
+    ) throws -> T {
+        let deadline = monotonicNow() + timeout
+        let entry = Entry(id: request.id)
+        var presented = false
+
+        condition.lock()
+        guard entries.count < Self.capacity else {
+            condition.unlock()
+            throw KeyOtterError("等待确认的请求过多，请稍后再试")
+        }
+        entries.append(entry)
+        condition.unlock()
+
+        defer {
+            // Dismiss before leaving the queue, so the next request cannot be presented first.
+            if presented { onPresent?(nil) }
+            condition.lock()
+            entries.removeAll { $0 === entry }
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        while true {
+            condition.lock()
+            let (isHead, decision, cancelled) = (entries.first === entry, entry.decision, entry.cancelled)
+            condition.unlock()
+
+            if cancelled { throw KeyOtterError("请求已取消：KeyOtter 被锁定", outcome: .locked) }
+            let remaining = deadline - monotonicNow()
+            if remaining <= 0 { throw KeyOtterError("等待确认超时，已自动拒绝", outcome: .timeout) }
+            if isAbandoned() { throw KeyOtterError("调用方已退出", outcome: .cancelled) }
+            if isHead {
+                switch decision {
+                case .deny: throw KeyOtterError("用户拒绝了请求", outcome: .denied)
+                case .allow(let scope, let duration): return try authorize(scope, duration, remaining)
+                case nil: break
+                }
+                if !presented {
+                    if let result = try shortcut() { return result }
+                    presented = true
+                    onPresent?(request)
+                }
+            }
+
+            condition.lock()
+            let isReady = entry.cancelled || (entries.first === entry && (entry.decision != nil || !presented))
+            if !isReady { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, remaining))) }
+            condition.unlock()
+        }
+    }
+
+    /// Only the first decision for the request at the head counts.
+    public func decide(_ id: UUID, _ decision: ApprovalDecision) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let head = entries.first, head.id == id, head.decision == nil else { return }
+        head.decision = decision
+        condition.broadcast()
+    }
+
+    /// Whether nobody is waiting for a decision or for Touch ID.
+    public var isEmpty: Bool { count == 0 }
+
+    var count: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return entries.count
+    }
+
+    func cancelAll() {
+        condition.lock()
+        entries.forEach { $0.cancelled = true }
+        condition.broadcast()
+        condition.unlock()
+    }
+}

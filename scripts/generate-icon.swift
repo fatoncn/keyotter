@@ -72,7 +72,7 @@ private func render(pixels: Int) throws -> Data {
 }
 
 private func writeICNS(to path: String) throws {
-    let iconset = FileManager.default.temporaryDirectory.appendingPathComponent("nanokey-\(UUID().uuidString).iconset")
+    let iconset = FileManager.default.temporaryDirectory.appendingPathComponent("keyotter-\(UUID().uuidString).iconset")
     try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: iconset) }
     for points in [16, 32, 128, 256, 512] {

@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Offline Ed25519 signing and verification for NanoKey release archives.
+// Offline Ed25519 signing and verification for KeyOtter release archives.
 // Pure Foundation + CryptoKit. Never invokes /usr/bin/security and reads the private key from stdin only.
 import CryptoKit
 import Darwin

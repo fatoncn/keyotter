@@ -53,14 +53,14 @@ jobs:
       - name: Verify binaries, signatures and archive
         run: |
           set -euo pipefail
-          APP="dist/NanoKey.app"
-          ZIP="NanoKey-${TAG}-macos-universal.zip"
-          PKG="NanoKey-${TAG}-macos-universal.pkg"
+          APP="dist/KeyOtter.app"
+          ZIP="KeyOtter-${TAG}-macos-universal.zip"
+          PKG="KeyOtter-${TAG}-macos-universal.pkg"
           test -f "dist/${ZIP}"
           test -f "dist/${ZIP}.sha256"
           test -f "dist/${PKG}"
           test -f "${APP}/Contents/Resources/AppIcon.icns"
-          for BINARY in "${APP}/Contents/MacOS/NanoKey" "${APP}/Contents/Helpers/nanokey"; do
+          for BINARY in "${APP}/Contents/MacOS/KeyOtter" "${APP}/Contents/Helpers/keyotter"; do
             ARCHS="$(lipo -archs "$BINARY")"
             echo "${BINARY}: ${ARCHS}"
             if [[ "$ARCHS" != *arm64* || "$ARCHS" != *x86_64* ]]; then
@@ -100,7 +100,7 @@ jobs:
           TMP_VERIFY="$(mktemp -d)"
           trap 'rm -rf "$TMP_VERIFY"' EXIT
           pkgutil --expand-full "dist/${PKG}" "${TMP_VERIFY}/pkg"
-          codesign --verify --deep --strict --all-architectures "${TMP_VERIFY}/pkg/NanoKey-component.pkg/Payload/NanoKey.app"
+          codesign --verify --deep --strict --all-architectures "${TMP_VERIFY}/pkg/KeyOtter-component.pkg/Payload/KeyOtter.app"
 
           # Verify scripts/sign-release.swift round-trip with an in-memory ephemeral key pair
           # (private key stays in Swift memory and reaches sign-release.swift via stdin pipe only).
@@ -183,7 +183,7 @@ jobs:
           fi
 
           PUB_KEY="OAhB1aUMmlnhpLvoGVx50lNarisf/HAM6M3acNC1rOU="
-          ZIP="dist/NanoKey-${TAG}-macos-universal.zip"
+          ZIP="dist/KeyOtter-${TAG}-macos-universal.zip"
           SIG="${ZIP}.sig"
 
           # Use shell builtin printf after unexporting/unsetting the secret so no child process inherits it in env or argv.
@@ -199,11 +199,11 @@ jobs:
         run: |
           set -euo pipefail
           PUB_KEY="OAhB1aUMmlnhpLvoGVx50lNarisf/HAM6M3acNC1rOU="
-          ZIP="dist/NanoKey-${TAG}-macos-universal.zip"
+          ZIP="dist/KeyOtter-${TAG}-macos-universal.zip"
           SHA="${ZIP}.sha256"
           SIG="${ZIP}.sig"
-          PKG="dist/NanoKey-${TAG}-macos-universal.pkg"
-          SIG_NAME="NanoKey-${TAG}-macos-universal.zip.sig"
+          PKG="dist/KeyOtter-${TAG}-macos-universal.pkg"
+          SIG_NAME="KeyOtter-${TAG}-macos-universal.zip.sig"
 
           test -f "$SIG"
           swift scripts/sign-release.swift verify "$ZIP" "$SIG" "$PUB_KEY"
@@ -219,7 +219,7 @@ jobs:
                 exit 0
               fi
               gh release upload "$TAG" "$ZIP" "$SHA" "$SIG" "$PKG" --clobber || exit $?
-              EDIT_ARGS=("$TAG" --title "NanoKey $TAG")
+              EDIT_ARGS=("$TAG" --title "KeyOtter $TAG")
               if [[ "$VERSION" == *-* ]]; then
                 EDIT_ARGS+=(--prerelease)
               else
@@ -231,7 +231,7 @@ jobs:
               gh release edit "${EDIT_ARGS[@]}" || exit $?
               ;;
             404)
-              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" "$SIG" "$PKG" --title "NanoKey $TAG")
+              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" "$SIG" "$PKG" --title "KeyOtter $TAG")
               if [[ "$VERSION" == *-* ]]; then
                 CREATE_ARGS+=(--prerelease --latest=false)
               fi
