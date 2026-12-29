@@ -62,7 +62,9 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     /// Gives the window the height that its content needs now. The title bar stays where it is, unless the window would leave the screen.
     /// - Parameter screen: what the window may cover; by default, that of its own screen.
     static func fit(_ window: NSWindow, to host: NSHostingController<SetupView>, on screen: NSRect? = nil) {
-        let size = host.sizeThatFits(in: NSSize(width: SetupView.width, height: .greatestFiniteMagnitude))
+        // A new view reads the model as it is now. On macOS 15, `host` may still answer with the size of its last layout
+        // while the window is not on the screen. The new view is in no window, so it neither takes the focus nor disappears.
+        let size = NSHostingView(rootView: host.rootView).fittingSize
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         let screen = screen ?? window.screen?.visibleFrame ?? ApprovalWindow.screen
         frame.size.height = min(frame.height, screen.height)
