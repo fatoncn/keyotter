@@ -36,6 +36,8 @@ public struct ApprovalSummary {
         case .read: "\(principal) 请求使用密钥"
         case .write: "\(principal) 请求写入密钥" + (request.lowersRisk ? "并降低等级" : "")
         case .risk: "\(principal) 请求降低危险等级"
+        case .remove: "\(principal) 请求删除" + (request.removesFile ? "整个密钥文件" : "密钥")
+        case .push: "\(principal) 请求推送含删除的改动"
         }
     }
 
@@ -92,7 +94,12 @@ public struct ApprovalSummary {
 
     /// What the system's Touch ID prompt says.
     public var authenticationReason: String {
-        let action = request.storesPlainText ? "把密钥改为明文配置" : request.lowersRisk ? "把资产类密钥降为普通" : "使用保险库密钥"
+        let action = switch request.operation {
+        case .remove: request.removesFile ? "删除整个密钥文件" : "删除密钥"
+        case .push: "推送含删除的改动"
+        case _ where request.storesPlainText: "把密钥改为明文配置"
+        default: request.lowersRisk ? "把资产类密钥降为普通" : "使用保险库密钥"
+        }
         return "允许 \(principal) \(action)（\(keySource)）"
     }
 
@@ -136,6 +143,8 @@ public struct ApprovalSummary {
 
     /// Shown in red below the choices.
     public var warning: String? {
+        if request.operation == .remove { return "删除后 KeyOtter 无法恢复，只能从 Git 历史或备份找回，请核对名称和文件后再放行。" }
+        if request.operation == .push { return "推送后，其他设备拉取时也会删掉这些内容，请核对后再放行。" }
         if request.storesPlainText { return "改为配置后，值以明文存进 .keyotter.json 并随 Git 同步，之后读写都不再确认，请核对后再放行。" }
         if request.lowersRisk { return "降为普通后，免弹授权最长 7 天，锁屏也不清空，请核对后再放行。" }
         return request.risk == .asset ? "这是资产类密钥，锁屏即清空授权，请核对命令后再放行。" : nil
@@ -144,6 +153,8 @@ public struct ApprovalSummary {
     public func note(for scope: GrantScope, lasting duration: GrantDuration) -> String {
         // Lowering a level is only ever approved once, whatever scope is asked about.
         if request.operation == .risk { return "仅确认这一次危险等级修改，不保留免弹授权，验证后立即清内存。" }
+        if request.operation == .remove { return "仅放行这一次删除，不保留免弹授权，执行后立即清内存。" }
+        if request.operation == .push { return "仅确认这一次推送，不保留免弹授权，验证后立即清内存。" }
         if request.lowersRisk { return "仅放行这一次写入并降低等级，不保留免弹授权，执行后立即清内存。" }
         let use = "\(request.operation == .write ? "写" : "读")这 \(variableCount) 个变量"
         let duration = duration.title

@@ -243,6 +243,16 @@ public struct SopsAdapter: Sendable {
         }
     }
 
+    /// Deletes a whole vault, provided that it still is what was read.
+    static func delete(_ vault: VaultFile) throws {
+        try requireUnchanged(vault)
+        guard unlink(vault.path) == 0 else { throw KeyOtterError.posix("删除保险库") }
+    }
+
+    private static func requireUnchanged(_ vault: VaultFile) throws {
+        guard try VaultFile(path: vault.path).data == vault.data else { throw KeyOtterError("保险库在写入期间被其他程序修改，请重试") }
+    }
+
     /// Edits `data`, a ciphertext copy, next to the vault, then renames it into place, or deletes the vault when `check`
     /// returns false.
     private func edit(
@@ -261,11 +271,8 @@ public struct SopsAdapter: Sendable {
             throw KeyOtterError("sops 没有生成结果文件")
         }
         let isKept = try check(updated.data)
-        guard try VaultFile(path: vault.path).data == vault.data else { throw KeyOtterError("保险库在写入期间被其他程序修改，请重试") }
-        guard isKept else {
-            guard unlink(vault.path) == 0 else { throw KeyOtterError.posix("删除已清空的保险库") }
-            return
-        }
+        guard isKept else { return try Self.delete(vault) }
+        try Self.requireUnchanged(vault)
         try updated.setMode(vault.mode)
         try AtomicFile.move(copy, to: vault.path, replacing: true)
     }

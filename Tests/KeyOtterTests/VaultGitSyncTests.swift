@@ -371,6 +371,9 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertFalse(output.stderr.contains("Git 同步"), output.stderr, line: line)
     }
 
+    /// What the menu does once the user has agreed.
+    private func confirmPush() throws { service.push(try XCTUnwrap(service.pushToConfirm(vaultName: "work"))) }
+
     /// Every write, with and without the app. Each is one commit of exactly the files it touched, here and at the remote.
     private func writeEverything() throws {
         try write("dirt", to: work + "/notes.txt")
@@ -428,6 +431,8 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try files(), ["M .keyotter.json", "D conf.yaml"])
         XCTAssertEqual(try subjects().prefix(2), ["keyotter: risk conf.yaml (FLAG)", "keyotter: risk conf.yaml (MODE)"])
         XCTAssertEqual(try subjects().count, count + 5)
+        waitUntil("the last push waits for a person") { sync.state == .held }
+        try confirmPush()
         try waitUntil("the last push") { try subjects(bare) == subjects() && sync.state == .synced }
         XCTAssertFalse(try git("log", "--patch", "--format=%B", in: bare).contains(canary))
         XCTAssertTrue(try cli("status").stdout.contains("\n云同步 default：仅本地（未初始化 Git）\n云同步 work：已与远端同步\n"))
@@ -656,7 +661,10 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertTrue(try git("status", "--short").contains("D  a.yaml"), "staged")
         XCTAssertEqual(unlink(work + "/.git/refs/heads/main.lock"), 0)
         service.retrySync(vaultName: "work")
-        try waitUntil("the retry") { try sync.state == .synced && subjects(bare).count == 2 }
+        waitUntil("the retry commits it, but does not publish it") { sync.state == .held }
+        XCTAssertEqual(try subjects(bare).count, 1)
+        try confirmPush()
+        try waitUntil("the push") { try sync.state == .synced && subjects(bare).count == 2 }
         XCTAssertEqual(try files(), ["M .keyotter.json", "D a.yaml"])
         XCTAssertEqual(try git("status", "--short"), "")
         XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".keyotter.json")
@@ -762,6 +770,8 @@ final class VaultGitSyncTests: GitTestCase {
         // The user finishes the rename, and trying again brings the write along.
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "rename")
         service.retrySync(vaultName: "work")
+        waitUntil("a file went, if only by its name") { sync.state == .held }
+        try confirmPush()
         try waitUntil("both commits at the remote") { try subjects(bare) == ["keyotter: set b.yaml (TWO)", "rename", "first"] }
         XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".keyotter.json")
     }

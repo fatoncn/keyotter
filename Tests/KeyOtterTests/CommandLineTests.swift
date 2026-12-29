@@ -21,7 +21,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
         XCTAssertFalse(help.stdout.contains("--scope session"), "agents copy the example, which would override the user's preference")
-        XCTAssertTrue((40...58).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
+        XCTAssertTrue((40...61).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
         let mistake = try cli("run")

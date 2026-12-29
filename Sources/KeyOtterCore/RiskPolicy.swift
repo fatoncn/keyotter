@@ -107,6 +107,13 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         if meta[file]?.isEmpty == true { meta[file] = nil }
     }
 
+    /// Forgets everything about one variable, or with nil about the whole file. The level of a file stays when only a variable goes.
+    mutating func forget(_ key: String?, in file: String) {
+        guard let key else { return (files[file], keys[file], configs[file], meta[file]) = (nil, nil, nil, nil) }
+        apply(RiskChange(key: key, level: nil), to: file)
+        setMeta(KeyMeta(), for: key, in: file)
+    }
+
     /// Forgets variables of `file` that are neither encrypted in it, as `keys` are, nor `config`.
     mutating func pruneMeta(of file: String, keeping keys: [String]) {
         guard let known = meta[file] else { return }
@@ -173,7 +180,7 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     /// The app and the CLI take turns. Locks the directory itself, so that no lock file ends up in the repository.
     /// - Parameters:
     ///   - prepare: runs when nothing but writing the file is left to go wrong, also when it would stay the same.
-    ///   - finish: runs while still locked. When it fails, the file is put back as it was.
+    ///   - finish: runs while still locked, also when the file stays the same. When it fails, the file is put back as it was.
     static func update(
         in directory: String, _ change: (inout RiskPolicy) throws -> Void, prepare: () throws -> Void = {}, finish: () throws -> Void = {}
     ) throws {
@@ -184,7 +191,10 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         var (policy, file) = try load(from: directory)
         let before = policy
         try change(&policy)
-        guard policy != before else { return try prepare() }
+        guard policy != before else {
+            try prepare()
+            return try finish()
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let (data, path) = (try encoder.encode(policy) + Data("\n".utf8), directory + "/" + fileName)
@@ -395,6 +405,37 @@ public struct FileRisk: Sendable {
             set(meta, of: key, in: &policy)
             policy.pruneMeta(of: path, keeping: keys)
         }, finish: remove)
+    }
+
+    /// Whether there is anything about one variable, or with nil about the file.
+    func hasSettings(of key: String?) -> Bool {
+        var after = policy
+        after.forget(key, in: path)
+        return after != policy
+    }
+
+    /// Deletes one variable, or with nil the whole vault, along with its settings.
+    /// - Parameters:
+    ///   - log: puts the deletion on record once it is sure to be allowed. When that fails, nothing is deleted.
+    ///   - delete: takes what is encrypted out of the vault. When it fails, the settings are put back.
+    func remove(_ key: String?, log: () throws -> Void, delete: () throws -> Void) throws {
+        guard isConfigurable else {
+            try log()
+            return try delete()
+        }
+        try RiskPolicy.update(in: directory, { $0.forget(key, in: path) }, prepare: log, finish: delete)
+    }
+
+    /// Deletes a `config` variable, or with nil the settings of a vault without a file. Refuses when something encrypted has
+    /// come up meanwhile, which only the app may delete.
+    public func removeConfig(_ key: String?, log: () throws -> Void) throws {
+        try requireConfigurable()
+        try RiskPolicy.update(in: directory, { policy in
+            let left = policy.configs[path] ?? [:]
+            guard try key.map({ try left[$0] != nil && !encryptedKeys().contains($0) })
+                ?? (!RiskPolicy.exists(directory + "/" + path) && Set(left.keys) == Set(configs.keys)) else { throw Self.changed }
+            policy.forget(key, in: path)
+        }, prepare: log)
     }
 
     /// Gives a `config` variable the level in `change`. Its plain value goes only after `encrypt` has stored it;

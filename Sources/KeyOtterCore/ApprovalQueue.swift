@@ -23,6 +23,10 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let lowersRisk: Bool
     /// Approving decrypts the variables for good and stores them as `config`.
     public let storesPlainText: Bool
+    /// Approving deletes the whole file, not just the variables.
+    public let removesFile: Bool
+    /// What exactly is about to happen, line by line, where the variables alone do not tell. Safe to display.
+    public let facts: [String]
     /// For a read, the first element is the absolute path that will be executed, not the name that was typed.
     public let command: [String]
     /// The typed name, when it differs from that path.
@@ -45,7 +49,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public let home: String
 
     init(
-        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, command: [String],
+        operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, removesFile: Bool = false, facts: [String] = [],
+        command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
         keyName: String, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
@@ -58,6 +63,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.risk = risk
         self.lowersRisk = lowersRisk
         self.storesPlainText = storesPlainText
+        (self.removesFile, self.facts) = (removesFile, facts)
         self.command = command
         self.typedName = typedName
         self.resolvedTarget = resolvedTarget
@@ -73,17 +79,20 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.home = home
     }
 
+    /// Lowering a level and deleting are never repeated unseen: no earlier grant covers them, and they leave none.
+    public var isOneTime: Bool { lowersRisk || operation == .remove || operation == .push }
+
     public func allows(_ scope: GrantScope) -> Bool {
-        // `asset` variables are never opened up to everything a host runs, and lowering a level is never repeated unseen.
-        scope == .once || (!lowersRisk && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
+        // `asset` variables are never opened up to everything a host runs.
+        scope == .once || (!isOneTime && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
     }
 
-    public func allows(_ duration: GrantDuration) -> Bool { !lowersRisk && duration.isAllowed(for: risk, operation) }
+    public func allows(_ duration: GrantDuration) -> Bool { !isOneTime && duration.isAllowed(for: risk, operation) }
 
     /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
     /// `asset` variables always start at a one-time approval.
     public var initialScope: GrantScope {
-        guard risk != .asset else { return .once }
+        guard risk != .asset, !isOneTime else { return .once }
         let preferred = hints.scope ?? defaultScope
         let wanted = GrantScope.allCases.prefix { $0 != preferred } + [preferred]
         return wanted.last(where: allows) ?? .once

@@ -16,6 +16,8 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
                 --name <名称> [--desc <描述>] [--scope <范围>] [--reason <用途>] <键名>
   keyotter meta [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) <键名> [--name <名称>] [--desc <描述> | --clear-desc]
   keyotter risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
+  keyotter rm   [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) (<键名> | --all) [--reason <用途>]   删除一个键，或整个文件及其设置
+  keyotter sync [-v <密钥库> | --all] [--allow-delete] [--reason <用途>]   立即推送；含删除的改动须加 --allow-delete，由用户用 Touch ID 确认
   keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                 [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
   keyotter revoke (--all | --id <授权编号>)
@@ -26,7 +28,8 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 personal 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用默认密钥库（keyotter status 标「（默认）」，用 config --default-vault 切换）。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
-多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改和 rm 时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
+批量写入时，给 set、meta、risk、rm 加 --no-push 或设 KEYOTTER_NO_PUSH=1，只提交不推送，最后执行一次 keyotter sync。待推送的改动删了文件或两个以上的键，或有文件被删但未提交时，自动推送会暂停。
 名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
 已有名称的键改值时可省略 --name，旧键缺名称时用 keyotter meta 补上，不弹窗。
 危险等级分普通 standard 和资产类 asset，存在密钥库的 .keyotter.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
@@ -52,7 +55,7 @@ AI agent 调用规范（你组装请求，人只把关）：
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
-5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，等用户用 Touch ID 确认，弹窗显示后最长 10 分钟，
+5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，rm 删除加密的键每次都弹窗，等用户用 Touch ID 确认，弹窗显示后最长 10 分钟，
    前面有别的请求时要先排队。不排队时调用超时至少留 12 分钟，另加命令耗时；可能排队的再加排队时间（审批全程最长约 62 分钟），或放到后台执行并等它结束。
 6. 被拒就停。退出码 1 且 stderr 以「keyotter: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
    严禁自动重试、反复弹窗。
@@ -141,6 +144,17 @@ struct Options {
         return reason
     }
 
+    /// Whether a write may push: not with `--no-push`, nor with `KEYOTTER_NO_PUSH`, which covers a whole script.
+    mutating func pushes() throws -> Bool {
+        let skips = flag("--no-push")
+        switch (ProcessInfo.processInfo.environment["KEYOTTER_NO_PUSH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes": return false
+        case "", "0", "false", "no": return !skips
+        // Taken for either of the two, a typo would go unnoticed.
+        default: throw UsageError(message: "环境变量 KEYOTTER_NO_PUSH 只能是 1、true、yes、0、false 或 no")
+        }
+    }
+
     /// `--name` and `--desc`, also as `--name=<text>`. An empty one is a mistake, not a way to delete it.
     mutating func meta() throws -> KeyMeta {
         let (name, description) = (try text("--name"), try text("--desc"))
@@ -216,8 +230,12 @@ func client() throws -> AgentClient {
 func ask(_ request: AgentRequest) throws -> AgentResponse {
     let response = try client().send(request)
     if case .failure(let message) = response { throw KeyOtterError(message) }
+    if case .notice(let text) = response { fputs("keyotter: \(text)\n", stderr) }
     return response
 }
+
+/// Asks for something that writes to a vault directory.
+func write(_ request: AgentRequest, pushes: Bool) throws { _ = try ask(pushes ? request : .noPush(request)) }
 
 /// Reads one secret from a no-echo prompt, or from stdin when it is not a terminal.
 func readSecret(prompt: String) throws -> Data {
@@ -311,6 +329,7 @@ func setValue(_ options: inout Options) throws {
         return level
     }
     let meta = MetaChange(try options.meta())
+    let pushes = try options.pushes()
     let key = try options.positional("键名")
     try options.finish()
     let (file, isProject) = try argument.resolve(forWriting: "set")
@@ -325,7 +344,7 @@ func setValue(_ options: inout Options) throws {
     if risk == .config || (risk == nil && vault.configs[key] != nil) {
         guard requested == nil else { throw KeyOtterError("配置不加密，不能用 --key") }
         try vault.levels.requireConfigurable()
-        return try setConfig(key, meta, in: vault, file: file, risk: risk, hints: hints)
+        return try setConfig(key, meta, in: vault, file: file, risk: risk, hints: hints, pushes: pushes)
     }
     // One that holds nothing but `config` variables needs no directory until now.
     if !isProject, vault.configs.isEmpty, access(directory, F_OK) != 0 {
@@ -347,7 +366,7 @@ func setValue(_ options: inout Options) throws {
     }
     let value = try readValue(of: key)
     if exists {
-        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
+        try write(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints), pushes: pushes)
     } else if let masterKey {
         var riskFailure: Error?
         let wasConfig = vault.configs[key] != nil
@@ -362,10 +381,10 @@ func setValue(_ options: inout Options) throws {
         }
         // Only now does the file have a canonical path to save the level under.
         if risk != nil, !wasConfig {
-            do { try setRisk(of: file, change, reason: hints.reason, syncs: false) } catch { riskFailure = error }
+            do { try setRisk(of: file, change, reason: hints.reason, pushes: pushes, syncs: false) } catch { riskFailure = error }
         }
         let touchesSettings = wasConfig || risk != nil || !meta.isEmpty
-        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: true, touchesSettings: touchesSettings))
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: true, touchesSettings: touchesSettings), pushes: pushes)
         if let riskFailure {
             throw KeyOtterError("已加密写入 \(key)，但危险等级没有改动：\(riskFailure.localizedDescription)")
         }
@@ -383,17 +402,17 @@ func readValue(of key: String) throws -> String {
 }
 
 /// Stores a value in plain text, through the app if it runs. Only replacing an encrypted value depends on it.
-func setConfig(_ key: String, _ meta: MetaChange, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints) throws {
+func setConfig(_ key: String, _ meta: MetaChange, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints, pushes: Bool) throws {
     let isEncrypted = vault.file?.keys.contains(key) == true
     if isEncrypted { _ = try ask(.status) }
     let value = try readValue(of: key)
     do {
-        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
+        try write(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints), pushes: pushes)
     } catch let error as KeyOtterError where error == AgentClient.notRunning && !isEncrypted {
         try recorded(.write, [key], in: vault, .config, isConfigAccess: true) {
             try vault.levels.saveConfig(key, value, meta: meta, log: $0.requireConfigAccess)
         }
-        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: false, touchesSettings: true), pushes: pushes)
     }
     print("已明文写入配置 \(key)")
 }
@@ -403,13 +422,16 @@ func warnAboutHistory(_ key: String) {
 }
 
 /// Commits and pushes what this process wrote, through the app if it runs, because that remembers what went wrong.
-/// The write itself is done and stays done.
-func syncGit(_ change: VaultChange) {
-    guard let vault = (try? KeyStore.standard.loadConfig())?.vault(containing: change.vault),
-          VaultRepository.mayExist(in: vault.path), (try? ask(.sync(change))) == nil, let repository = VaultRepository(vault.path)
-    else { return }
+/// The write itself is done and stays done. An app that runs but refuses is not passed over: it may be a version that does
+/// not know `noPush`.
+func syncGit(_ change: VaultChange, pushes: Bool) {
+    guard let vault = (try? KeyStore.standard.loadConfig())?.vault(containing: change.vault), VaultRepository.mayExist(in: vault.path) else { return }
     do {
-        if let push = try repository.commit(change).push { try pushInBackground(push, vault) }
+        do { return try write(.sync(change), pushes: pushes) } catch let error as KeyOtterError where error == AgentClient.notRunning {}
+        guard let repository = VaultRepository(vault.path), let push = try repository.commit(change).push, pushes else { return }
+        if let deletions = try repository.deletions(of: push).summary {
+            fputs("keyotter: \(VaultGitSync.notice(deletions, vault.name))\n", stderr)
+        } else { try pushInBackground(push, vault) }
     } catch { fputs("keyotter: 已写入，但 Git 同步没有完成：\(error.localizedDescription)\n", stderr) }
 }
 
@@ -451,7 +473,7 @@ func recorded(
 }
 
 /// Saves a level here, or through the app when that takes the master key.
-func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool = true) throws {
+func setRisk(of file: String, _ change: RiskChange, reason: String?, pushes: Bool, syncs: Bool = true) throws {
     let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig())
     let value = change.key.flatMap { vault.configs[$0] }
@@ -459,21 +481,21 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool
     if change.level == .config || value != nil { try VaultRepository.requireMovable(vault.path, store.loadConfig()) }
     let isLocal = value == nil ? vault.levels.lowered(by: change, keys: vault.file?.keys ?? []) == nil : vault.file == nil
     if !isLocal {
-        _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
+        try write(.risk(file: file, change: change, hints: RequestHints(reason: reason)), pushes: pushes)
     } else {
         try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) { _ in
             guard let value else { return try vault.levels.apply(change) }
             let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
             try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
         }
-        if syncs { syncGit(VaultChange(.risk, vault: vault.path, key: change.key, touchesFile: value != nil, touchesSettings: true)) }
+        if syncs { syncGit(VaultChange(.risk, vault: vault.path, key: change.key, touchesFile: value != nil, touchesSettings: true), pushes: pushes) }
     }
     if let key = change.key, value != nil { warnAboutHistory(key) }
 }
 
 func showOrSetRisk(_ options: inout Options) throws {
     let argument = try options.vault()
-    let reason = try options.reason()
+    let (reason, pushes) = (try options.reason(), try options.pushes())
     var names = try options.positionals(atMost: 2)
     try options.finish()
     let levelNames = RiskLevel.allCases.map(\.rawValue) + ["default"]
@@ -492,7 +514,7 @@ func showOrSetRisk(_ options: inout Options) throws {
         throw KeyOtterError("保险库里没有「\(DisplayText.plain(key))」")
     }
     if let level {
-        try setRisk(of: file, RiskChange(key: key, level: RiskLevel(rawValue: level)), reason: reason)
+        try setRisk(of: file, RiskChange(key: key, level: RiskLevel(rawValue: level)), reason: reason, pushes: pushes)
         levels = try Vault(path: file, config: KeyStore.standard.loadConfig(), isNew: true).levels
     }
     let describe = { (name: String, key: String?) in
@@ -509,6 +531,7 @@ func showOrSetMeta(_ options: inout Options) throws {
     let argument = try options.vault()
     let clearsDescription = options.flag("--clear-desc")
     let change = MetaChange(try options.meta(), clearsDescription: clearsDescription)
+    let pushes = try options.pushes()
     let key = try options.positional("键名")
     try options.finish()
     guard !clearsDescription || change.given.description == nil else { throw UsageError(message: "--desc 和 --clear-desc 不能同时使用") }
@@ -520,7 +543,7 @@ func showOrSetMeta(_ options: inout Options) throws {
     if !change.isEmpty {
         try vault.requireName(of: key, with: change)
         try vault.levels.saveMeta(change, of: key)
-        syncGit(VaultChange(.meta, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
+        syncGit(VaultChange(.meta, vault: vault.path, key: key, touchesFile: false, touchesSettings: true), pushes: pushes)
         vault = try load()
     }
     let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
@@ -530,6 +553,80 @@ func showOrSetMeta(_ options: inout Options) throws {
     describe("名称", meta.name, saved.name)
     describe("描述", meta.description, saved.description)
     if clearsDescription, meta.description != nil { fputs("keyotter: 已清除 .keyotter.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
+}
+
+/// Deletes a variable, or with `--all` the whole vault. Only `config` variables can go without the app.
+func removeValue(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let (removesAll, pushes, reason) = (options.flag("--all"), try options.pushes(), try options.reason())
+    let key = try options.positionals(atMost: 1).first
+    try options.finish()
+    guard removesAll == (key == nil) else { throw UsageError(message: "rm 需要 <键名> 或 --all 之一") }
+    let file = try argument.resolve(forWriting: "rm").path
+    let vault = try Vault(path: file, config: KeyStore.standard.loadConfig(), isNew: true)
+    let keys = try vault.keysToRemove(key)
+    do {
+        try write(.remove(file: file, key: key, hints: RequestHints(reason: reason)), pushes: pushes)
+    } catch let error as KeyOtterError where error == AgentClient.notRunning && !vault.isEncrypted(key) {
+        try recorded(.remove, keys, in: vault, keys.isEmpty ? nil : .config, isConfigAccess: true) {
+            try vault.levels.removeConfig(key, log: $0.requireConfigAccess)
+        }
+        syncGit(VaultChange(.rm, vault: vault.path, key: key, touchesFile: false, touchesSettings: true), pushes: pushes)
+    }
+    print(key.map { "已删除 \(DisplayText.plain($0))" } ?? "已删除整个保险库 \(DisplayText.plain(vault.path))")
+}
+
+/// Pushes now and waits for it, whatever `KEYOTTER_NO_PUSH` says.
+func syncVaults(_ options: inout Options) throws {
+    let (name, syncsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
+    let (allowsDeletions, reason) = (options.flag("--allow-delete"), try options.reason())
+    try options.finish()
+    guard name == nil || !syncsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
+    let config = try KeyStore.standard.loadConfig()
+    guard !syncsAll else {
+        var failures = 0
+        for vault in config.allVaults {
+            do { try sync(vault, allowsDeletions: allowsDeletions, reason: reason, skipsLocal: true) } catch {
+                fputs("keyotter: \(vault.name)：\(error.localizedDescription)\n", stderr)
+                failures += 1
+            }
+        }
+        guard failures == 0 else { throw KeyOtterError("有 \(failures) 个密钥库没有同步") }
+        return
+    }
+    // Never the default one: what is published should not depend on a preference.
+    let here = FileManager.default.currentDirectoryPath
+    guard let vault = try name.map(config.vault(named:)) ?? config.vault(containing: here) ?? (config.allVaults.count == 1 ? config.allVaults[0] : nil) else {
+        throw UsageError(message: "请用 -v <密钥库> 指定要同步的密钥库，或用 --all 同步全部")
+    }
+    try sync(vault, allowsDeletions: allowsDeletions, reason: reason, skipsLocal: false)
+}
+
+/// - Parameter skipsLocal: whether a vault directory that goes nowhere is passed over, rather than an error.
+func sync(_ vault: VaultBinding, allowsDeletions: Bool, reason: String?, skipsLocal: Bool) throws {
+    var local: String?
+    if !VaultRepository.mayExist(in: vault.path) { local = "仅本地（未初始化 Git）" } else if let repository = VaultRepository(vault.path) {
+        if try repository.unpushedCount() == nil { local = "仅本地（未绑定远端仓库）" }
+    }
+    if let local {
+        guard skipsLocal else { throw KeyOtterError("\(vault.name) \(local)，无法推送") }
+        return print("\(vault.name)：\(local)，已跳过")
+    }
+    var count = 0
+    do {
+        let answer = try ask(.push(vault: vault.name, allowsDeletions: allowsDeletions, hints: RequestHints(reason: reason)))
+        guard case .pushed(let pushed) = answer else { throw KeyOtterError("响应异常") }
+        count = pushed
+    } catch let error as KeyOtterError where error == AgentClient.notRunning {
+        let git = VaultGitSync()
+        let pending = try git.pending(vault)
+        try pending.requireAllowed(deletions: allowsDeletions)
+        // Only the app can ask for the confirmation.
+        guard !pending.deletions.needsConfirmation else { throw error }
+        try git.push(pending, of: vault, isConfirmed: false)
+        count = pending.count
+    }
+    print("\(vault.name)：" + (count == 0 ? "已与远端同步" : "已推送 \(count) 个提交"))
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
@@ -729,6 +826,8 @@ func main(_ arguments: [String]) throws {
     case "set": try setValue(&options)
     case "meta": try showOrSetMeta(&options)
     case "risk": try showOrSetRisk(&options)
+    case "rm": try removeValue(&options)
+    case "sync": try syncVaults(&options)
     case "run": try run(&options, command: split.command)
     case "revoke":
         let id = try options.value("--id")

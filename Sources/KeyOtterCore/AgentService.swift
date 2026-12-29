@@ -234,8 +234,36 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    /// Commits and pushes what failed before. Returns at once.
+    /// Commits and pushes what failed before. Returns at once. What deletes something stays until `push(_:)`.
     public func retrySync(vaultName: String) { gitSync.retry(vaultName, config) }
+
+    /// What to show the person at the app before pushing a vault directory. Nil when nothing needs to be confirmed. Runs git.
+    public func pushToConfirm(vaultName: String) -> PendingPush? {
+        guard let vault = try? config.vault(named: vaultName), let pending = try? gitSync.pending(vault) else { return nil }
+        return pending.push != nil && pending.deletions.needsConfirmation ? pending : nil
+    }
+
+    /// Pushes what the person at the app has confirmed. How it went is in `status`.
+    public func push(_ confirmed: PendingPush) {
+        guard let vault = try? config.vault(named: confirmed.vaultName) else { return }
+        let record = appRecord(.sync)
+        record.event.vault = vault.name
+        record.save()
+        do { try gitSync.push(confirmed, of: vault, isConfirmed: true) } catch { record.fail(error) }
+    }
+
+    /// Goes along with one write: whether it may push, and what came of that.
+    private final class PushIntent {
+        let isAllowed: Bool
+        private(set) var notice: String?
+        init(_ isAllowed: Bool) { self.isAllowed = isAllowed }
+
+        func record(_ change: VaultChange, _ config: KeyOtterConfig, _ gitSync: VaultGitSync) {
+            notice = gitSync.record(change, config, pushes: isAllowed)
+        }
+
+        var response: AgentResponse { notice.map(AgentResponse.notice) ?? .done }
+    }
 
     // MARK: Requests
 
@@ -245,7 +273,9 @@ public final class AgentService: @unchecked Sendable {
             try? Frame.send(AgentResponse.failure("拒绝连接：调用方不是配套版本的 keyotter"), to: fd)
             return
         }
-        guard let request = try? Frame.receive(AgentRequest.self, from: fd) else { return }
+        guard var request = try? Frame.receive(AgentRequest.self, from: fd) else { return }
+        var push = PushIntent(true)
+        if case .noPush(let write) = request, write.isWrite { (request, push) = (write, PushIntent(false)) }
         if case .sopsKey(let nonce) = request {
             guard let key = try? broker.key(nonce: nonce, helper: peer) else { return }
             defer { key.wipe() }
@@ -259,18 +289,21 @@ public final class AgentService: @unchecked Sendable {
             try? Frame.send(AgentResponse.status(status), to: fd)
             return
         case .sync(let change):
-            gitSync.record(change, config)
-            try? Frame.send(AgentResponse.done, to: fd)
+            push.record(change, config, gitSync)
+            try? Frame.send(push.response, to: fd)
             return
+        case .noPush: return
         case .run: action = .read
         case .set: action = .write
         case .risk: action = .risk
+        case .remove: action = .remove
+        case .push: action = .sync
         case .revoke: action = .revoke
         case .lock: action = .lock
         }
         let record = AuditRecord(.agent, action, chain: readChain(peer.pid), log: store.auditLog)
         do {
-            try Frame.send(try respond(to: request, from: peer, on: fd, record), to: fd)
+            try Frame.send(try respond(to: request, push, from: peer, on: fd, record), to: fd)
         } catch {
             // Also when the answer could not be delivered, as a second line.
             if action != .revoke { record.fail(error) }
@@ -278,9 +311,11 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
-    private func respond(to request: AgentRequest, from peer: Peer, on fd: Int32, _ record: AuditRecord) throws -> AgentResponse {
+    private func respond(
+        to request: AgentRequest, _ push: PushIntent, from peer: Peer, on fd: Int32, _ record: AuditRecord
+    ) throws -> AgentResponse {
         switch request {
-        case .status, .sopsKey, .sync: throw KeyOtterError("内部请求")
+        case .status, .sopsKey, .sync, .noPush: throw KeyOtterError("内部请求")
         case .lock:
             lockDown { $0.removeAll() }
             record.save()
@@ -291,11 +326,15 @@ public final class AgentService: @unchecked Sendable {
                 files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd, record
             ))
         case .set(let file, let key, let value, let meta, let risk, let hints):
-            try set(file, key: key, value: value, meta: meta ?? MetaChange(), risk: risk, hints: hints, peer: peer, fd: fd, record)
+            try set(file, key: key, value: value, meta: meta ?? MetaChange(), risk: risk, hints: hints, push, peer: peer, fd: fd, record)
         case .risk(let file, let change, let hints):
-            try setRisk(of: file, change, hints: hints, peer: peer, fd: fd, record)
+            try setRisk(of: file, change, hints: hints, push, peer: peer, fd: fd, record)
+        case .remove(let file, let key, let hints):
+            try remove(key, from: file, hints: hints, push, peer: peer, fd: fd, record)
+        case .push(let vault, let allowsDeletions, let hints):
+            return .pushed(try self.push(vault, allowsDeletions: allowsDeletions, hints: hints, peer: peer, fd: fd, record))
         }
-        return .done
+        return push.response
     }
 
     private func run(
@@ -353,7 +392,7 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func set(
-        _ file: String, key: String, value: String, meta: MetaChange, risk: RiskLevel?, hints: RequestHints, peer: Peer, fd: Int32,
+        _ file: String, key: String, value: String, meta: MetaChange, risk: RiskLevel?, hints: RequestHints, _ push: PushIntent, peer: Peer, fd: Int32,
         _ record: AuditRecord
     ) throws {
         record.event.vault = file
@@ -370,7 +409,7 @@ public final class AgentService: @unchecked Sendable {
         let storesPlainText = record.event.risk == .config
         if storesPlainText, known.file?.keys.contains(key) != true {
             try levels.saveConfig(key, value, meta: meta, log: record.requireConfigAccess)
-            return gitSync.record(VaultChange(.set, vault: path, key: key, touchesFile: false, touchesSettings: true), config)
+            return push.record(VaultChange(.set, vault: path, key: key, touchesFile: false, touchesSettings: true), config, gitSync)
         }
         guard let vault = known.file else { throw KeyOtterError("找不到保险库：\(file)") }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
@@ -389,7 +428,7 @@ public final class AgentService: @unchecked Sendable {
         defer {
             if isStored {
                 let touchesSettings = storesPlainText || isConfig || risk != nil || !meta.isEmpty
-                gitSync.record(VaultChange(.set, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings), config)
+                push.record(VaultChange(.set, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings), config, gitSync)
             }
         }
         _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
@@ -497,7 +536,7 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func setRisk(
-        of file: String, _ change: RiskChange, hints: RequestHints, peer: Peer, fd: Int32, _ record: AuditRecord
+        of file: String, _ change: RiskChange, hints: RequestHints, _ push: PushIntent, peer: Peer, fd: Int32, _ record: AuditRecord
     ) throws {
         record.event.vault = file
         let config = try store.loadConfig()
@@ -520,7 +559,7 @@ public final class AgentService: @unchecked Sendable {
         defer {
             if isStored {
                 let touchesFile = toConfig || value != nil
-                gitSync.record(VaultChange(.risk, vault: known.path, key: change.key, touchesFile: touchesFile, touchesSettings: true), config)
+                push.record(VaultChange(.risk, vault: known.path, key: change.key, touchesFile: touchesFile, touchesSettings: true), config, gitSync)
             }
         }
         if value == nil, lowered == nil {
@@ -565,6 +604,83 @@ public final class AgentService: @unchecked Sendable {
             return [:]
         }
         record.save()
+    }
+
+    /// Deletes a variable, or with nil the whole vault with its settings. Whatever is encrypted takes an approval of its own.
+    private func remove(
+        _ key: String?, from file: String, hints: RequestHints, _ push: PushIntent, peer: Peer, fd: Int32, _ record: AuditRecord
+    ) throws {
+        (record.event.vault, record.event.keys) = (file, [key].compactMap { $0 })
+        let config = try store.loadConfig()
+        let known = try Vault(path: file, config: config, isNew: true)
+        let (path, levels) = (known.path, known.levels)
+        record.event.vault = config.label(ofVault: path)
+        let keys = try known.keysToRemove(key)
+        (record.event.keys, record.event.risk) = (keys, keys.map(levels.level).max())
+        let chain = try callerChain(peer)
+        guard let vault = known.file, known.isEncrypted(key) else {
+            try levels.removeConfig(key, log: record.requireConfigAccess)
+            return push.record(VaultChange(.rm, vault: path, key: key, touchesFile: false, touchesSettings: true), config, gitSync)
+        }
+        let (masterKey, binding) = try store.key(toOpen: vault, config: config)
+        // An empty vault would only be in the way of a new one.
+        let removesFile = key == nil || vault.keys == keys
+        let name = DisplayText.plain(config.label(ofVault: path))
+        let fact = switch key {
+        case nil: "整个文件 \(name)（\(vault.keys.count) 个加密变量" + (known.configs.isEmpty ? "" : "、\(known.configs.count) 个配置") + "）及其全部设置"
+        case let key?: "\(name) 里的 \(DisplayText.plain(key))" + (removesFile ? "。它是最后一个加密变量，文件会一并删除" : "")
+        }
+        let request = ApprovalRequest(
+            operation: .remove, vaults: [Self.summary(of: vault, keys, levels, in: binding)], tier: vault.tier,
+            risk: max(record.event.risk ?? .standard, .standard), removesFile: removesFile, facts: [fact],
+            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+        )
+        var change: VaultChange?
+        defer { if let change { push.record(change, config, gitSync) } }
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+            try writeLock.withLock {
+                let (current, levels) = try reload(path, config, masterKey)
+                // Exactly what was shown: a whole file must not have changed, and a variable must not have become the last one.
+                let isAsShown = key.map { current.keys.contains($0) && (current.keys == [$0]) == removesFile }
+                    ?? (current.data == vault.data && Set(levels.configs.keys) == Set(known.configs.keys))
+                guard isAsShown else { throw KeyOtterError("保险库在等待确认期间被修改，没有删除，请重试") }
+                let touchesSettings = levels.hasSettings(of: key)
+                // Not everything below needs the key, but a lock stops all of it. The same goes for a caller that has left.
+                try secret.withBytes { _ in }
+                if Self.isDisconnected(fd) { throw Self.abandonedError }
+                try levels.remove(key, log: record.require) {
+                    guard let key else { return try SopsAdapter.delete(current) }
+                    try sops.remove(current, key: key, secret: secret, broker: broker)
+                }
+                change = VaultChange(.rm, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings)
+            }
+            dropOutdatedGrants(for: path, config: config)
+            return [:]
+        }
+    }
+
+    /// Pushes a vault directory for `keyotter sync` and waits for it. Deletions take an approval of their own.
+    /// - Returns: how many commits there were.
+    private func push(_ name: String, allowsDeletions: Bool, hints: RequestHints, peer: Peer, fd: Int32, _ record: AuditRecord) throws -> Int {
+        record.event.vault = name
+        let config = try store.loadConfig()
+        let vault = try config.vault(named: name)
+        let pending = try gitSync.pending(vault)
+        try pending.requireAllowed(deletions: allowsDeletions)
+        let isConfirmed = pending.push != nil && pending.deletions.needsConfirmation
+        if isConfirmed {
+            let (masterKey, chain) = (try store.key(named: vault.key), try callerChain(peer))
+            let request = ApprovalRequest(
+                operation: .push, vaults: [VaultSummary(path: vault.path, keys: [], vaultName: name)], tier: .general, facts: pending.facts,
+                command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+            )
+            // The key itself has no part in this, so it is gone before the network comes in.
+            _ = try withApproval(request, of: [], sealed: masterKey.sealed, fd: fd, record) { _ in [:] }
+            if Self.isDisconnected(fd) { throw Self.abandonedError }
+        }
+        record.save()
+        try gitSync.push(pending, of: vault, isConfirmed: isConfirmed)
+        return pending.count
     }
 
     private func callerChain(_ peer: Peer) throws -> [ProcessNode] {
@@ -716,7 +832,7 @@ public final class AgentService: @unchecked Sendable {
     private func reuseGrants(
         for request: ApprovalRequest, of vaults: [VaultFile], _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues? {
-        guard !request.lowersRisk, lock.withLock({ !policy.active.isEmpty }) else { return nil }
+        guard !request.isOneTime, lock.withLock({ !policy.active.isEmpty }) else { return nil }
         // The chain may have been read minutes ago if the request was queued, and so may the vaults.
         let chain = readChain(request.chain[0].identity.pid)
         guard chain.first?.identity == request.chain[0].identity else { return nil }

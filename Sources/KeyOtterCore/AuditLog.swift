@@ -8,13 +8,15 @@ public enum AuditSource: String, Codable, Sendable {
 }
 
 public enum AuditAction: String, Codable, Sendable {
-    case read, write, risk, quickFill = "quick_fill", lock, revoke
+    case read, write, risk, remove = "rm", sync, quickFill = "quick_fill", lock, revoke
 
     var title: String {
         switch self {
         case .read: "读取"
         case .write: "写入"
         case .risk: "改等级"
+        case .remove: "删除"
+        case .sync: "同步推送"
         case .quickFill: "快速填密"
         case .lock: "锁定"
         case .revoke: "撤销授权"
@@ -210,7 +212,7 @@ public final class AuditRecord: @unchecked Sendable {
     }
 
     /// Call before `config` values are handed out or changed: the log is all that watches over them, so without it
-    /// nothing happens.
+    /// nothing happens. Also before anything is deleted.
     public func require() throws { try demand { try log.append(event) } }
 
     /// Spares the user an approval that `require` would turn down afterwards. Logs nothing.
@@ -219,7 +221,7 @@ public final class AuditRecord: @unchecked Sendable {
     private func demand(_ access: () throws -> Void) throws {
         do { try access() } catch {
             isBroken = true
-            throw KeyOtterError("无法写入调用日志，已拒绝免授权的配置操作：\(error.localizedDescription)")
+            throw KeyOtterError("无法写入调用日志，已拒绝\(event.action == .remove ? "删除" : "免授权的配置操作")：\(error.localizedDescription)")
         }
     }
 

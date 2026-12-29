@@ -4,6 +4,10 @@ public enum VaultOperation: String, Codable, Sendable {
     case read, write
     /// Changes nothing but risk levels.
     case risk
+    /// Deletes variables, or a whole vault. Never covered by a grant, not even one for writes.
+    case remove
+    /// Publishes commits that delete something. Never covered by a grant either.
+    case push
 }
 
 /// Decides which process a "this session" approval is bound to.

@@ -171,13 +171,21 @@ struct ApprovalView: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
             row("密钥") {
-                Text(verbatim: summary.overview).font(.callout.bold())
+                if request.operation != .push { Text(verbatim: summary.overview).font(.callout.bold()) }
                 if let note = summary.overlapNote { Text(note).font(.caption).foregroundStyle(.orange) }
                 Text(verbatim: summary.keySource).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Divider()
-            variables
-            Divider()
+            if !request.facts.isEmpty {
+                row(request.operation == .push ? "推送" : "删除") {
+                    ForEach(request.facts, id: \.self) { Text(verbatim: $0).font(.callout.bold()).lineLimit(4).help($0) }
+                }
+                Divider()
+            }
+            if request.operation != .push {
+                variables
+                Divider()
+            }
             row("执行") {
                 Text(verbatim: summary.command).font(.system(.callout, design: .monospaced)).lineLimit(2)
                 if summary.hasUnusualProgram {
@@ -310,13 +318,13 @@ struct ApprovalView: View {
     }
 
     private func unavailableReason(_ option: GrantScope) -> String {
-        if request.lowersRisk { return "降低危险等级只能单次放行" }
+        if request.isOneTime { return request.lowersRisk ? "降低危险等级只能单次放行" : "删除只能单次放行" }
         if option == .host, request.risk == .asset { return "资产类密钥禁止授予整个宿主范围" }
         return option == .project ? "当前工作目录不是独立项目目录" : ""
     }
 
     private func unavailableReason(_ option: GrantDuration) -> String {
-        if request.lowersRisk { return "降低危险等级只能单次放行" }
+        if request.isOneTime { return request.lowersRisk ? "降低危险等级只能单次放行" : "删除只能单次放行" }
         if !request.allows(option) {
             let limit = GrantDuration.strictLimit.title
             return request.risk == .asset ? "资产类密钥免弹时长最长 \(limit)" : "写入授权最长 \(limit)"
@@ -358,7 +366,7 @@ struct ApprovalDetails: View {
             section("保险库") {
                 ForEach(Array(request.vaults.enumerated()), id: \.offset) { _, vault in
                     code(DisplayText.plain(vault.path))
-                    code(vault.keys.map(DisplayText.plain).joined(separator: ", "))
+                    if !vault.keys.isEmpty { code(vault.keys.map(DisplayText.plain).joined(separator: ", ")) }
                     // The list on the first screen cuts long descriptions.
                     ForEach(vault.keys.filter { vault.meta[$0]?.description != nil }, id: \.self) { key in
                         code("\(DisplayText.plain(key))：\(DisplayText.plain(vault.meta[key]?.description ?? ""))")
