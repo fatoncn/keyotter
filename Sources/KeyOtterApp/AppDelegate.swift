@@ -116,10 +116,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshIcon() { showIcon(for: service.status) }
 
     private func showIcon(for status: AgentStatus) {
-        let symbol = status.state == .uninitialized ? "key" : status.grants.isEmpty ? "lock.fill" : "lock.open.fill"
         let label = "KeyOtter：\(status.headline)"
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        statusItem.button?.image = OtterIconRenderer.image(for: Self.iconState(for: status), accessibilityDescription: label)
         statusItem.button?.toolTip = label
+    }
+
+    /// Goes by the grants, not by whether a master key is in memory: `standard` reads stay approved while the screen is locked.
+    static func iconState(for status: AgentStatus) -> OtterIconRenderer.State {
+        status.state != .uninitialized && !status.grants.isEmpty ? .active : .locked
     }
 
     // MARK: Menu

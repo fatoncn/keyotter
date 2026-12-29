@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/images/nanokey-logo.png" width="96" alt="NanoKey">
+  <img src="docs/images/keyotter-logo.png" width="96" alt="KeyOtter">
 
   # NanoKey
 
