@@ -416,23 +416,20 @@ final class SetupWindowTests: MultiKeyTestCase {
         try text.write(toFile: path, atomically: true, encoding: .utf8)
     }
 
-    /// Before SwiftUI has taken note of a change, as macOS 15 may still be when `onResize` gets to measure a window off screen.
+    /// The window has its new height as soon as the model has changed, before SwiftUI has laid out anything again.
     func testFitsWhatTheModelHoldsAndNotWhatWasLaidOut() throws {
         let model = try show(.attach)
-        let host = try XCTUnwrap(shown.contentViewController as? NSHostingController<SetupView>)
         let secret = try SopsAdapter().generateMasterKey()
         try makeDirectory(work)
         model.choose(directory: work)
         model.recoveryInput = "AGE-SECRET-KEY-1WRONG"
         let height = shown.frame.height
         model.submit()
-        SetupWindow.fit(shown, to: host)
         XCTAssertGreaterThan(shown.frame.height, height)
         assertFits()
         XCTAssertEqual(model.recoveryInput, "AGE-SECRET-KEY-1WRONG", "measuring leaves the input alone")
         model.recoveryInput = try secret.text
         model.submit()
-        SetupWindow.fit(shown, to: host)
         XCTAssertTrue(model.isAttached)
         XCTAssertLessThan(shown.frame.height, height)
         assertFits()
@@ -442,7 +439,7 @@ final class SetupWindowTests: MultiKeyTestCase {
         creating.choose(directory: personal)
         creating.submit()
         let code = try XCTUnwrap(creating.recoveryCode)
-        SetupWindow.fit(shown, to: try XCTUnwrap(shown.contentViewController as? NSHostingController<SetupView>))
+        assertFits()
         settle()
         assertFits()
         XCTAssertEqual(creating.recoveryCode, code, "measuring does not count as closing")

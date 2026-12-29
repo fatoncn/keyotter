@@ -147,6 +147,28 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertEqual(try git("ls-tree", "--name-only", "HEAD"), ".keyotter.json\na.yaml")
     }
 
+    /// Staged once but never committed, the old name is only in the index.
+    func testARenameOfSettingsThatWereOnlyStagedIsNotSplit() throws {
+        try makeRepository(work)
+        try write("1", to: work + "/a.yaml")
+        try git("add", "a.yaml")
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
+        try write("1", to: work + "/.nanokey.json")
+        try git("add", ".nanokey.json")
+        XCTAssertEqual(rename(work + "/.nanokey.json", work + "/.keyotter.json"), 0)
+        XCTAssertEqual(try git("ls-tree", "--name-only", "HEAD"), "a.yaml")
+        XCTAssertEqual(try git("ls-files"), ".nanokey.json\na.yaml")
+        try write("2", to: work + "/a.yaml")
+        var config = KeyOtterConfig()
+        config.defaultVaultDir = work
+        let message = "检测到旧版 .nanokey.json 改名尚未提交，请先执行 git commit 完成迁移"
+        let before = try git("status", "--short")
+        assertThrows(message) { try VaultRepository.requireMovable(self.work + "/a.yaml", config, environment: self.environment) }
+        for settings in [true, false] { assertThrows(message) { _ = try self.repository.commit(self.change(settings: settings)) } }
+        XCTAssertEqual(try git("status", "--short"), before, "not even staged")
+        XCTAssertEqual(try subjects(), ["first"])
+    }
+
     func testTheUsersNameAndHostileFileNames() throws {
         try makeRepository(work)
         try git("config", "user.name", "Demo")

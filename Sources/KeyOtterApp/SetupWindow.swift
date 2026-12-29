@@ -48,12 +48,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         Self.fit(window, to: host)
         window.center()
         model.onResize = { [weak window, weak host] in
-            // SwiftUI learns of the change only after this call.
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    if let window, let host { Self.fit(window, to: host) }
-                }
-            }
+            if let window, let host { Self.fit(window, to: host) }
         }
         (self.window, self.model) = (window, model)
         present(window)
@@ -62,8 +57,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     /// Gives the window the height that its content needs now. The title bar stays where it is, unless the window would leave the screen.
     /// - Parameter screen: what the window may cover; by default, that of its own screen.
     static func fit(_ window: NSWindow, to host: NSHostingController<SetupView>, on screen: NSRect? = nil) {
-        // A new view reads the model as it is now. On macOS 15, `host` may still answer with the size of its last layout
-        // while the window is not on the screen. The new view is in no window, so it neither takes the focus nor disappears.
+        // A new view reads the model as it is now, while `host` may still answer with the size of its last layout. The new view is in no window, so it neither takes the focus nor disappears.
         let size = NSHostingView(rootView: host.rootView).fittingSize
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         let screen = screen ?? window.screen?.visibleFrame ?? ApprovalWindow.screen
@@ -84,8 +78,8 @@ final class SetupModel: ObservableObject {
 
     let mode: Mode
     private let service: AgentService
-    /// Called when the content may need another height.
-    var onResize: (() -> Void)?
+    /// Called when the content may need another height, with the new value in place.
+    var onResize: (@MainActor () -> Void)?
     @Published private(set) var directory: String?
     @Published private(set) var name = ""
     @Published var recoveryInput = ""
@@ -130,7 +124,9 @@ final class SetupModel: ObservableObject {
                 let secret = try service.createVault(name: name, directory: directory)
                 defer { secret.wipe() }
                 isDone = true
-                recoveryCode = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
+                let code = try secret.withBytes { String(decoding: $0, as: UTF8.self) }
+                clearError()
+                recoveryCode = code
             case .attach:
                 var data = Data(recoveryInput.utf8)
                 defer { data.wipe() }
@@ -139,12 +135,17 @@ final class SetupModel: ObservableObject {
                 try service.attachVault(with: secret, name: name, directory: directory)
                 isDone = true
                 recoveryInput = ""
+                clearError()
                 isAttached = true
             }
-            error = nil
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    /// Asks for no other height if there was no error.
+    private func clearError() {
+        if error != nil { error = nil }
     }
 
     func stopChoosing() {
