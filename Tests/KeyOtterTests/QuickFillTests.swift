@@ -102,7 +102,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
             if let request = $0 { approvals.decide(request.id, .allow(.session)) }
         }
         let script = directory + "/worker.sh"
-        try "'\(Self.cliPath)' run --file '\(path)' -- /usr/bin/true\n:\n".write(toFile: script, atomically: true, encoding: .utf8)
+        try "'\(Self.cliPath)' run --file '\(path)' --reason test -- /usr/bin/true\n:\n".write(toFile: script, atomically: true, encoding: .utf8)
         // Holds the session open while the grant is inspected.
         let holder = try start("/bin/sh", ["-c", "/bin/sh '\(script)'; :"])()
         XCTAssertEqual(holder.stderr, "")

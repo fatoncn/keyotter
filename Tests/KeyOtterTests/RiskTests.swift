@@ -298,7 +298,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     }
 
     private func read(_ file: String, only keys: String = "ONE") throws -> Output {
-        try cli("run", "--file", file, "--only", keys, "--", "/bin/sh", "-c", #"echo "$ONE$TWO""#, in: project)
+        try cli("run", "--file", file, "--only", keys, "--reason", "测试", "--", "/bin/sh", "-c", #"echo "$ONE$TWO""#, in: project)
     }
 
     private func risk(_ arguments: String...) throws -> Output { try start(Self.cliPath, ["risk"] + arguments, directory: project)() }
@@ -437,7 +437,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     func testSimultaneousRequestsNeedOneApproval() throws {
         try startService(deciding: .allow(.host, .sevenDays))
         try createVault(personal + "/a.yaml", for: store.key(named: "default").recipient)
-        let arguments = ["run", "--file", personal + "/a.yaml", "--", "/usr/bin/printenv", "ONE"]
+        let arguments = ["run", "--file", personal + "/a.yaml", "--reason", "测试", "--", "/usr/bin/printenv", "ONE"]
         let running = try (0..<4).map { _ in try start(Self.cliPath, arguments, directory: project) }
         XCTAssertEqual(running.map { $0().stdout }, Array(repeating: "v\n", count: 4))
         XCTAssertEqual(prompts, 1)
@@ -587,7 +587,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try read("a.yaml").stdout, "v\n")
         // A shell that reads its commands from standard input is a session of its own.
         decide(.allow(.session, .sevenDays))
-        let command = "'\(Self.cliPath)' run --file b.yaml -- /usr/bin/printenv ONE\n"
+        let command = "'\(Self.cliPath)' run --file b.yaml --reason test -- /usr/bin/printenv ONE\n"
         XCTAssertEqual(try start("/bin/sh", [], input: command + command, directory: project)().stdout, "v\nv\n")
         XCTAssertEqual(prompts, 2)
         XCTAssertEqual(service.status.grants.map(\.scope), [.host, .session])

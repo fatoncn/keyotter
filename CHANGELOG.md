@@ -4,6 +4,12 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 变更
+
+- **`keyotter run` 必须写 `--reason <用途>`**：说明读取密钥的用途，显示在审批弹窗里。缺少、留空或超过 120 字符时报参数错误（退出码 2），不弹窗。已有脚本和 AI agent 规则里不带 `--reason` 的 `keyotter run` 需要补上。`set`、`rm`、`risk`、`sync` 的 `--reason` 仍然选填。
+
 ## [1.2.1] - 2026-12-29
 
 **修复应用内更新。v0.8.0 到 v1.2.0 的「立即更新并重启」都会失败，需要手动安装一次。**
