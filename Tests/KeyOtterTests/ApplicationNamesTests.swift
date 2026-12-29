@@ -12,6 +12,12 @@ final class ApplicationNamesTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(name("", "", "Example.app"), "Example")
         XCTAssertEqual(name(7, nil, "Example 2.0.APP"), "Example 2.0")
         XCTAssertNil(name(nil, nil, ".app"))
+        for blank in ["\n", "\t", "\u{3000}", "\u{0001}", " \n\u{200B}"] {
+            XCTAssertEqual(name(blank, "IDE", "ide.app"), "IDE")
+            XCTAssertEqual(name(blank, blank, "Example.app"), "Example")
+            XCTAssertNil(name(blank, blank, blank + ".app"))
+        }
+        XCTAssertEqual(name("IDE\nBeta", "IDE", "ide.app"), "IDE\\u{a}Beta")
         XCTAssertEqual(name("a\u{202E}b", nil, "x.app"), "a\\u{202e}b", "safe to display")
     }
 

@@ -47,6 +47,8 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
     nonisolated(unsafe) var onConnection: (() -> Void)?
     /// What is installed, by bundle identifier.
     let applications = Recorder<(identifier: String, url: URL)>()
+    /// The last one runs whenever an application is looked for.
+    let onLookup = Recorder<@Sendable () -> Void>()
     private var processes: [Process] = []
     var store: KeyStore { KeyStore(directory: directory) }
     var grantsPath: String { directory + "/grants.json" }
@@ -127,7 +129,10 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
                 guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
                 return chain[..<end] + [host]
             },
-            applicationNames: ApplicationNames { [applications] identifier in applications.values.last { $0.identifier == identifier }?.url }
+            applicationNames: ApplicationNames { [applications, onLookup] identifier in
+                onLookup.values.last?()
+                return applications.values.last { $0.identifier == identifier }?.url
+            }
         )
         decide(decision ?? .allow(.project, .ninetyDays))
         try service.start()
@@ -225,16 +230,51 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         }
     }
 
+    private func requirement(for identifier: String) throws -> String {
+        var (requirement, data): (SecRequirement?, CFData?)
+        let text = "anchor apple and identifier \"\(identifier)\"" as CFString
+        XCTAssertEqual(SecRequirementCreateWithString(text, [], &requirement), errSecSuccess)
+        XCTAssertEqual(SecRequirementCopyData(try XCTUnwrap(requirement), [], &data), errSecSuccess)
+        return try XCTUnwrap(data as Data?).base64EncodedString()
+    }
+
+    /// Looking for an application takes time, in which another grant may come into being.
+    func testAGrantGivenDuringALookupIsNeverShownWithoutItsProgram() throws {
+        try assertRead(windows: 1, unseals: 1)
+        let saved = try requirement(for: "com.example.ide")
+        try restart { try edit { $0["host"] = saved } }
+        // Signed by Apple, so it has an identifier.
+        host = try launch("/bin/sleep", ["60"])
+        let (started, goOn, done) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        let result = Recorder<AgentStatus>()
+        onLookup.append {
+            started.signal()
+            _ = goOn.wait(timeout: .now() + 20)
+        }
+        DispatchQueue.global().async { [service] in
+            if let status = service?.status { result.append(status) }
+            done.signal()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 20), .success)
+        onLookup.append {}
+        // Also shows that nothing is locked meanwhile.
+        try assertRead(windows: 1, unseals: 1)
+        goOn.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 20), .success)
+
+        let during = try XCTUnwrap(result.values.first).grants
+        XCTAssertEqual(during.map(\.programIdentifier), ["com.example.ide"], "as it was when it was asked for")
+        XCTAssertEqual(during.filter { $0.isDormant != true && $0.programIdentifier == nil }, [])
+        let active = service.status.grants.filter { $0.isDormant != true }
+        XCTAssertEqual(active.map(\.programIdentifier), ["com.apple.sleep"])
+    }
+
     /// Until it is used, nothing but the code requirement tells which program a saved grant belongs to.
     func testAWaitingGrantShowsTheNameOfItsApplication() throws {
         let labels: [(scope: GrantScope, label: (String) -> String)] = [(.host, { "整个 \($0)" }), (.project, { "项目 web（\($0)）" })]
         for (scope, label) in labels {
             let identifier = "com.example.ide-\(scope.rawValue)"
-            var (requirement, data): (SecRequirement?, CFData?)
-            let text = "anchor apple and identifier \"\(identifier)\"" as CFString
-            XCTAssertEqual(SecRequirementCreateWithString(text, [], &requirement), errSecSuccess)
-            XCTAssertEqual(SecRequirementCopyData(try XCTUnwrap(requirement), [], &data), errSecSuccess)
-            let host = try XCTUnwrap(data as Data?).base64EncodedString()
+            let host = try requirement(for: identifier)
             decide(.allow(scope, .ninetyDays))
             try assertRead(windows: 1, unseals: 1)
             XCTAssertNil(service.status.grants.first?.programIdentifier, "known by its build only")
