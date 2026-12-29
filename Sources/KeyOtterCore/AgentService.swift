@@ -305,7 +305,8 @@ public final class AgentService: @unchecked Sendable {
             lock.withLock { persisted = PersistedGrants(loaded) }
             return nil
         } catch {
-            try? GrantFile(store: store).delete()
+            // A file that is still there counts as not saved, so that nobody is told it is gone and every later save tries again.
+            if (try? GrantFile(store: store).delete()) == nil { lock.withLock { persisted = PersistedGrants(revision: savedRevision + 1) } }
             return error
         }
     }

@@ -786,6 +786,35 @@ final class GrantHandoverTests: PersistedGrantTestCase {
         }
     }
 
+    /// The app could neither read the file nor delete it when it started. That it knows of no grant does not mean there is none.
+    func testAFileThatCannotBeDeletedAtTheStartIsReported() throws {
+        for recovery in ["by itself", "revoke", "stop"] {
+            try approveAlways()
+            service.stop()
+            XCTAssertEqual(chmod(grantsPath, 0o400), 0)
+            freeze(true)
+            try startService()
+            XCTAssertEqual(service.status.grants, [])
+            let changed = try cli("config", "--max-grant-ttl", "90d")
+            XCTAssertEqual([changed.status == 1, changed.stdout.contains("收紧")], [true, false], changed.stderr)
+            let revoked = try cli("revoke", "--all")
+            XCTAssertEqual([revoked.status == 1, revoked.stdout.isEmpty], [true, true], revoked.stderr)
+            XCTAssertEqual(service.lockNow(), .notSaved)
+            XCTAssertEqual(savedKeys(), ["ONE"])
+
+            freeze(false)
+            XCTAssertEqual(chmod(grantsPath, 0o600), 0)
+            switch recovery {
+            case "by itself": service.refresh()
+            case "revoke": XCTAssertEqual(try cli("revoke", "--all").status, 0)
+            default: service.stop()
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), recovery)
+            try restart()
+            XCTAssertEqual(service.status.grants, [], recovery)
+        }
+    }
+
     @MainActor func testTheMenuReportsAFileThatCannotBeChanged() throws {
         let app = AppDelegate(service: service, pasteboard: NSPasteboard(name: .init("keyotter-test-\(UUID().uuidString)")))
         let shown = Recorder<String>()

@@ -146,7 +146,8 @@ struct PersistedGrants {
     /// Changes whenever the file has to.
     private(set) var revision = 0
 
-    init(_ records: [GrantRecord] = []) { self.records = records }
+    /// - Parameter revision: not 0 when the file is known to hold something else.
+    init(_ records: [GrantRecord] = [], revision: Int = 0) { (self.records, self.revision) = (records, revision) }
 
     /// Approving a variable again never shortens it. Records of other contents of the vault are useless from now on.
     mutating func add(_ added: [GrantRecord]) {
