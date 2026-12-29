@@ -66,25 +66,28 @@ final class ManualPushTests: RemovalTestCase {
         try waitForPush()
         let (saved, count) = (try settings(), try subjects().count)
         let vault = ["-v", "work", "--file", "a.yaml"]
-        for (option, arguments) in [
-            ("--reason", ["set"] + vault + ["--name", "x", "--reason", "--no-push", "ONE"]),
-            ("--scope", ["set"] + vault + ["--name", "x", "--scope", "--no-push", "ONE"]),
-            ("--risk", ["set"] + vault + ["--name", "x", "--risk", "--no-push", "ONE"]),
-            ("--name", ["set"] + vault + ["--name", "--no-push", "ONE"]),
+        // Typed, and without `+` inside the literal: older compilers give up on inferring it.
+        func onVault(_ command: String, _ rest: [String]) -> [String] { [command] + vault + rest }
+        let cases: [(String, [String])] = [
+            ("--reason", onVault("set", ["--name", "x", "--reason", "--no-push", "ONE"])),
+            ("--scope", onVault("set", ["--name", "x", "--scope", "--no-push", "ONE"])),
+            ("--risk", onVault("set", ["--name", "x", "--risk", "--no-push", "ONE"])),
+            ("--name", onVault("set", ["--name", "--no-push", "ONE"])),
             ("--file", ["set", "-v", "work", "--file", "--no-push", "--name", "x", "ONE"]),
             ("-v", ["set", "-v", "--no-push", "--file", "a.yaml", "--name", "x", "ONE"]),
             ("-p", ["set", "-v", "work", "-p", "--no-push", "-e", "dev", "--name", "x", "ONE"]),
             ("-e", ["set", "-v", "work", "-p", "web", "-e", "--no-push", "--name", "x", "ONE"]),
-            ("--reason", ["risk"] + vault + ["ONE", "asset", "--reason", "--no-push"]),
-            ("--reason", ["rm"] + vault + ["ONE", "--reason", "--no-push"]),
-            ("--reason", ["rm"] + vault + ["--reason", "--no-push", "ONE", "--all"]),
-            ("--reason", ["rm"] + vault + ["--reason", "--all", "ONE"]),
-            ("--desc", ["meta"] + vault + ["ONE", "--desc", "--no-push"]),
-            ("--name", ["meta"] + vault + ["ONE", "--name", "--clear-desc", "x"]),
+            ("--reason", onVault("risk", ["ONE", "asset", "--reason", "--no-push"])),
+            ("--reason", onVault("rm", ["ONE", "--reason", "--no-push"])),
+            ("--reason", onVault("rm", ["--reason", "--no-push", "ONE", "--all"])),
+            ("--reason", onVault("rm", ["--reason", "--all", "ONE"])),
+            ("--desc", onVault("meta", ["ONE", "--desc", "--no-push"])),
+            ("--name", onVault("meta", ["ONE", "--name", "--clear-desc", "x"])),
             ("--reason", ["sync", "-v", "work", "--reason", "--allow-delete", "x"]),
             ("-v", ["sync", "-v", "--all"]),
-            ("--reason", ["run"] + vault + ["--reason", "--pristine", "--", "/usr/bin/true"])
-        ] {
+            ("--reason", onVault("run", ["--reason", "--pristine", "--", "/usr/bin/true"]))
+        ]
+        for (option, arguments) in cases {
             let output = try start(Self.cliPath, arguments, input: "v", environment: environment)()
             XCTAssertEqual(output.status, 2, "\(arguments)")
             XCTAssertTrue(output.stderr.hasPrefix("keyotter: \(option) 缺少取值\n"), "\(arguments) \(output.stderr.prefix(100))")
