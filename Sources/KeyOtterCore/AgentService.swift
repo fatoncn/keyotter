@@ -783,7 +783,7 @@ public final class AgentService: @unchecked Sendable {
                 operation: .write, vaults: [Self.summary(of: vault, record.event.keys, levels, in: binding, risk: levels.level(after: change))], tier: vault.tier,
                 risk: levels.level(after: change), command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
                 keyName: masterKey.name, recipient: masterKey.recipient,
-                grantDuration: config.grantDuration, defaultScope: config.preselectedScope
+                grantDuration: config.grantDuration, grantLimit: config.grantLimit, defaultScope: config.preselectedScope
             )
             _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
                 try moveFromConfig(change, value, in: vault.path, levels, masterKey, secret, config)
@@ -852,7 +852,7 @@ public final class AgentService: @unchecked Sendable {
         let request = ApprovalRequest(
             operation: .remove, vaults: [Self.summary(of: vault, keys, levels, in: binding)], tier: vault.tier,
             risk: max(record.event.risk ?? .standard, .standard), removesFile: removesFile, facts: [fact],
-            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
         var change: VaultChange?
         defer { if let change { push.record(change, config, gitSync) } }
@@ -899,7 +899,7 @@ public final class AgentService: @unchecked Sendable {
             operation: .remove, vaults: [VaultSummary(path: vault.path, keys: keys, vaultName: binding.name, meta: Dictionary(uniqueKeysWithValues: meta))],
             tier: EnvironmentTier(vaultPath: vault.path), risk: .asset, removesFile: true,
             facts: ["\(DisplayText.plain(config.label(ofVault: vault.path))) 的全部设置，加密文件已不在磁盘上", "一并清除资产类标记：\(marked)。文件以后恢复时，这些标记不会回来"],
-            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
         _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             let proceed = {
@@ -931,7 +931,7 @@ public final class AgentService: @unchecked Sendable {
             let (masterKey, chain) = (try store.key(named: vault.key), try callerChain(peer))
             let request = ApprovalRequest(
                 operation: .push, vaults: [VaultSummary(path: vault.path, keys: [], vaultName: name)], tier: .general, facts: pending.facts,
-                command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+                command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
             )
             // The key itself has no part in this, so it is gone before the network comes in.
             _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { _ in [:] }

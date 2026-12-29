@@ -489,6 +489,87 @@ final class RemovalTests: RemovalTestCase {
         }
     }
 
+    /// Every approval path passes the active grant limit so the disabled fourth option matches the user's setting.
+    func testApprovalRequestsFollowNonDefaultGrantLimit() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try startService()
+        try set("a.yaml", "ONE")
+        try set("a.yaml", "TWO")
+        try set("a.yaml", "FLAG", "--risk", "config")
+        try set("b.yaml", "GONE")
+        try waitForPush()
+        try keyotter("rm", "-v", "work", "--file", "b.yaml", "--all")
+        try keyotter("set", "-v", "default", "--file", "gone.yaml", "--name", "名称-SECRET", "--risk", "asset", "SECRET")
+        XCTAssertEqual(unlink(personal + "/gone.yaml"), 0)
+
+        decide(.deny)
+        for limit in [GrantLimit.oneYear, .always] {
+            _ = try service.updateConfig {
+                $0.maxGrantDuration = limit
+                $0.defaultGrantDuration = .longTerm
+            }
+            let config = try store.loadConfig()
+            XCTAssertEqual(config.grantLimit, limit)
+
+            let beforeWrite = presented.values.count
+            try keyotter("risk", "-v", "work", "--file", "a.yaml", "FLAG", "standard", expecting: 1)
+            XCTAssertEqual(presented.values.count, beforeWrite + 1)
+            let fromConfig = try XCTUnwrap(presented.values.last)
+            XCTAssertEqual(fromConfig.operation, .write)
+            XCTAssertFalse(fromConfig.isOneTime)
+            XCTAssertEqual(fromConfig.grantLimit, limit)
+            XCTAssertEqual(fromConfig.durationOptions, [.halfHour, .oneDay, .sevenDays, config.grantLimit.duration])
+            XCTAssertEqual(fromConfig.durationOptions.last, config.grantLimit.duration)
+            XCTAssertEqual(fromConfig.grantDuration, .strictLimit)
+            XCTAssertEqual(GrantDuration.allCases.filter(fromConfig.allows), [.halfHour])
+            XCTAssertFalse(fromConfig.allows(config.grantLimit.duration))
+
+            let beforeRemove = presented.values.count
+            try keyotter("rm", "-v", "work", "--file", "a.yaml", "ONE", expecting: 1)
+            XCTAssertEqual(presented.values.count, beforeRemove + 1)
+            let removal = try XCTUnwrap(presented.values.last)
+            XCTAssertEqual(removal.operation, .remove)
+            XCTAssertTrue(removal.isOneTime)
+            XCTAssertFalse(removal.removesFile)
+            XCTAssertEqual(removal.grantLimit, limit)
+            XCTAssertEqual(removal.durationOptions, [.halfHour, .oneDay, .sevenDays, config.grantLimit.duration])
+            XCTAssertEqual(removal.durationOptions.last, config.grantLimit.duration)
+            XCTAssertEqual(GrantScope.allCases.filter(removal.allows), [.once])
+            XCTAssertEqual(GrantDuration.allCases.filter(removal.allows), [])
+            XCTAssertFalse(removal.allows(config.grantLimit.duration))
+
+            let beforeMissing = presented.values.count
+            try keyotter("rm", "-v", "default", "--file", "gone.yaml", "--all", expecting: 1)
+            XCTAssertEqual(presented.values.count, beforeMissing + 1)
+            let missing = try XCTUnwrap(presented.values.last)
+            XCTAssertEqual(missing.operation, .remove)
+            XCTAssertTrue(missing.isOneTime)
+            XCTAssertTrue(missing.removesFile)
+            XCTAssertEqual(missing.risk, .asset)
+            XCTAssertTrue(missing.facts.contains { $0.contains("加密文件已不在磁盘上") })
+            XCTAssertEqual(missing.grantLimit, limit)
+            XCTAssertEqual(missing.durationOptions, [.halfHour, .oneDay, .sevenDays, config.grantLimit.duration])
+            XCTAssertEqual(missing.durationOptions.last, config.grantLimit.duration)
+            XCTAssertEqual(GrantScope.allCases.filter(missing.allows), [.once])
+            XCTAssertEqual(GrantDuration.allCases.filter(missing.allows), [])
+            XCTAssertFalse(missing.allows(config.grantLimit.duration))
+
+            let beforePush = presented.values.count
+            try keyotter("sync", "-v", "work", "--allow-delete", expecting: 1)
+            XCTAssertEqual(presented.values.count, beforePush + 1)
+            let push = try XCTUnwrap(presented.values.last)
+            XCTAssertEqual(push.operation, .push)
+            XCTAssertTrue(push.isOneTime)
+            XCTAssertEqual(push.grantLimit, limit)
+            XCTAssertEqual(push.durationOptions, [.halfHour, .oneDay, .sevenDays, config.grantLimit.duration])
+            XCTAssertEqual(push.durationOptions.last, config.grantLimit.duration)
+            XCTAssertEqual(GrantScope.allCases.filter(push.allows), [.once])
+            XCTAssertEqual(GrantDuration.allCases.filter(push.allows), [])
+            XCTAssertFalse(push.allows(config.grantLimit.duration))
+        }
+    }
+
     @MainActor
     func testTheWindowSaysWhatGoes() {
         let request = { (operation: VaultOperation, removesFile: Bool, facts: [String]) in
