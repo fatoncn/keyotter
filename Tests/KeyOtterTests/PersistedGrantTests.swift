@@ -322,6 +322,13 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         try assertRead("TWO", windows: 1, unseals: 1)
         XCTAssertEqual(service.status.grants.map { "\($0.operation) \($0.risk)" }.sorted(), ["read asset", "write standard"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+        // Nor do they pass to another instance of the host.
+        let first = try XCTUnwrap(host)
+        quit(first)
+        host = try launch(first.path)
+        service.refresh()
+        XCTAssertEqual(service.status.grants, [])
+        try assertRead("TWO", windows: 1, unseals: 1)
         // One asset variable makes the whole request one.
         XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
