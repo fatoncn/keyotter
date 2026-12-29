@@ -101,10 +101,11 @@ public final class AgentService: @unchecked Sendable {
             hasHandedOver = true
             guard let server else { return }
             do {
-                try store.withGrantsLock {
-                    writeGrants()
-                    server.stop()
+                let error = try store.withGrantsLock {
+                    defer { server.stop() }
+                    return writeGrants().error
                 }
+                if let error { Self.logger.error("save failed: \(error.localizedDescription, privacy: .public)") }
             } catch {
                 Self.logger.error("handover failed: \(error.localizedDescription, privacy: .public)")
                 server.stop()
@@ -320,7 +321,11 @@ public final class AgentService: @unchecked Sendable {
         saveLock.withLock {
             guard lock.withLock({ persisted.revision }) != savedRevision else { return true }
             guard !hasHandedOver else { return false }
-            do { return try store.withGrantsLock(writeGrants) } catch {
+            do {
+                let (isSaved, error) = try store.withGrantsLock(writeGrants)
+                if let error { Self.logger.error("save failed: \(error.localizedDescription, privacy: .public)") }
+                return isSaved
+            } catch {
                 Self.logger.error("lock failed: \(error.localizedDescription, privacy: .public)")
                 return false
             }
@@ -328,18 +333,19 @@ public final class AgentService: @unchecked Sendable {
     }
 
     /// Call with `saveLock` and the lock file held.
-    @discardableResult
-    private func writeGrants() -> Bool {
+    /// - Returns: also what went wrong, to be logged without the lock file, even if deleting the file made up for it.
+    private func writeGrants() -> (isSaved: Bool, error: Error?) {
         let (records, revision) = lock.withLock { (persisted.records, persisted.revision) }
-        guard revision != savedRevision else { return true }
+        guard revision != savedRevision else { return (true, nil) }
         let file = GrantFile(store: store)
+        var failure: Error?
         do { try file.save(records) } catch {
-            Self.logger.error("save failed: \(error.localizedDescription, privacy: .public)")
+            failure = error
             // Asking again after a restart is better than allowing what was revoked.
-            guard (try? file.delete()) != nil else { return false }
+            guard (try? file.delete()) != nil else { return (false, error) }
         }
         savedRevision = revision
-        return true
+        return (true, failure)
     }
 
     /// Applies the limit and the bindings to every grant there is, and drops what has expired.
