@@ -17,6 +17,8 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
         let waiting = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var mode = Mode.open
         nonisolated(unsafe) var beforeOpening: () -> Void = {}
+        /// What it handed out last.
+        nonisolated(unsafe) private(set) var opened: SecretBuffer?
 
         func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
 
@@ -32,7 +34,9 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
                 throw KeyOtterError(cancelled.wait(timeout: .now() + 20) == .success ? "cancelled" : "never cancelled")
             }
             beforeOpening()
-            return try inner.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
+            let secret = try inner.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
+            opened = secret
+            return secret
         }
     }
 
@@ -207,7 +211,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             XCTAssertEqual(service.status.headline, "受保护中 · 1 条授权待恢复")
             XCTAssertTrue(try cli("status").stdout.contains("待恢复"))
             try assertRead(windows: 0, unseals: 1)
-            XCTAssertTrue(sealer.reasons.values.last?.hasPrefix("恢复「web / dev」已批准的普通读取授权（主密钥 work）") == true, sealer.reasons.values.last ?? "")
+            XCTAssertEqual(sealer.reasons.values.last, "恢复「web / dev」已批准的普通读取授权（主密钥 work）")
             XCTAssertEqual(service.status.state, .locked, "the master key does not stay")
             try assertRead(windows: 0, unseals: 0, "in memory again")
             try assertRead("TWO", windows: 0, unseals: 0, "all of the grant came back")

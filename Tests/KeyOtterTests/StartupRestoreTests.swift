@@ -170,6 +170,29 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         assertNoKeyIsLeft()
     }
 
+    /// Between Touch ID and sops, the vaults are read and the preferences applied.
+    func testALockWhileTheVaultsAreReadWipesTheKeyAtOnce() throws {
+        try service.updateConfig { $0.maxGrantDuration = .always }
+        decide(.allow(.project, .always))
+        try assertRead(windows: 1, unseals: 1)
+        try restart()
+        let isReadable = Recorder<Bool>()
+        sealer.beforeOpening = { [service = service!, sealer, store] in
+            // Applied by the first look at the vaults, which reports the change from there.
+            _ = try? store.updateConfig { $0.maxGrantDuration = .ninetyDays }
+            service.onChange = {
+                service.onChange = nil
+                isReadable.append((try? sealer.opened?.text) != nil)
+                service.lockForScreenSleep()
+                isReadable.append((try? sealer.opened?.text) != nil)
+            }
+        }
+        XCTAssertThrowsError(try service.restoreDormantGrants()) { XCTAssertEqual(($0 as? KeyOtterError)?.outcome, .locked) }
+        XCTAssertEqual(isReadable.values, [true, false], "before and right after the lock")
+        XCTAssertEqual(dormantKeys(), ["ONE"])
+        assertNoKeyIsLeft()
+    }
+
     func testForgedRecordsGoAndTheOthersComeBack() throws {
         try assertRead(windows: 1, unseals: 1)
         try assertRead("TWO", windows: 1, unseals: 1)
@@ -334,6 +357,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         let output = finish()
         wait(for: [done], timeout: 10)
         XCTAssertEqual(output.stdout, "canary-1", output.stderr)
+        XCTAssertEqual(sealer.reasons.values.last, "恢复「web / dev」及同主密钥其他已保存的普通读取授权（主密钥 work）")
         XCTAssertEqual(dormantKeys(), [])
         assertNoKeyIsLeft()
         XCTAssertEqual(try readSecond().stdout, "canary-4")

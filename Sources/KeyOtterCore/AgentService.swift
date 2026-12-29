@@ -1236,8 +1236,13 @@ public final class AgentService: @unchecked Sendable {
         try record.verify()
         let summary = ApprovalSummary(request)
         let names = request.vaults.map { summary.label(for: $0).name }.joined(separator: "、")
+        let paths = Set(vaults.map(\.path))
+        let hasOthers = lock.withLock {
+            dormantRecords(besides: policy.active, now: now(), wall: wallNow()).contains { $0.keyName == request.keyName && !paths.contains($0.vaultPath) }
+        }
+        let extent = hasOthers ? "及同主密钥其他已保存" : "已批准"
         let secret = try unseal(
-            sealed, reason: "恢复「\(DisplayText.shortened(names, to: 60))」已批准的普通读取授权（主密钥 \(request.keyName)）",
+            sealed, reason: "恢复「\(DisplayText.shortened(names, to: 60))」\(extent)的普通读取授权（主密钥 \(request.keyName)）",
             timeout: min(approvalTimeout, 60), generation: generation, isAbandoned: isAbandoned
         )
         defer { finish(with: secret) }
@@ -1406,10 +1411,17 @@ public final class AgentService: @unchecked Sendable {
             key.sealed, reason: "恢复「\(shown)」已保存的普通读取授权（主密钥 \(key.name)）", timeout: min(approvalTimeout, 60), generation: generation
         )
         defer { finish(with: secret) }
+        // Before any file is read, so that a lock wipes it at once.
+        try lock.withLock {
+            guard generation == lockGeneration else { throw Self.lockedError }
+            inFlight[ObjectIdentifier(secret)] = secret
+            unsealedKeysInGeneration.insert(key.name)
+        }
         return try restoreFiles(of: key, with: secret, generation, &failure)
     }
 
     /// Brings back whatever the unsealed master key can, compared with how everything is now: Touch ID took a while.
+    /// `secret` must be in `inFlight` already.
     /// - Parameter failure: becomes the first error of a vault that could not be decrypted, unless there was one before. Each is put on record here.
     /// - Returns: how many records came back.
     private func restoreFiles(of key: MasterKey, with secret: SecretBuffer, _ generation: Int, _ failure: inout Error?) throws -> Int {
@@ -1418,8 +1430,6 @@ public final class AgentService: @unchecked Sendable {
         let records = files.flatMap(\.records)
         let authentic = try lock.withLock { () -> Set<String> in
             guard generation == lockGeneration else { throw Self.lockedError }
-            inFlight[ObjectIdentifier(secret)] = secret
-            unsealedKeysInGeneration.insert(key.name)
             let authenticator = try GrantAuthenticator(secret, key.sealed)
             return Set(records.filter(authenticator.isAuthentic).map(\.recordID))
         }
