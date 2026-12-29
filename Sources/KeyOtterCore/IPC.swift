@@ -172,7 +172,7 @@ enum UnixSocket {
     }
 
     static func listen(_ path: String) throws -> Int32 {
-        try removeStale(path)
+        try removeStale(path, whenRunning: "KeyOtter 已在运行")
         let fd = try make()
         // The 0700 directory already keeps other users out between bind and chmod.
         guard try withAddress(path, { Darwin.bind(fd, $0, $1) }) == 0, chmod(path, 0o600) == 0, Darwin.listen(fd, 32) == 0
@@ -184,19 +184,23 @@ enum UnixSocket {
     }
 
     /// Only removes a socket that nobody answers on.
-    private static func removeStale(_ path: String) throws {
+    static func removeStale(_ path: String, whenRunning message: String) throws {
         var info = stat()
-        guard lstat(path, &info) == 0 else { return }
+        guard lstat(path, &info) == 0 else {
+            guard errno == ENOENT else { throw KeyOtterError.posix("检查遗留 socket") }
+            return
+        }
         guard info.st_mode & S_IFMT == S_IFSOCK else { throw KeyOtterError("socket 路径被其他文件占用：\(path)") }
         let (fd, error) = try attempt(path)
         if let fd {
             close(fd)
-            throw KeyOtterError("KeyOtter 已在运行")
+            throw KeyOtterError(message)
         }
-        guard error == ECONNREFUSED else {
+        // ENOENT: another process that is starting as well has just removed it.
+        guard error == ECONNREFUSED || error == ENOENT else {
             throw KeyOtterError("检查遗留 socket 失败：\(String(cString: strerror(error)))")
         }
-        guard unlink(path) == 0 else { throw KeyOtterError.posix("清理遗留 socket") }
+        guard unlink(path) == 0 || errno == ENOENT else { throw KeyOtterError.posix("清理遗留 socket") }
     }
 
     private static func withAddress(

@@ -82,7 +82,7 @@ final class VaultRepositoryTests: GitTestCase {
 
     func testCommitsNothingButWhatWasWritten() throws {
         try makeRepository(work)
-        for name in ["a.yaml", "old.yaml", ".nanokey.json"] { try write("1", to: work + "/" + name) }
+        for name in ["a.yaml", "old.yaml", ".keyotter.json"] { try write("1", to: work + "/" + name) }
         try git("add", ".")
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
         // A hook must neither run nor add anything.
@@ -330,21 +330,21 @@ final class VaultGitSyncTests: GitTestCase {
             try waitUntil("push of \(subject)", line: line) { try subjects(bare) == expected }
         }
         try keyotter("set", "-v", "work", "-p", "web", "-e", "dev", "--name", "令牌", "--reason", canary, "ONE", input: canary)
-        try check("set web/dev.yaml (ONE)", ["A .nanokey.json", "A web/dev.yaml"], #line)
+        try check("set web/dev.yaml (ONE)", ["A .keyotter.json", "A web/dev.yaml"], #line)
         try keyotter("set", "-v", "work", "-p", "web", "-e", "dev", "--name", "地址", "--risk", "config", "URL", input: "https://a.example")
-        try check("set web/dev.yaml (URL)", ["M .nanokey.json"], #line)
+        try check("set web/dev.yaml (URL)", ["M .keyotter.json"], #line)
         try keyotter("meta", "-v", "work", "-p", "web", "-e", "dev", "ONE", "--desc", "说明")
-        try check("meta web/dev.yaml (ONE)", ["M .nanokey.json"], #line)
+        try check("meta web/dev.yaml (ONE)", ["M .keyotter.json"], #line)
         try keyotter("meta", "-v", "work", "-p", "web", "-e", "dev", "ONE", "--clear-desc")
-        try check("meta web/dev.yaml (ONE)", ["M .nanokey.json"], #line)
+        try check("meta web/dev.yaml (ONE)", ["M .keyotter.json"], #line)
         try keyotter("risk", "-v", "work", "-p", "web", "-e", "dev", "asset")
-        try check("risk web/dev.yaml", ["M .nanokey.json"], #line)
+        try check("risk web/dev.yaml", ["M .keyotter.json"], #line)
         try keyotter("risk", "-v", "work", "-p", "web", "-e", "dev", "asset")
         XCTAssertEqual(try subjects(), expected, "nothing changed, nothing to commit")
         try keyotter("set", "--file", work + "/conf.yaml", "--name", "开关", "--risk", "config", "FLAG", input: "on")
-        try check("set conf.yaml (FLAG)", ["M .nanokey.json"], #line)
+        try check("set conf.yaml (FLAG)", ["M .keyotter.json"], #line)
         try keyotter("risk", "--file", work + "/conf.yaml", "FLAG", "standard")
-        try check("risk conf.yaml (FLAG)", ["M .nanokey.json", "A conf.yaml"], #line)
+        try check("risk conf.yaml (FLAG)", ["M .keyotter.json", "A conf.yaml"], #line)
         XCTAssertEqual(try git("status", "--short"), "?? notes.txt")
         for place in [work, bare] {
             XCTAssertFalse(try git("log", "--all", "--patch", "--format=%B", in: place).contains(canary))
@@ -368,12 +368,12 @@ final class VaultGitSyncTests: GitTestCase {
         try keyotter("set", "-v", "work", "-p", "web", "-e", "dev", "ONE", input: canary + "-2")
         XCTAssertEqual(try files(), ["M web/dev.yaml"])
         try keyotter("risk", "-v", "work", "-p", "web", "-e", "dev", "standard")
-        XCTAssertEqual(try files(), ["M .nanokey.json"])
+        XCTAssertEqual(try files(), ["M .keyotter.json"])
         try keyotter("set", "--file", work + "/conf.yaml", "--name", "模式", "MODE", input: "x")
-        XCTAssertEqual(try files(), ["M .nanokey.json", "M conf.yaml"])
+        XCTAssertEqual(try files(), ["M .keyotter.json", "M conf.yaml"])
         // The last variables become `config`, which takes the file away.
         for key in ["MODE", "FLAG"] { try keyotter("risk", "--file", work + "/conf.yaml", key, "config") }
-        XCTAssertEqual(try files(), ["M .nanokey.json", "D conf.yaml"])
+        XCTAssertEqual(try files(), ["M .keyotter.json", "D conf.yaml"])
         XCTAssertEqual(try subjects().prefix(2), ["keyotter: risk conf.yaml (FLAG)", "keyotter: risk conf.yaml (MODE)"])
         XCTAssertEqual(try subjects().count, count + 5)
         try waitUntil("the last push") { try subjects(bare) == subjects() && sync.state == .synced }
@@ -605,9 +605,9 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(unlink(work + "/.git/refs/heads/main.lock"), 0)
         service.retrySync(vaultName: "work")
         try waitUntil("the retry") { try sync.state == .synced && subjects(bare).count == 2 }
-        XCTAssertEqual(try files(), ["M .nanokey.json", "D a.yaml"])
+        XCTAssertEqual(try files(), ["M .keyotter.json", "D a.yaml"])
         XCTAssertEqual(try git("status", "--short"), "")
-        XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".nanokey.json")
+        XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".keyotter.json")
 
         // What another computer gets can be read.
         let clone = directory + "/clone"
@@ -619,7 +619,7 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertTrue(keys.stdout.contains("ONE"), keys.stdout)
     }
 
-    /// Ignores `*.env`, but not `.nanokey.json`, which has `ONE` of `dev.env` and `b.yaml` as `config` and is pushed.
+    /// Ignores `*.env`, but not `.keyotter.json`, which has `ONE` of `dev.env` and `b.yaml` as `config` and is pushed.
     private func setUpAnIgnoredVault() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)
@@ -643,7 +643,7 @@ final class VaultGitSyncTests: GitTestCase {
         let other = try start(Self.cliPath, ["set", "-v", "work", "--file", "other.env", "--name", "x", "TWO"], input: "v", environment: environment)()
         XCTAssertEqual(other.status, 0, other.stderr)
         XCTAssertEqual(other.stderr, "")
-        XCTAssertEqual(try files(), ["M .nanokey.json"], "goes without the ignored file")
+        XCTAssertEqual(try files(), ["M .keyotter.json"], "goes without the ignored file")
         try waitUntil("its push") { try subjects(bare).count == 4 }
 
         let before = (files: try contents(), status: try git("status", "--short"), head: try git("rev-parse", "HEAD"))
@@ -659,7 +659,7 @@ final class VaultGitSyncTests: GitTestCase {
             ] {
                 let output = try start(Self.cliPath, arguments, input: "new", environment: environment)()
                 XCTAssertEqual(output.status, 1, "\(arguments)")
-                XCTAssertTrue(output.stderr.contains(".env 和 .nanokey.json 的 Git 忽略规则不一致"), output.stderr)
+                XCTAssertTrue(output.stderr.contains(".env 和 .keyotter.json 的 Git 忽略规则不一致"), output.stderr)
                 XCTAssertTrue(output.stderr.contains("请先调整 .gitignore"), output.stderr)
                 XCTAssertEqual(try contents(), before.files, "\(arguments)")
             }
@@ -679,10 +679,10 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertNil(sync.failure, "nothing to make up for")
 
         // It also is one half when only the settings are ignored, and none when both are.
-        try git("rm", "--quiet", "--cached", ".nanokey.json")
-        try write(".nanokey.json\n", to: work + "/.gitignore")
-        XCTAssertTrue(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").stderr.contains("只有 .nanokey.json 被排除"))
-        try write(".nanokey.json\n*.yaml\n", to: work + "/.gitignore")
+        try git("rm", "--quiet", "--cached", ".keyotter.json")
+        try write(".keyotter.json\n", to: work + "/.gitignore")
+        XCTAssertTrue(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").stderr.contains("只有 .keyotter.json 被排除"))
+        try write(".keyotter.json\n*.yaml\n", to: work + "/.gitignore")
         XCTAssertEqual(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").status, 0)
     }
 
@@ -713,7 +713,7 @@ final class VaultGitSyncTests: GitTestCase {
 
         try keyotter("set", "-v", "work", "--file", "b.yaml", "--name", "x", "--risk", "config", "TWO", input: "v")
         try waitUntil("the other file") { try subjects(bare).count == 2 }
-        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary), "the remote keeps the variable")
+        XCTAssertTrue(try git("show", "main:.keyotter.json", in: bare).contains(canary), "the remote keeps the variable")
     }
 
     /// What a refused move or an ignored vault leaves behind holds up no other file, and what is pushed can be read.
@@ -724,10 +724,10 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(refused.status, 1)
         // Its name is new in the settings, the file itself is ignored.
         try keyotter("set", "-v", "work", "--file", "other.env", "--name", "x", "TWO", input: "v")
-        XCTAssertEqual(try files(), ["M .nanokey.json"])
+        XCTAssertEqual(try files(), ["M .keyotter.json"])
 
         try keyotter("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard")
-        XCTAssertEqual(try files(), ["M .nanokey.json", "A b.yaml"])
+        XCTAssertEqual(try files(), ["M .keyotter.json", "A b.yaml"])
         try keyotter("set", "-v", "work", "--file", "b.yaml", "ONE", input: "new")
         XCTAssertEqual(try files(), ["M b.yaml"])
         try waitUntil("both pushes") { try sync.state == .synced && subjects(bare).count == 6 }
@@ -739,9 +739,9 @@ final class VaultGitSyncTests: GitTestCase {
         service.retrySync(vaultName: "work")
         try keyotter("meta", "-v", "work", "--file", "b.yaml", "ONE", "--desc", "y")
         try waitUntil("the push") { try subjects(bare).count == 7 }
-        XCTAssertTrue(try git("show", "main:.nanokey.json", in: bare).contains(canary))
+        XCTAssertTrue(try git("show", "main:.keyotter.json", in: bare).contains(canary))
         try keyotter("risk", "-v", "work", "--file", "dev.env", "ONE", "standard")
-        XCTAssertEqual(try files(), ["M .nanokey.json", "A dev.env"])
+        XCTAssertEqual(try files(), ["M .keyotter.json", "A dev.env"])
         try waitUntil("the last push") { try subjects(bare) == subjects() }
 
         let clone = directory + "/clone"

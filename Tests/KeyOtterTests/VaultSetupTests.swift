@@ -104,7 +104,7 @@ final class VaultSetupTests: MultiKeyTestCase {
         try assertNothingWasAdded()
 
         try write("# 说明\n", to: personal + "/README.md")
-        try write("{}", to: personal + "/.nanokey.json")
+        try write("{}", to: personal + "/.keyotter.json")
         try write("services: {}\n", to: personal + "/compose.yaml")
         XCTAssertNoThrow(try create("personal", personal))
     }
@@ -237,7 +237,7 @@ final class VaultSetupTests: MultiKeyTestCase {
     /// Nothing but `config` variables, as on a machine that never had a key.
     func testAVaultWithoutItsKeyCanBeAttached() throws {
         for path in [personal, work] { try makeDirectory(path) }
-        try write(#"{"configs":{}}"#, to: personal + "/.nanokey.json")
+        try write(#"{"configs":{}}"#, to: personal + "/.keyotter.json")
         try store.updateConfig { $0.defaultVaultDir = self.personal }
         let secret = try SopsAdapter().generateMasterKey()
         assertThrows("「default」已绑定到") { try self.attach("default", self.work, secret) }

@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startService() throws {
-        let store = KeyStore.standard
+        let store = try KeyStore.standard
         let cliPath = try InstallLayout.cliPath()
         let cli = try CodeIdentity(binary: cliPath)
         var helperEnvironment: [String: String] = [:]

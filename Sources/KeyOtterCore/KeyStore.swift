@@ -24,11 +24,43 @@ public struct KeyStore: Sendable {
     public init(directory: String) { self.directory = directory }
 
     /// Uses the password database rather than `$HOME`, so a caller's environment cannot redirect it.
+    /// Takes over the data of NanoKey first, and is an error while that has to wait.
     public static var standard: KeyStore {
-        #if DEBUG
-        if let override = getenv("KEYOTTER_DATA_DIR") { return KeyStore(directory: String(cString: override)) }
-        #endif
-        return KeyStore(directory: userHomeDirectory() + "/Library/Application Support/NanoKey")
+        get throws {
+            #if DEBUG
+            if let override = getenv("KEYOTTER_DATA_DIR") { return KeyStore(directory: String(cString: override)) }
+            #endif
+            return try migrated(in: userHomeDirectory() + "/Library/Application Support")
+        }
+    }
+
+    /// The store in `parent`. Before v1.0.0 the app was called NanoKey, and so was its data directory. That one is renamed
+    /// as a whole: no file in it is opened or written, so the sealed master keys stay valid byte for byte.
+    static func migrated(in parent: String) throws -> KeyStore {
+        let (current, legacy) = (parent + "/KeyOtter", parent + "/NanoKey")
+        let store = KeyStore(directory: current)
+        if try isPresent(current) { return store }
+        do {
+            guard try store.exists(legacy) else { return store }
+            try UnixSocket.removeStale(
+                legacy + "/agent.sock", whenRunning: "检测到旧版 NanoKey 仍在运行，请先退出 NanoKey 后再启动 KeyOtter"
+            )
+            guard renameatx_np(AT_FDCWD, legacy, AT_FDCWD, current, UInt32(RENAME_EXCL)) == 0 else {
+                throw KeyOtterError.posix("迁移旧版数据目录")
+            }
+        } catch {
+            // The app and the CLI may both have started. Whoever comes second finds the work done.
+            guard try isPresent(current) else { throw error }
+        }
+        return store
+    }
+
+    /// Also true for a link. Anything but a clear answer is an error, or a second, empty store could be created.
+    private static func isPresent(_ path: String) throws -> Bool {
+        var info = stat()
+        if lstat(path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw KeyOtterError.posix("检查数据目录") }
+        return false
     }
 
     public func prepareDirectory() throws { try prepare(directory) }

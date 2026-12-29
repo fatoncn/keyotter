@@ -4,9 +4,9 @@ import XCTest
 @testable import KeyOtterApp
 @testable import KeyOtterCore
 
-/// Names and descriptions in `.nanokey.json`.
+/// Names and descriptions in `.keyotter.json`.
 final class KeyMetaTests: TemporaryDirectoryTestCase {
-    private var policyPath: String { directory + "/.nanokey.json" }
+    private var policyPath: String { directory + "/.keyotter.json" }
     private func load() throws -> RiskPolicy { try RiskPolicy.load(from: directory).policy }
     private func write(_ text: String) throws { try text.write(toFile: policyPath, atomically: true, encoding: .utf8) }
     private func text() throws -> String { try String(contentsOfFile: policyPath, encoding: .utf8) }
@@ -111,7 +111,7 @@ final class KeyMetaTests: TemporaryDirectoryTestCase {
 final class KeyMetaEndToEndTests: MultiKeyTestCase {
     private let presented = Recorder<ApprovalRequest>()
     private var service: AgentService!
-    private var policyPath: String { personal + "/.nanokey.json" }
+    private var policyPath: String { personal + "/.keyotter.json" }
     private var prompts: Int { presented.values.count }
     private let demo = "# 名称：旧名\n# 用途：旧用途\n# 轮换：每季度\nONE: v\n# 用途：只有用途\nTWO: w\n"
 
@@ -226,7 +226,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try set("TWO", "--name", "新名", value: "new").stderr, "")
         XCTAssertEqual(presented.values.last?.vaults.first?.meta, ["TWO": try KeyMeta(name: "新名", description: "只有用途")])
         XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "新名"), "the description is not copied")
-        XCTAssertEqual(try meta("--file", "a.yaml", "TWO").stdout, "名称：新名（.nanokey.json）\n描述：只有用途（文件注释）\n")
+        XCTAssertEqual(try meta("--file", "a.yaml", "TWO").stdout, "名称：新名（.keyotter.json）\n描述：只有用途（文件注释）\n")
 
         // Reading never depends on a name.
         try createCommentedVault("b.yaml", "BARE: v\n")
@@ -291,11 +291,11 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         }
         XCTAssertNil(policyText())
 
-        XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "乙", "--desc", "新说明").stdout, "名称：乙（.nanokey.json）\n描述：新说明（.nanokey.json）\n")
+        XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "乙", "--desc", "新说明").stdout, "名称：乙（.keyotter.json）\n描述：新说明（.keyotter.json）\n")
         XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "丙").stderr, "")
         XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "丙", description: "新说明"))
         let cleared = try meta("--file", "a.yaml", "TWO", "--clear-desc")
-        XCTAssertEqual(cleared.stdout, "名称：丙（.nanokey.json）\n描述：只有用途（文件注释）\n")
+        XCTAssertEqual(cleared.stdout, "名称：丙（.keyotter.json）\n描述：只有用途（文件注释）\n")
         XCTAssertTrue(cleared.stderr.contains("文件注释"), "says why there still is one")
         XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "丙"))
 
@@ -322,7 +322,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         assertFails(try meta("--file", directory + "/loose/a.yaml", "ONE", "--name", "x"), 1, "名称和描述只能用于已绑定")
     }
 
-    /// Outside every vault directory there is no `.nanokey.json`, but the approval window still shows the name.
+    /// Outside every vault directory there is no `.keyotter.json`, but the approval window still shows the name.
     func testVaultsElsewhereDoNotKeepTheName() throws {
         try startService()
         let path = directory + "/loose.yaml"
@@ -343,7 +343,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
             let shown = { (key: String) in try self.meta("--file", file, key).stdout }
             for level in ["asset", "standard", "config", "standard", "config"] {
                 XCTAssertEqual(try cli("risk", "--file", file, "ONE", level).status, 0, level)
-                let expected = try level == "config" || (saved("ONE", file: file)) != nil ? ".nanokey.json" : "文件注释"
+                let expected = try level == "config" || (saved("ONE", file: file)) != nil ? ".keyotter.json" : "文件注释"
                 XCTAssertEqual(try shown("ONE"), "名称：旧名（\(expected)）\n描述：旧用途（\(expected)）\n", level)
                 // sops leaves the comments of a deleted variable above the next one.
                 XCTAssertEqual(try shown("TWO"), "名称：未填写\n描述：只有用途（文件注释）\n", level)

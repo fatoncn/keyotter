@@ -29,8 +29,8 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
 名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
 已有名称的键改值时可省略 --name，旧键缺名称时用 keyotter meta 补上，不弹窗。
-危险等级分普通 standard 和资产类 asset，存在密钥库的 .nanokey.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
-配置 config 用于非密钥的值：明文存在 .nanokey.json 里并随 Git 同步，读写都不弹窗，只记调用日志。只能逐个键设置，仓库必须私有；
+危险等级分普通 standard 和资产类 asset，存在密钥库的 .keyotter.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
+配置 config 用于非密钥的值：明文存在 .keyotter.json 里并随 Git 同步，读写都不弹窗，只记调用日志。只能逐个键设置，仓库必须私有；
 凭据一律用 standard 或 asset。已加密的键改为 config 要用户确认；改回加密后，旧明文仍留在 Git 历史里。
 
 AI agent 调用规范（你组装请求，人只把关）：
@@ -196,7 +196,7 @@ struct VaultArgument {
     /// Reading may fall back to the vault directory around the working directory or the default one; writing may
     /// not, as soon as there is more than one place to write to.
     func resolve(forWriting command: String? = nil) throws -> (path: String, isProject: Bool) {
-        let store = KeyStore.standard
+        let store = try KeyStore.standard
         if let command, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination(for: command) }
         let vault = try store.selectedVault(vaultName)
         if let project { return (try store.vaultPath(project: project.name, environment: project.environment, in: vault), true) }
@@ -205,7 +205,7 @@ struct VaultArgument {
 }
 
 func client() throws -> AgentClient {
-    let store = KeyStore.standard
+    let store = try KeyStore.standard
     #if DEBUG
     if getenv("KEYOTTER_DATA_DIR") != nil { return AgentClient(socketPath: store.socketPath) { _ in true } }
     #endif
@@ -311,7 +311,7 @@ func setValue(_ options: inout Options) throws {
     try options.finish()
     let (file, isProject) = try argument.resolve(forWriting: "set")
     let directory = (file as NSString).deletingLastPathComponent
-    let store = KeyStore.standard
+    let store = try KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
     try vault.requireName(of: key, with: meta)
     if let risk, risk == .config ? vault.file?.keys.contains(key) == true : vault.configs[key] != nil {
@@ -434,7 +434,7 @@ func recorded(
     _ action: AuditAction, _ keys: [String] = [], in vault: Vault? = nil, _ risk: RiskLevel? = nil, isConfigAccess: Bool = false,
     _ body: (AuditRecord) throws -> Void
 ) throws {
-    let record = AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
+    let record = try AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
     (record.event.keys, record.event.risk) = (keys, risk)
     do {
         if let vault { record.event.vault = try KeyStore.standard.loadConfig().label(ofVault: vault.path) }
@@ -448,7 +448,7 @@ func recorded(
 
 /// Saves a level here, or through the app when that takes the master key.
 func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool = true) throws {
-    let store = KeyStore.standard
+    let store = try KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig())
     let value = change.key.flatMap { vault.configs[$0] }
     if change.level == .config, value != nil { return }
@@ -521,11 +521,11 @@ func showOrSetMeta(_ options: inout Options) throws {
     }
     let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
     let describe = { (title: String, text: String?, saved: String?) in
-        print("\(title)：" + (text.map { "\(DisplayText.plain($0))（\(saved == nil ? "文件注释" : ".nanokey.json")）" } ?? "未填写"))
+        print("\(title)：" + (text.map { "\(DisplayText.plain($0))（\(saved == nil ? "文件注释" : ".keyotter.json")）" } ?? "未填写"))
     }
     describe("名称", meta.name, saved.name)
     describe("描述", meta.description, saved.description)
-    if clearsDescription, meta.description != nil { fputs("keyotter: 已清除 .nanokey.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
+    if clearsDescription, meta.description != nil { fputs("keyotter: 已清除 .keyotter.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
@@ -572,7 +572,7 @@ func run(_ options: inout Options, command: [String]?) throws {
 
 /// The variables of a `run` while the app is not running, which takes that all of them are `config`.
 func readConfigs(_ files: [String], only: [String]?, executable: ResolvedExecutable) throws -> [String: String] {
-    let store = KeyStore.standard
+    let store = try KeyStore.standard
     let record = AuditRecord(.cli, .read, chain: ProcessInspector.chain(from: getpid()), log: store.auditLog)
     record.event.target = (executable.launchPath as NSString).lastPathComponent
     record.event.vault = files.joined(separator: ", ")
@@ -682,7 +682,7 @@ func listVaults(_ options: inout Options) throws {
     let (name, listsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
     try options.finish()
     guard name == nil || !listsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
-    let store = KeyStore.standard
+    let store = try KeyStore.standard
     let directories: [VaultBinding?] = try listsAll ? store.loadConfig().allVaults : [store.selectedVault(name)]
     var (isEmpty, failure) = (true, KeyOtterError?.none)
     for directory in directories {

@@ -192,7 +192,7 @@ final class AuditLogTests: TemporaryDirectoryTestCase {
 final class ConfigTests: MultiKeyTestCase {
     private let presented = Recorder<ApprovalRequest>()
     private var service: AgentService!
-    private var policyPath: String { personal + "/.nanokey.json" }
+    private var policyPath: String { personal + "/.keyotter.json" }
     private var project: String { directory + "/project" }
     private var prompts: Int { presented.values.count }
     private var unseals: Int { sealer.recipients.values.count }
@@ -832,7 +832,7 @@ final class ConfigTests: MultiKeyTestCase {
         try setUpBothKeys()
         for (directory, key) in [(personal, defaultKey), (work, workKey)] { try createVault(directory + "/svc/prod.yaml", for: key) }
         try startService()
-        try #"{"version": 1, "configs": {"svc/prod.yaml": {"ONE": "plain"}}}"#.write(toFile: work + "/.nanokey.json", atomically: true, encoding: .utf8)
+        try #"{"version": 1, "configs": {"svc/prod.yaml": {"ONE": "plain"}}}"#.write(toFile: work + "/.keyotter.json", atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try service.quickFillIndex()) {
             XCTAssertTrue($0.localizedDescription.hasSuffix("：" + self.work + "/svc/prod.yaml"), $0.localizedDescription)
         }

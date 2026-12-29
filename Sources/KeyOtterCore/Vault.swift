@@ -10,7 +10,7 @@ public struct Vault: Sendable {
     public var configs: [String: String] { levels.configs }
     public var keys: [String] { (file?.keys ?? []) + configs.keys.sorted() }
 
-    /// What to call a variable, from `.nanokey.json` or the comments in the file.
+    /// What to call a variable, from `.keyotter.json` or the comments in the file.
     public func meta(of key: String) -> KeyMeta { levels.meta(of: key, in: file) }
 
     /// Every variable that is written needs a name, given now or earlier.

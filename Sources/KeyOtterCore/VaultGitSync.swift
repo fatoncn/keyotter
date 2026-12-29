@@ -9,7 +9,7 @@ public struct VaultChange: Codable, Equatable, Sendable {
     public let vault: String
     public let key: String?
     let touchesFile: Bool
-    /// `.nanokey.json`, which holds levels, names and `config` values.
+    /// `.keyotter.json`, which holds levels, names and `config` values.
     let touchesSettings: Bool
 
     public init(_ action: Action, vault: String, key: String?, touchesFile: Bool, touchesSettings: Bool) {
@@ -283,7 +283,7 @@ public struct VaultRepository: Sendable {
         try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 && isListed(path, ["ls-tree", "--name-only", "HEAD"])
     }
 
-    /// Moving a variable between `.nanokey.json` and its vault changes both files. If git passed over one of them, everyone
+    /// Moving a variable between `.keyotter.json` and its vault changes both files. If git passed over one of them, everyone
     /// who pulls would lose the variable or get it twice. Call this before anything is written.
     public static func requireMovable(
         _ vault: String, _ config: KeyOtterConfig, environment: [String: String] = ProcessInfo.processInfo.environment

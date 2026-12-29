@@ -97,7 +97,7 @@ final class DefaultVaultTests: MultiKeyTestCase {
         }
 
         // Writing still has to say where, whatever is preferred and wherever it runs.
-        let files = [work, personal].flatMap { [$0 + "/web/dev.yaml", $0 + "/.nanokey.json"] }
+        let files = [work, personal].flatMap { [$0 + "/web/dev.yaml", $0 + "/.keyotter.json"] }
         let contents = { try files.map { try Data(contentsOf: URL(fileURLWithPath: $0)) } }
         let before = try contents()
         for place in [outside, work, personal] {

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// How carefully a variable is guarded, lowest first. `config` is not a secret at all: such a variable is stored in
-/// plain text in `.nanokey.json`, and nobody is asked before it is read or written, only the log. Grants for `asset` variables are short, never reach a whole
+/// plain text in `.keyotter.json`, and nobody is asked before it is read or written, only the log. Grants for `asset` variables are short, never reach a whole
 /// host and end when the screen locks; approved `standard` reads outlive a lock.
 public enum RiskLevel: String, Codable, Comparable, CaseIterable, Sendable {
     case config, standard, asset
@@ -37,10 +37,12 @@ public struct RiskChange: Codable, Equatable, Sendable {
     }
 }
 
-/// `.nanokey.json` at the top of a vault directory: the levels that differ from the default, the variables of level
+/// `.keyotter.json` at the top of a vault directory: the levels that differ from the default, the variables of level
 /// `config` with their values, and what people call each variable. Holds no secrets and is meant to be committed with the vaults.
 struct RiskPolicy: Codable, Equatable, Sendable {
-    static let fileName = ".nanokey.json"
+    static let fileName = ".keyotter.json"
+    /// Its name before v1.0.0, when the app was called NanoKey. Never read, only looked for.
+    private static let legacyFileName = ".nanokey.json"
     static let maximumSize = 1 << 20
     private static let version = 1
 
@@ -124,11 +126,16 @@ struct RiskPolicy: Codable, Equatable, Sendable {
 
     // MARK: File
 
-    /// Only a missing file means "no settings". Anything unreadable is an error, because treating it as empty would
+    /// Only a missing file means "no settings", and only if there is none by the earlier name either. Anything unreadable is an error, because treating it as empty would
     /// silently lower every variable marked `asset`.
     static func load(from directory: String) throws -> (policy: RiskPolicy, file: RegularFile?) {
         let path = directory + "/" + fileName
-        guard let file = try RegularFile(path: path, maximumSize: maximumSize) else { return (RiskPolicy(), nil) }
+        guard let file = try RegularFile(path: path, maximumSize: maximumSize) else {
+            guard !exists(directory + "/" + legacyFileName) else {
+                throw KeyOtterError("检测到旧版策略文件 \(legacyFileName)，请先在密钥库中执行 git mv \(legacyFileName) \(fileName)（不在 Git 里时用 mv）：\(DisplayText.plain(directory))")
+            }
+            return (RiskPolicy(), nil)
+        }
         guard file.owner == geteuid(), file.mode & 0o022 == 0 else {
             throw KeyOtterError("危险等级设置必须归当前用户所有，且其他人不能写入（可执行 chmod go-w）：\(DisplayText.plain(path))")
         }
@@ -247,12 +254,12 @@ public struct FileRisk: Sendable {
     /// The values of the variables of level `config`.
     public var configs: [String: String] { policy.configs[path] ?? [:] }
 
-    /// What to call a variable. Each field comes from `.nanokey.json`, or else from the comments of the vault.
+    /// What to call a variable. Each field comes from `.keyotter.json`, or else from the comments of the vault.
     public func meta(of key: String, in file: VaultFile?) -> KeyMeta {
         (policy.meta[path]?[key] ?? KeyMeta()).filled(from: file?.comments[key])
     }
 
-    /// The part of `meta(of:in:)` that `.nanokey.json` holds.
+    /// The part of `meta(of:in:)` that `.keyotter.json` holds.
     public func savedMeta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
 
     /// The level that `change` leads to.

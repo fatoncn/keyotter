@@ -136,7 +136,7 @@ public struct ApprovalSummary {
 
     /// Shown in red below the choices.
     public var warning: String? {
-        if request.storesPlainText { return "改为配置后，值以明文存进 .nanokey.json 并随 Git 同步，之后读写都不再确认，请核对后再放行。" }
+        if request.storesPlainText { return "改为配置后，值以明文存进 .keyotter.json 并随 Git 同步，之后读写都不再确认，请核对后再放行。" }
         if request.lowersRisk { return "降为普通后，免弹授权最长 7 天，锁屏也不清空，请核对后再放行。" }
         return request.risk == .asset ? "这是资产类密钥，锁屏即清空授权，请核对命令后再放行。" : nil
     }

@@ -5,7 +5,7 @@ import XCTest
 
 final class RiskPolicyTests: TemporaryDirectoryTestCase {
     private var vaults: String { directory + "/vaults" }
-    private var policyPath: String { vaults + "/.nanokey.json" }
+    private var policyPath: String { vaults + "/.keyotter.json" }
     private var config: KeyOtterConfig {
         var config = KeyOtterConfig()
         config.defaultVaultDir = vaults
@@ -114,7 +114,7 @@ final class RiskPolicyTests: TemporaryDirectoryTestCase {
         }
         XCTAssertEqual(try mode(), 0o600)
         XCTAssertEqual(try String(contentsOfFile: policyPath, encoding: .utf8), "{\n  \"version\" : 1\n}\n")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vaults), [".nanokey.json"], "no lock or temporary files")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vaults), [".keyotter.json"], "no lock or temporary files")
         unlink(policyPath)
         try RiskPolicy.update(in: vaults) { $0.apply(RiskChange(key: nil, level: nil), to: "x/a.yaml") }
         XCTAssertNotEqual(access(policyPath, F_OK), 0, "nothing to save")
@@ -242,7 +242,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     private var service: AgentService!
     private nonisolated(unsafe) var offset: TimeInterval = 0
     private var project: String { directory + "/project" }
-    private var policy: String { personal + "/.nanokey.json" }
+    private var policy: String { personal + "/.keyotter.json" }
 
     private func startService(deciding decision: ApprovalDecision, sopsPath: String? = nil) throws {
         try addKey("default", vaultDirectory: personal)
