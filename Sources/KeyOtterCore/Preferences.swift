@@ -199,6 +199,8 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
     public var defaultScope: GrantScope?
     /// Use `usesQuickFillHotKey` to read it.
     public var quickFillHotKeyEnabled: Bool?
+    /// Use `restoresGrantsOnLaunch` to read it.
+    public var restoreGrantsOnLaunch: Bool?
 
     public init() {}
 
@@ -215,9 +217,13 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
         maxGrantDuration = try? values.decode(GrantLimit.self, forKey: .maxGrantDuration)
         defaultScope = try? values.decode(GrantScope.self, forKey: .defaultScope)
         quickFillHotKeyEnabled = try? values.decode(Bool.self, forKey: .quickFillHotKeyEnabled)
+        restoreGrantsOnLaunch = try? values.decode(Bool.self, forKey: .restoreGrantsOnLaunch)
     }
 
     public var usesQuickFillHotKey: Bool { quickFillHotKeyEnabled ?? true }
+
+    /// Whether the app asks for Touch ID right after it starts, instead of when a saved grant is first used.
+    public var restoresGrantsOnLaunch: Bool { restoreGrantsOnLaunch ?? true }
 
     /// The chosen preference; `longTerm` resolves dynamically to `grantLimit.duration`.
     public var defaultGrantDuration: DefaultGrantDuration {

@@ -144,18 +144,26 @@ public final class AgentService: @unchecked Sendable {
     /// in the file has been checked yet. Call with `lock` held.
     private func dormantGrants(besides active: [SessionGrant], now: TimeInterval) -> [AgentStatus.Grant] {
         let wall = wallNow()
-        let inMemory = Dictionary(active.map { ($0.id, $0.allowedKeys) }) { $0.union($1) }
-        let dormant = persisted.records.filter { $0.remaining(now: now, wall: wall) > 0 && inMemory[$0.grantID]?.contains($0.key) != true }
-        return Dictionary(grouping: dormant, by: \.grantID).sorted { $0.key < $1.key }.map { id, records in
+        return Dictionary(grouping: dormantRecords(besides: active, now: now, wall: wall), by: \.grantID).sorted { $0.key < $1.key }.map { id, records in
             let (first, left) = (records[0], Set(records.map { $0.remaining(now: now, wall: wall).rounded() }))
-            let program = HostSignature.name(of: first.host)
             return AgentStatus.Grant(
-                id: id, scope: first.scope,
-                label: first.directory.map { "项目 \(DisplayText.plain(($0 as NSString).lastPathComponent))（\(program)）" } ?? "整个 \(program)",
+                id: id, scope: first.scope, label: Self.label(of: first),
                 ownerPID: 0, keyName: first.keyName, vaultName: first.vaultName, vaultPath: first.vaultPath, operation: .read, keys: records.map(\.key).sorted(),
                 secondsLeft: Self.wholeSeconds(left.max() ?? 0), hasMixedExpiries: left.count > 1, isUnlimited: left.contains(.infinity) ? true : nil, isDormant: true
             )
         }
+    }
+
+    /// The saved variables that are still approved but not in memory. Call with `lock` held.
+    private func dormantRecords(besides active: [SessionGrant], now: TimeInterval, wall: TimeInterval) -> [GrantRecord] {
+        let inMemory = Dictionary(active.map { ($0.id, $0.allowedKeys) }) { $0.union($1) }
+        return persisted.records.filter { $0.remaining(now: now, wall: wall) > 0 && inMemory[$0.grantID]?.contains($0.key) != true }
+    }
+
+    /// For a grant whose program is not at hand.
+    private static func label(of record: GrantRecord) -> String {
+        let program = HostSignature.name(of: record.host)
+        return record.directory.map { "项目 \(DisplayText.plain(($0 as NSString).lastPathComponent))（\(program)）" } ?? "整个 \(program)"
     }
 
     /// 0 for a grant without an end, which no integer can express.
@@ -1242,7 +1250,7 @@ public final class AgentService: @unchecked Sendable {
         if !forged.isEmpty {
             let isNeeded = !forgedIDs.isDisjoint(with: found.needed)
             if isNeeded { finish(with: secret) }
-            discard(forged, request)
+            discard(forged, AuditRecord(.agent, .integrity, chain: request.chain, log: store.auditLog))
             if isNeeded {
                 record.event.auth = .none
                 return nil
@@ -1289,16 +1297,162 @@ public final class AgentService: @unchecked Sendable {
     }
 
     /// Forgets records whose signature is wrong, and says so in the call log.
-    private func discard(_ forged: [GrantRecord], _ request: ApprovalRequest) {
+    private func discard(_ forged: [GrantRecord], _ record: AuditRecord) {
         let ids = Set(forged.map(\.recordID))
         lock.withLock { _ = persisted.remove { ids.contains($0.recordID) } }
         saveGrants()
-        let record = AuditRecord(.agent, .integrity, chain: request.chain, log: store.auditLog)
         let config = config
         record.event.vault = Set(forged.map { config.label(ofVault: $0.vaultPath) }).sorted().joined(separator: ", ")
         record.event.keys = forged.map(\.key)
         record.fail(KeyOtterError("grants.json 里的授权与批准时不一致，已作废 \(forged.count) 条，需要重新批准"))
         onChange?()
+    }
+
+    // MARK: Restoring saved grants without a request
+
+    private typealias DormantFile = (file: VaultFile, records: [GrantRecord])
+
+    /// Brings back every saved grant that is not in memory, with one Touch ID for each master key that has any. Blocks until that is
+    /// done, and takes its turn in the queue: a request that arrives meanwhile waits and then finds the grants in memory.
+    /// Nobody gets a value here. Who may use a grant is checked for every request, as for any other grant.
+    ///
+    /// Throws when the user refuses, does not answer or locks KeyOtter, and asks for no further master key then. What has not been
+    /// restored stays saved for the first read. A vault that cannot be decrypted does not hold up the others; its error comes at the end.
+    /// - Returns: how many variables came back, which is the number of records in `grants.json`, not of grants. 0 without asking
+    ///   when there was nothing to restore.
+    @discardableResult
+    public func restoreDormantGrants() throws -> Int {
+        let generation = lock.withLock { lockGeneration }
+        let attempt = appRecord(.read)
+        attempt.event.auth = .restored
+        do {
+            return try approvals.performTask(timeout: approvalTimeout) { try restoreDormantGrants(generation, attempt) }
+        } catch {
+            attempt.fail(error)
+            throw error
+        }
+    }
+
+    private func restoreDormantGrants(_ generation: Int, _ attempt: AuditRecord) throws -> Int {
+        revalidateGrants()
+        let bound = try store.loadConfig().allVaults.map(\.key)
+        let keys = try store.loadKeys(skippingUnreadable: true).sorted {
+            (bound.firstIndex(of: $0.name) ?? bound.count, $0.name) < (bound.firstIndex(of: $1.name) ?? bound.count, $1.name)
+        }
+        var (count, isLogVerified) = (0, false)
+        var failure: Error?
+        for key in keys {
+            let files = try dormantFiles(of: key)
+            guard !files.isEmpty else { continue }
+            // Spares the user a Touch ID for something that could not be put on record.
+            if !isLogVerified { try attempt.verify() }
+            isLogVerified = true
+            let (restored, error) = try restore(files, with: key, generation)
+            count += restored
+            failure = failure ?? error
+        }
+        if let failure { throw failure }
+        return count
+    }
+
+    /// What this master key could bring back now, by vault. Everything is compared with how it is now, except for the signatures.
+    /// A vault that cannot be read may be on a volume that is not mounted yet, so its records stay.
+    private func dormantFiles(of key: MasterKey) throws -> [DormantFile] {
+        let config = try store.loadConfig()
+        applyPreferences(config)
+        let seal = key.sealed.digest
+        let records = lock.withLock {
+            let (now, wall) = (now(), wallNow())
+            // A clock from before the approval proves nothing.
+            return dormantRecords(besides: policy.active, now: now, wall: wall).filter {
+                $0.keyName == key.name && $0.recipient == key.recipient && $0.seal == seal && TimeInterval($0.issued) <= wall
+            }
+        }
+        var files: [DormantFile] = []
+        for (path, records) in Dictionary(grouping: records, by: \.vaultPath).sorted(by: { $0.key < $1.key }) {
+            guard let file = try? VaultFile(path: path), file.path == path else { continue }
+            guard let levels = try? FileRisk(file, config: config) else { continue }
+            let isChanged = lock.withLock { removeOutdated(path, file.digest, level: levels.level) }
+            saveGrants()
+            if isChanged { onChange?() }
+            guard (try? store.key(toOpen: file, config: config).key) == key else { continue }
+            let usable = records.filter { $0.vaultDigest == file.digest && levels.level(of: $0.key) <= .standard }
+            if !usable.isEmpty { files.append((file, usable)) }
+        }
+        return files
+    }
+
+    /// - Returns: how many records came back, and the first error of a vault that could not be decrypted.
+    private func restore(_ files: [DormantFile], with key: MasterKey, _ generation: Int) throws -> (count: Int, failure: Error?) {
+        let bindings = config.allVaults
+        var names: [String] = []
+        for name in files.map({ ApprovalSummary.label(forVault: $0.file.path, in: bindings).name }) where !names.contains(name) { names.append(name) }
+        let shown = DisplayText.shortened(names.joined(separator: "、"), to: 60)
+        let secret = try unseal(
+            key.sealed, reason: "恢复「\(shown)」已保存的普通读取授权（主密钥 \(key.name)）", timeout: min(approvalTimeout, 60), generation: generation
+        )
+        defer { finish(with: secret) }
+        // Before anything else: so far the file could say whatever it liked.
+        let records = files.flatMap(\.records)
+        let authentic = try lock.withLock { () -> Set<String> in
+            guard generation == lockGeneration else { throw Self.lockedError }
+            inFlight[ObjectIdentifier(secret)] = secret
+            let authenticator = try GrantAuthenticator(secret, key.sealed)
+            return Set(records.filter(authenticator.isAuthentic).map(\.recordID))
+        }
+        let forged = records.filter { !authentic.contains($0.recordID) }
+        if !forged.isEmpty { discard(forged, appRecord(.integrity)) }
+
+        var count = 0
+        var failure: Error?
+        defer { if count > 0 { onChange?() } }
+        // Touch ID took a while, so all of it is looked at again.
+        for (file, records) in try dormantFiles(of: key) {
+            let verified = records.filter { authentic.contains($0.recordID) }
+            guard !verified.isEmpty else { continue }
+            let wanted = Set(verified.map(\.key))
+            let values: [String: String]
+            do {
+                values = try sops.decrypt(file, secret: secret, broker: broker).filter { wanted.contains($0.key) }
+                guard !values.values.contains(where: { $0.contains("\0") }) else { throw VaultSelection.unusable }
+            } catch {
+                guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
+                failure = failure ?? error
+                continue
+            }
+            count += try activate(verified, values, generation)
+        }
+        return (count, failure)
+    }
+
+    /// Puts decrypted variables of one vault in memory, once that is on record.
+    /// - Returns: how many. Those that were revoked or ran out in the meantime are left out.
+    private func activate(_ verified: [GrantRecord], _ values: [String: String], _ generation: Int) throws -> Int {
+        // Decrypting took time, in which the limit may have been lowered or a grant revoked.
+        let config = try store.loadConfig()
+        applyPreferences(config)
+        let ids = Set(verified.map(\.recordID))
+        let current = lock.withLock { persisted.records.filter { ids.contains($0.recordID) && values[$0.key] != nil } }
+        guard let first = current.first else { return 0 }
+        let needed = Set(current.map(\.recordID))
+        let record = appRecord(.read)
+        (record.event.auth, record.event.risk) = (.restored, .standard)
+        record.event.vault = config.label(ofVault: first.vaultPath)
+        record.event.keys = Set(current.map(\.key)).sorted()
+        try record.require { try withValid(needed, generation) { _, _, _ in } }
+        try withValid(needed, generation) { valid, now, wall in
+            for record in valid where needed.contains(record.recordID) {
+                guard let value = values[record.key] else { continue }
+                // No process has this identity. The host's signature decides who may use the grant.
+                policy.add(
+                    record.target(owner: ProcessIdentity(pid: 0, startSec: 0, startUsec: 0)), label: Self.label(of: record), keyName: record.keyName,
+                    vaultName: record.vaultName, vaultPath: record.vaultPath, operation: .read, keys: [record.key],
+                    lifetime: record.remaining(now: now, wall: wall), vaultDigest: record.vaultDigest, values: [record.key: SecretBuffer(text: value)],
+                    requirement: record.host, age: now - record.approvedAt, id: record.grantID
+                )
+            }
+        }
+        return needed.count
     }
 
     /// The code requirement by which later instances of the host may use this grant, or nil for one that stays in memory and

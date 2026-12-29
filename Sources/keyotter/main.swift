@@ -8,7 +8,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter status
   keyotter init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
   keyotter recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|24h|7d|max>] [--max-grant-ttl <90d|365d|always>] [--default-scope <once|session|project|host>]
+  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|24h|7d|max>] [--max-grant-ttl <90d|365d|always>] [--default-scope <once|session|project|host>] [--restore-on-launch <on|off>]
   keyotter config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   keyotter list [-v <密钥库> | --all]
   keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
@@ -50,7 +50,7 @@ AI agent 调用规范（你组装请求，人只把关）：
      session  只限本会话
      project  同一应用里，在同一项目目录下的会话；当前目录不能当作项目时，自动收窄为 session
      host     整个应用的所有会话；不要主动要求，除非用户明说
-   默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长为用户设的上限（出厂 90 天），锁屏后仍有效；project 和 host 的授权在重启后也有效，首次读取由用户用一次 Touch ID 恢复，不弹窗。
+   默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长为用户设的上限（出厂 90 天），锁屏后仍有效；project 和 host 的授权在重启后也有效，KeyOtter 启动时请用户用 Touch ID 恢复；没有恢复的，首次读取由用户用一次 Touch ID 恢复，不弹窗。
    资产类总是预选 once，不能选 host，最长 30 分钟，锁屏即失效；写入同样最长 30 分钟、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密。
@@ -766,6 +766,10 @@ func configure(_ options: inout Options) throws {
         }
         return scope
     }
+    let restores = try options.value("--restore-on-launch").map { name in
+        guard let isOn = ["on": true, "off": false][name] else { throw UsageError(message: "--restore-on-launch 只能是 on 或 off") }
+        return isOn
+    }
     let preferred = try options.value("--default-vault")
     let (bound, key, unbound) = (
         try options.value("--bind-vault"), try options.value("--key"), try options.value("--unbind-vault")
@@ -776,7 +780,7 @@ func configure(_ options: inout Options) throws {
     }
     guard key == nil || bound != nil else { throw UsageError(message: "--key 只能与 --bind-vault 一起使用") }
     guard directory == nil || bound != nil else { throw UsageError(message: "--vault-dir 需要与 --bind-vault <名称> 一起使用") }
-    guard bound != nil || duration != nil || limit != nil || scope != nil || unbound != nil || preferred != nil else {
+    guard bound != nil || duration != nil || limit != nil || scope != nil || unbound != nil || preferred != nil || restores != nil else {
         throw UsageError(message: "config 至少需要一个设置项")
     }
     let saved = try KeyStore.standard.updateConfig {
@@ -788,6 +792,7 @@ func configure(_ options: inout Options) throws {
         if let duration { $0.defaultGrantDuration = duration }
         if let limit { $0.maxGrantDuration = limit }
         if let scope { $0.defaultScope = scope }
+        if let restores { $0.restoreGrantsOnLaunch = restores }
     }
     var failure: Error?
     if limit != nil || unbound != nil {
@@ -802,6 +807,9 @@ func configure(_ options: inout Options) throws {
     if limit != nil, failure == nil { print("最长授权上限：\(saved.grantLimit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧") }
     if scope != nil {
         print("默认预选范围：\(saved.preselectedScope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用")
+    }
+    if let restores {
+        print("启动时自动恢复已保存授权：" + (restores ? "开启，KeyOtter 下次启动时请你用 Touch ID 恢复" : "关闭，首次读取时再用 Touch ID 恢复，也可以在菜单里手动恢复"))
     }
     if let failure { throw KeyOtterError("设置已保存，但没有确认应用到已有授权：\(failure.localizedDescription)") }
 }
@@ -819,6 +827,7 @@ func showStatus() throws {
     print("默认预选时长：\(config.grantDurationTitle)\(config.defaultGrantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
     print("最长授权上限：\(config.grantLimit.title)\(config.grantLimit == .standard ? "（默认）" : "")")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == KeyOtterConfig.standardScope ? "（默认）" : "")")
+    print("启动自动恢复：\(config.restoresGrantsOnLaunch ? "开启（默认）" : "关闭")")
     for grant in status.grants {
         let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
         print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)")

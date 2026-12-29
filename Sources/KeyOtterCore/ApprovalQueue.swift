@@ -150,21 +150,11 @@ public final class ApprovalQueue: @unchecked Sendable {
         let entry = Entry(id: request.id)
         var presented = false
 
-        condition.lock()
-        guard entries.count < Self.capacity else {
-            condition.unlock()
-            throw KeyOtterError("等待确认的请求过多，请稍后再试")
-        }
-        entries.append(entry)
-        condition.unlock()
-
+        try enqueue(entry)
         defer {
             // Dismiss before leaving the queue, so the next request cannot be presented first.
             if presented { onPresent?(nil) }
-            condition.lock()
-            entries.removeAll { $0 === entry }
-            condition.broadcast()
-            condition.unlock()
+            leave(entry)
         }
 
         while true {
@@ -172,9 +162,9 @@ public final class ApprovalQueue: @unchecked Sendable {
             let (isHead, decision, cancelled) = (entries.first === entry, entry.decision, entry.cancelled)
             condition.unlock()
 
-            if cancelled { throw KeyOtterError("请求已取消：KeyOtter 被锁定", outcome: .locked) }
+            if cancelled { throw Self.cancelledError }
             let remaining = deadline - now()
-            if remaining <= 0 { throw KeyOtterError("等待确认超时，已自动拒绝", outcome: .timeout) }
+            if remaining <= 0 { throw Self.timeoutError }
             if isAbandoned() { throw KeyOtterError("调用方已退出", outcome: .cancelled) }
             if isHead {
                 switch decision {
@@ -195,6 +185,43 @@ public final class ApprovalQueue: @unchecked Sendable {
             if !isReady { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, deadline - now()))) }
             condition.unlock()
         }
+    }
+
+    /// Runs `work` when its turn comes, without presenting anything: nothing else in the queue asks for Touch ID in the
+    /// meantime, and what comes after it can use its result.
+    /// - Parameter timeout: how long to wait for the turn. `work` takes as long as it takes.
+    func performTask<T>(timeout: TimeInterval, _ work: () throws -> T) throws -> T {
+        let deadline = now() + timeout
+        let entry = Entry(id: UUID())
+        try enqueue(entry)
+        defer { leave(entry) }
+        while true {
+            condition.lock()
+            let (isHead, cancelled) = (entries.first === entry, entry.cancelled)
+            let remaining = deadline - now()
+            if !isHead, !cancelled, remaining > 0 { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, remaining))) }
+            condition.unlock()
+            if cancelled { throw Self.cancelledError }
+            if remaining <= 0 { throw Self.timeoutError }
+            if isHead { return try work() }
+        }
+    }
+
+    private static let cancelledError = KeyOtterError("请求已取消：KeyOtter 被锁定", outcome: .locked)
+    private static let timeoutError = KeyOtterError("等待确认超时，已自动拒绝", outcome: .timeout)
+
+    private func enqueue(_ entry: Entry) throws {
+        condition.lock()
+        defer { condition.unlock() }
+        guard entries.count < Self.capacity else { throw KeyOtterError("等待确认的请求过多，请稍后再试") }
+        entries.append(entry)
+    }
+
+    private func leave(_ entry: Entry) {
+        condition.lock()
+        entries.removeAll { $0 === entry }
+        condition.broadcast()
+        condition.unlock()
     }
 
     /// Only the first decision for the request at the head counts.

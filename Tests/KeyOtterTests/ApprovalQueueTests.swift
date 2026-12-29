@@ -174,4 +174,54 @@ final class ApprovalQueueTests: XCTestCase {
             request(), timeout: 5, isAbandoned: { true }, shortcut: { nil }, authorize: { _, _, _ in }
         ))
     }
+
+    func testATaskTakesItsTurnAndPresentsNothing() throws {
+        let queue = ApprovalQueue()
+        let events = Recorder<String>()
+        let (started, finish) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        queue.onPresent = { events.append($0 == nil ? "dismissed" : "presented") }
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            try? queue.performTask(timeout: 5) {
+                started.signal()
+                finish.wait()
+                events.append("task")
+            }
+        }
+        started.wait()
+        XCTAssertFalse(queue.isEmpty)
+        let request = request()
+        DispatchQueue.global().async(group: group) {
+            _ = try? queue.perform(request, timeout: 5, isAbandoned: { false }, shortcut: { events.append("shortcut"); return "" }, authorize: { _, _, _ in "" })
+        }
+        while queue.count < 2 { usleep(10_000) }
+        XCTAssertThrowsError(try queue.performTask(timeout: 0.2) { XCTFail("not its turn") }) { XCTAssertEqual(($0 as? KeyOtterError)?.outcome, .timeout) }
+        finish.signal()
+        group.wait()
+        XCTAssertEqual(events.values, ["task", "shortcut"])
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertThrowsError(try queue.performTask(timeout: 5) { throw KeyOtterError("x") })
+        XCTAssertTrue(queue.isEmpty, "also after an error")
+    }
+
+    func testALockCancelsAWaitingTask() {
+        let queue = ApprovalQueue()
+        let (started, finish) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) {
+            try? queue.performTask(timeout: 5) {
+                started.signal()
+                finish.wait()
+            }
+        }
+        started.wait()
+        DispatchQueue.global().async(group: group) {
+            do { try queue.performTask(timeout: 5) { XCTFail("cancelled") } } catch { XCTAssertEqual((error as? KeyOtterError)?.outcome, .locked) }
+        }
+        while queue.count < 2 { usleep(10_000) }
+        queue.cancelAll()
+        while queue.count > 1 { usleep(10_000) }
+        finish.signal()
+        group.wait()
+    }
 }

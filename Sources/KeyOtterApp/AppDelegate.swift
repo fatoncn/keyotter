@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let pasteboard: NSPasteboard
     private let hotKey: HotKeyManager
     private var terminationSignal: TerminationSignalHandler?
+    /// Only used on the main thread, so that a second click does not queue a second Touch ID.
+    private(set) var isRestoringGrants = false
     lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
     lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
     lazy var quickFill = QuickFillController(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
@@ -63,6 +65,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         updateReminder.start()
+        restoreGrantsOnLaunch()
+    }
+
+    /// Whoever is not there or does not want to is asked again when a saved grant is first used, so nothing is said about it.
+    func restoreGrantsOnLaunch() {
+        if service.config.restoresGrantsOnLaunch { restoreGrants(reportsFailure: false) }
+    }
+
+    private func restoreGrants(reportsFailure: Bool) {
+        guard !isRestoringGrants else { return }
+        isRestoringGrants = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, service = service!] in
+            var failure: String?
+            do { try service.restoreDormantGrants() } catch where Self.isWorthTelling(error) { failure = error.localizedDescription } catch {}
+            DispatchQueue.main.async { [failure] in
+                self?.isRestoringGrants = false
+                if reportsFailure, let failure { self?.showError("无法恢复已保存授权", failure) }
+            }
+        }
+    }
+
+    /// Not when the user, the screen lock or the time limit ended it.
+    nonisolated static func isWorthTelling(_ error: Error) -> Bool {
+        let outcome = (error as? KeyOtterError)?.outcome
+        return !isAuthenticationCancelled(error) && ![.cancelled, .denied, .timeout, .locked].contains(outcome)
     }
 
     /// Whether an approval request, quick fill, a setup window, the call log or another dialog is waiting for the user.
@@ -186,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for grant in remainingGrants { addGrant(grant, in: vaults, to: more) }
             more.addItem(.separator())
         }
+        if grants.contains(where: { $0.isDormant == true }) { add("立即恢复已保存授权", #selector(restoreSavedGrants), to: more) }
         add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: more)
     }
 
@@ -299,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         add("启用全局快捷键（⌥⌘K）", #selector(toggleHotKey), to: menu).state = config.usesQuickFillHotKey ? .on : .off
+        add("启动时自动恢复已保存授权", #selector(toggleRestoreOnLaunch), to: menu).state = config.restoresGrantsOnLaunch ? .on : .off
         add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
     }
 
@@ -332,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showCreateVault() { setupWindow.show(.create) }
     @objc private func showAttachVault() { setupWindow.show(.attach) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { report(service.revoke(id: sender.representedObject as? String)) }
+    @objc private func restoreSavedGrants() { restoreGrants(reportsFailure: true) }
     @objc private func lockNow() { report(service.lockNow()) }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
     @objc private func checkForUpdates() { updateReminder.checkManually() }
@@ -416,6 +446,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateConfig { $0.quickFillHotKeyEnabled = !$0.usesQuickFillHotKey }
         applyHotKeyPreference()
     }
+
+    /// For the next start. What is saved now can be restored from the menu.
+    @objc private func toggleRestoreOnLaunch() { updateConfig { $0.restoreGrantsOnLaunch = !$0.restoresGrantsOnLaunch } }
 
     private func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) {
         do {
