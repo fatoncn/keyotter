@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 import XCTest
 @testable import KeyOtterCore
 
@@ -841,6 +842,8 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         let pid = try finishedPID()
         let elsewhere = URL(fileURLWithPath: directory).appendingPathComponent("elsewhere")
         try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let sentinel = elsewhere.appendingPathComponent("keep.txt")
+        try Data("untouched".utf8).write(to: sentinel)
         for isLink in [false, true] {
             let swap = try makeSwap("leftover-\(isLink)")
             if isLink {
@@ -859,7 +862,8 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
             XCTAssertEqual(version(of: swap.old), "current")
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: swap.old.path), ["ver"], "not nested")
         }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [], "a link is replaced, not followed")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), ["keep.txt"], "a link is replaced, not followed")
+        XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "untouched")
     }
 
     func testReplacementSaysWhyItGaveUp() throws {
@@ -1155,7 +1159,113 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(users.isSuperset(of: ["SelfUpdater.swift", "Support.swift"]), "the scan found the sources")
     }
 
-    // MARK: - 10. End-to-End Successful Pre-Flight + Staging
+    // MARK: - 10. Mach-O Architectures
+
+    private typealias Slice = (type: cpu_type_t, subtype: UInt32, offset: UInt64, size: UInt64)
+
+    private let arm64: Slice = (CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64_ALL), 4096, 100)
+    /// With the capability bit that real executables carry.
+    private let x86: Slice = (CPU_TYPE_X86_64, UInt32(CPU_SUBTYPE_X86_64_ALL) | 0x8000_0000, 8192, 100)
+
+    private func bytes<T: FixedWidthInteger>(_ value: T, bigEndian: Bool) -> Data {
+        withUnsafeBytes(of: bigEndian ? value.bigEndian : value.littleEndian) { Data($0) }
+    }
+
+    private func thin(_ type: cpu_type_t, _ subtype: UInt32, commands: UInt32 = 8, bigEndian: Bool = false) -> Data {
+        [MH_MAGIC_64, UInt32(bitPattern: type), subtype, UInt32(MH_EXECUTE), 1, commands, 0, 0, 0, 0]
+            .reduce(into: Data()) { $0 += bytes($1, bigEndian: bigEndian) }
+    }
+
+    private func fat(_ slices: [Slice], is64: Bool = false, bigEndian: Bool = true, count: UInt32? = nil, fileSize: Int = 10_000) -> Data {
+        var data = bytes(is64 ? FAT_MAGIC_64 : FAT_MAGIC, bigEndian: bigEndian) + bytes(count ?? UInt32(slices.count), bigEndian: bigEndian)
+        for slice in slices {
+            data += bytes(slice.type, bigEndian: bigEndian) + bytes(slice.subtype, bigEndian: bigEndian)
+            if is64 {
+                data += bytes(slice.offset, bigEndian: bigEndian) + bytes(slice.size, bigEndian: bigEndian) + bytes(UInt64(12), bigEndian: bigEndian)
+            } else {
+                data += bytes(UInt32(slice.offset), bigEndian: bigEndian) + bytes(UInt32(slice.size), bigEndian: bigEndian)
+                data += bytes(UInt32(12), bigEndian: bigEndian)
+            }
+        }
+        return data + Data(count: max(0, fileSize - data.count))
+    }
+
+    private func architectures(_ data: Data) throws -> [String] {
+        let path = directory + "/macho"
+        try data.write(to: URL(fileURLWithPath: path))
+        return try SelfUpdater.machOArchitectures(atPath: path)
+    }
+
+    private func assertRejected(_ data: Data, _ message: String, line: UInt = #line) {
+        XCTAssertThrowsError(try architectures(data), message, line: line) {
+            XCTAssertEqual($0 as? SelfUpdateError, .invalidCodeSignature("无法读取架构信息：macho"), message, line: line)
+        }
+    }
+
+    func testArchitecturesOfThinFiles() throws {
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, 0)), ["arm64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64_V8))), ["arm64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64E) | 0x8000_0000)), ["arm64e"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_X86_64, x86.subtype)), ["x86_64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_X86_64, UInt32(CPU_SUBTYPE_X86_64_H))), ["x86_64h"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, 0, bigEndian: true)), ["arm64"])
+    }
+
+    func testArchitecturesOfUniversalFiles() throws {
+        for is64 in [false, true] {
+            for bigEndian in [false, true] {
+                XCTAssertEqual(try architectures(fat([x86, arm64], is64: is64, bigEndian: bigEndian)), ["x86_64", "arm64"])
+            }
+        }
+        // Up to the last byte of the file.
+        XCTAssertEqual(try architectures(fat([x86], fileSize: 8292)), ["x86_64"])
+    }
+
+    func testArchitecturesOfRealBinaries() throws {
+        #if arch(arm64)
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["arm64"])
+        #else
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["x86_64"])
+        #endif
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: "/bin/ls"), ["x86_64", "arm64e"])
+    }
+
+    func testArchitecturesRejectTruncatedAndForeignFiles() throws {
+        assertRejected(Data(), "empty")
+        assertRejected(Data("#!/bin/sh\nexit 0\n".utf8), "script")
+        assertRejected(Data([0xCF, 0xFA]), "part of a magic number")
+        assertRejected(thin(CPU_TYPE_ARM64, 0).prefix(16), "part of a header")
+        assertRejected(thin(CPU_TYPE_ARM64, 0, commands: 9), "load commands beyond the end")
+        assertRejected(fat([x86, arm64]).prefix(40), "part of the table")
+        assertRejected(fat([x86, arm64], fileSize: 8291), "slice beyond the end")
+
+        let path = directory + "/link"
+        XCTAssertEqual(symlink("/bin/ls", path), 0)
+        for path in [path, directory, directory + "/missing"] {
+            XCTAssertThrowsError(try SelfUpdater.machOArchitectures(atPath: path)) {
+                guard case .invalidCodeSignature = $0 as? SelfUpdateError else { return XCTFail("\($0)") }
+            }
+        }
+    }
+
+    func testArchitecturesRejectUnknownRepeatedAndExcessiveSlices() {
+        assertRejected(thin(CPU_TYPE_ARM, 0), "32-bit")
+        assertRejected(thin(CPU_TYPE_ARM64, 77), "unknown subtype")
+        assertRejected(fat([arm64, (CPU_TYPE_POWERPC, 0, 8192, 100)]), "one unknown slice")
+        assertRejected(fat([arm64, arm64]), "repeated")
+        assertRejected(fat([]), "no slices")
+        assertRejected(fat([arm64], count: 17), "too many")
+        assertRejected(fat([arm64], count: .max), "far too many")
+        for is64 in [false, true] {
+            assertRejected(fat([(arm64.type, 0, 4096, 0)], is64: is64), "empty slice")
+            assertRejected(fat([(arm64.type, 0, 8, 100)], is64: is64), "slice over the table")
+            assertRejected(fat([(arm64.type, 0, 10_001, 1)], is64: is64), "offset beyond the end")
+        }
+        assertRejected(fat([(arm64.type, 0, 4096, .max)], is64: true), "size that would overflow")
+        assertRejected(fat([(arm64.type, 0, .max, 100)], is64: true), "offset that would overflow")
+    }
+
+    // MARK: - 11. End-to-End Successful Pre-Flight + Staging
 
     func testPerformUpdateSucceedsEndToEndAndStopsWhenADownloadFails() async throws {
         let key = Curve25519.Signing.PrivateKey()

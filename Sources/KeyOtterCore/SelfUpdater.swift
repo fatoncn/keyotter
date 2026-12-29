@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 
 /// Empty C signal handler used instead of `SIG_IGN`.
 /// Unlike `SIG_IGN`, a caught signal handler is reset to `SIG_DFL` by the kernel across `execve`,
@@ -433,15 +434,7 @@ public enum SelfUpdater {
             guard lstat(binary, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
                 throw SelfUpdateError.invalidCodeSignature("缺少可执行文件 \((binary as NSString).lastPathComponent)")
             }
-            let lipoOut = try runToolCapturingCombinedOutput("/usr/bin/lipo", ["-archs", binary], timeout: 10)
-            guard lipoOut.status == 0 else {
-                throw SelfUpdateError.invalidCodeSignature("无法读取架构信息：\((binary as NSString).lastPathComponent)")
-            }
-            let archs = lipoOut.output.split(whereSeparator: \.isWhitespace).map(String.init)
-            guard !archs.isEmpty else {
-                throw SelfUpdateError.invalidCodeSignature("未检测到有效架构：\((binary as NSString).lastPathComponent)")
-            }
-            for arch in archs {
+            for arch in try machOArchitectures(atPath: binary) {
                 let details = try runToolCapturingCombinedOutput(
                     "/usr/bin/codesign", ["-dv", "--entitlements", "-", "-a", arch, binary], timeout: 10
                 )
@@ -455,6 +448,72 @@ public enum SelfUpdater {
                     throw SelfUpdateError.invalidCodeSignature("二进制缺少 hardened runtime 或包含 get-task-allow（\(arch)）")
                 }
             }
+        }
+    }
+
+    /// The architectures of a thin or universal 64-bit Mach-O file, in file order and named as `codesign -a` expects them.
+    /// Read from the headers because `lipo` needs Apple's command line tools: without them the system asks to install them
+    /// and the call fails. Anything unknown, repeated, empty or out of bounds is an error.
+    static func machOArchitectures(atPath path: String) throws -> [String] {
+        let invalid = SelfUpdateError.invalidCodeSignature("无法读取架构信息：\((path as NSString).lastPathComponent)")
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw invalid }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { throw invalid }
+        let fileSize = UInt64(info.st_size)
+        // More than the largest table accepted below. A shorter file simply has fewer bytes.
+        var header = [UInt8](repeating: 0, count: 4096)
+        let count = pread(descriptor, &header, header.count, 0)
+        guard count > 0 else { throw invalid }
+        header.removeSubrange(count...)
+
+        func load<T: FixedWidthInteger>(_ type: T.Type, at offset: Int, swapped: Bool) throws -> T {
+            guard offset + MemoryLayout<T>.size <= header.count else { throw invalid }
+            let value = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
+            return swapped ? value.byteSwapped : value
+        }
+        /// `cputype` and `cpusubtype` are neighbours in all three structures.
+        func architecture(at offset: Int, swapped: Bool) throws -> String {
+            let type = try load(cpu_type_t.self, at: offset, swapped: swapped)
+            let subtype = try load(UInt32.self, at: offset + 4, swapped: swapped) & ~UInt32(CPU_SUBTYPE_MASK)
+            switch (type, cpu_subtype_t(bitPattern: subtype)) {
+            case (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL), (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8): return "arm64"
+            case (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E): return "arm64e"
+            case (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL): return "x86_64"
+            case (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_H): return "x86_64h"
+            default: throw invalid
+            }
+        }
+
+        let magic = try load(UInt32.self, at: 0, swapped: false)
+        switch magic {
+        case MH_MAGIC_64, MH_CIGAM_64:
+            let swapped = magic == MH_CIGAM_64
+            let commands = try load(UInt32.self, at: 20, swapped: swapped)  // mach_header_64.sizeofcmds
+            guard UInt64(MemoryLayout<mach_header_64>.size) + UInt64(commands) <= fileSize else { throw invalid }
+            return [try architecture(at: 4, swapped: swapped)]
+        case FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64:
+            let swapped = magic == FAT_CIGAM || magic == FAT_CIGAM_64
+            let is64 = magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64
+            let slices = try load(UInt32.self, at: 4, swapped: swapped)
+            guard (1...16).contains(slices) else { throw invalid }
+            let entrySize = is64 ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+            let tableEnd = MemoryLayout<fat_header>.size + Int(slices) * entrySize
+            var names: [String] = []
+            for entry in stride(from: MemoryLayout<fat_header>.size, to: tableEnd, by: entrySize) {
+                let name = try architecture(at: entry, swapped: swapped)
+                let offset = is64 ? try load(UInt64.self, at: entry + 8, swapped: swapped)
+                    : UInt64(try load(UInt32.self, at: entry + 8, swapped: swapped))
+                let size = is64 ? try load(UInt64.self, at: entry + 16, swapped: swapped)
+                    : UInt64(try load(UInt32.self, at: entry + 12, swapped: swapped))
+                guard !names.contains(name), size > 0, offset >= UInt64(tableEnd),
+                      offset <= fileSize, size <= fileSize - offset else { throw invalid }
+                names.append(name)
+            }
+            return names
+        default:
+            throw invalid
         }
     }
 
