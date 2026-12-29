@@ -146,7 +146,7 @@ public struct ApprovalSummary {
         if request.operation == .remove { return "删除后 KeyOtter 无法恢复，只能从 Git 历史或备份找回，请核对名称和文件后再放行。" }
         if request.operation == .push { return "推送后，其他设备拉取时也会删掉这些内容，请核对后再放行。" }
         if request.storesPlainText { return "改为配置后，值以明文存进 .keyotter.json 并随 Git 同步，之后读写都不再确认，请核对后再放行。" }
-        if request.lowersRisk { return "降为普通后，免弹授权最长 7 天，锁屏也不清空，请核对后再放行。" }
+        if request.lowersRisk { return "降为普通后，免弹授权\(request.grantLimit == .always ? "可以不限时长" : "最长 \(request.grantLimit.title)")，锁屏也不清空，请核对后再放行。" }
         return request.risk == .asset ? "这是资产类密钥，锁屏即清空授权，请核对命令后再放行。" : nil
     }
 
@@ -157,20 +157,20 @@ public struct ApprovalSummary {
         if request.operation == .push { return "仅确认这一次推送，不保留免弹授权，验证后立即清内存。" }
         if request.lowersRisk { return "仅放行这一次写入并降低等级，不保留免弹授权，执行后立即清内存。" }
         let use = "\(request.operation == .write ? "写" : "读")这 \(variableCount) 个变量"
-        let duration = duration.title
+        let duration = duration == .always ? "始终允许" : "\(duration.title)内"
         let end = request.risk < .asset && request.operation == .read ? "锁屏与休眠继续有效。" : "锁屏即失效。"
         switch scope {
         case .once: return "仅放行这一次命令，执行后立即清内存。"
-        case .session: return "\(duration)内当前 \(principal) 会话\(use)免弹窗，\(end)"
+        case .session: return "\(duration)当前 \(principal) 会话\(use)免弹窗，\(end)"
         case .project:
             let name = DisplayText.plain(((request.caller.projectDirectory ?? "") as NSString).lastPathComponent)
-            return "\(duration)内 \(hostName ?? principal) 下 \(name) 内的会话\(use)免弹窗，\(end)"
-        case .host: return "⚠️ \(duration)内 \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，\(end)"
+            return "\(duration) \(hostName ?? principal) 下 \(name) 内的会话\(use)免弹窗，\(end)"
+        case .host: return "⚠️ \(duration) \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，\(end)"
         }
     }
 
     public func confirmation(for scope: GrantScope, lasting duration: GrantDuration) -> String {
-        scope == .once ? "Touch ID 单次放行" : "Touch ID 放行 (\(duration.shortName))"
+        scope == .once ? "Touch ID 单次放行" : "Touch ID 放行 (\(duration == .always ? duration.title : duration.shortName))"
     }
 
     private func shortPath(_ path: String) -> String { DisplayText.path(path, home: request.home) }
@@ -185,7 +185,7 @@ extension AgentStatus.Grant {
     public func summary(in bindings: [VaultBinding]) -> String {
         let shown = keys.prefix(3).map(DisplayText.plain).joined(separator: ", ")
         let more = keys.count > 3 ? " +\(keys.count - 3)" : ""
-        return "\(label) · \(action)\(vaultLabel(in: bindings)) [\(shown)\(more)]\(riskNote) · \(timeNote) \(timeLeft)"
+        return "\(label) · \(action)\(vaultLabel(in: bindings)) [\(shown)\(more)]\(riskNote) · \(time)"
     }
 
     /// The longest `compactSummary`, in characters.
@@ -199,7 +199,7 @@ extension AgentStatus.Grant {
             let key = DisplayText.plain(keys[0])
             variables = " [\(key.count > 14 ? key.prefix(12) + "…" : key)]"
         }
-        let end = "\(variables)\(riskNote) · \(timeNote) \(timeLeft.split(separator: " ").prefix(2).joined(separator: " "))"
+        let end = "\(variables)\(riskNote) · \(time.split(separator: " ").prefix(3).joined(separator: " "))"
         let vault = vaultLabel(in: bindings)
         let room = max(0, Self.compactLimit - " · \(action)\(end)".count)
         let labelRoom = min(label.count, max(room - vault.count, room * 2 / 5))
@@ -208,8 +208,13 @@ extension AgentStatus.Grant {
 
     private func vaultLabel(in bindings: [VaultBinding]) -> String { ApprovalSummary.label(forVault: vaultPath, in: bindings).name }
     private var action: String { operation == .write ? "写入 " : "" }
-    private var riskNote: String { risk == .asset ? " · 资产类" : "" }
-    private var timeNote: String { hasMixedExpiries ? "最长剩" : "剩" }
+    private var riskNote: String { (risk == .asset ? " · 资产类" : "") + (isDormant == true ? " · 待恢复" : "") }
+    private var time: String {
+        if isUnlimited == true { return hasMixedExpiries ? "部分始终允许" : "始终允许" }
+        return "\(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
+    }
+    /// The process it is bound to. One that a later instance of the same program can use may have none.
+    public var ownerNote: String { ownerPID > 0 ? "PID \(ownerPID)" : isDormant == true ? "重启前批准，首次读取时用 Touch ID 恢复" : "宿主未运行" }
 
     /// The level and what it means for this grant.
     public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }
@@ -226,6 +231,9 @@ extension AgentStatus {
     /// Says what is protected right now. "Locked" and "unlocked" were read as the state of the vaults.
     public var headline: String {
         if state == .uninitialized { return "未初始化" }
-        return grants.isEmpty ? "受保护中 · 无活动免弹授权" : "免弹授权中（\(grants.count) 条）"
+        let dormant = grants.count { $0.isDormant == true }
+        let note = dormant > 0 ? "\(dormant) 条授权待恢复" : nil
+        if dormant == grants.count { return "受保护中 · \(note ?? "无活动免弹授权")" }
+        return "免弹授权中（\(grants.count - dormant) 条）" + (note.map { " · " + $0 } ?? "")
     }
 }

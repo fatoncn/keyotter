@@ -22,6 +22,18 @@ public enum SessionAnchor {
     private static let launchers: Set<String> = ["keyotter", "env", "timeout", "gtimeout", "nohup", "nice", "login"]
     private static let agents: Set<String> = ["claude", "codex", "antigravity", "gemini", "aider", "opencode", "goose"]
     private static let interpreters = ["node", "bun", "deno", "python"]
+    private static let otherInterpreters: Set<String> = ["csh", "tcsh", "ksh", "ruby", "perl", "php", "osascript", "java"]
+
+    /// A program that runs whatever it is given, so that its signature says nothing about what that is.
+    /// - Parameter name: of the executable, or its signing identifier.
+    static func isGeneric(_ name: String) -> Bool {
+        let name = name.lowercased()
+        // "com.apple.zsh" and "bash-5555494…" as well as "python3.13", whose dot must not count.
+        let candidates = [name, name.split(separator: ".").last.map(String.init) ?? "", name.split(separator: "-").first.map(String.init) ?? ""]
+        return candidates.contains { name in
+            shells.contains(name) || launchers.contains(name) || otherInterpreters.contains(name) || interpreters.contains(where: name.hasPrefix)
+        }
+    }
 
     /// A process that may carry several unrelated sessions. Besides known names this covers anything
     /// shipped inside a GUI app bundle, and anything started directly by launchd (daemons, tmux servers, detached hosts).
@@ -174,6 +186,14 @@ public enum GrantTarget: Hashable, Sendable {
         }
     }
 
+    func withOwner(_ owner: ProcessIdentity) -> GrantTarget {
+        switch self {
+        case .session: .session(owner)
+        case .project(_, let directory): .project(owner: owner, directory: directory)
+        case .host: .host(owner)
+        }
+    }
+
     public var scope: GrantScope {
         switch self {
         case .session: .session
@@ -191,6 +211,8 @@ public struct CallerContext: Sendable {
     /// The working directory, when it is specific enough to stand for a project.
     public let projectDirectory: String?
     private let session: Set<ProcessIdentity>
+    /// The code requirements that the running host was just found to satisfy.
+    var hostRequirements: Set<Data> = []
 
     public init(chain: [ProcessNode], home: String = userHomeDirectory()) {
         anchor = SessionAnchor.select(from: chain)
@@ -228,13 +250,15 @@ public struct CallerContext: Sendable {
         }
     }
 
-    func isCovered(by target: GrantTarget) -> Bool {
+    /// - Parameter requirement: lets another instance of the same program take the owner's place.
+    func isCovered(by target: GrantTarget, requirement: Data? = nil) -> Bool {
+        let isSameProgram = host != nil && requirement.map(hostRequirements.contains) == true
         switch target {
         case .session(let owner): return session.contains(owner)
         case .project(let owner, let directory):
-            guard let cwd, host?.identity == owner || session.contains(owner) else { return false }
+            guard let cwd, isSameProgram || host?.identity == owner || session.contains(owner) else { return false }
             return DisplayText.isPath(cwd, inside: directory)
-        case .host(let owner): return host?.identity == owner
+        case .host(let owner): return isSameProgram || host?.identity == owner
         }
     }
 
@@ -253,8 +277,10 @@ public struct CallerContext: Sendable {
 
 public struct SessionGrant: Identifiable, Sendable {
     public let id: String
-    public let target: GrantTarget
+    public fileprivate(set) var target: GrantTarget
     public let label: String
+    /// Set for a grant that outlives its owner: any running program that satisfies this may use it.
+    let requirement: Data?
     /// The master key this grant may use.
     public let keyName: String
     /// The bound directory the vault was in when it was approved.
@@ -269,6 +295,8 @@ public struct SessionGrant: Identifiable, Sendable {
     fileprivate(set) var cachedValues: [String: SecretBuffer]
     /// When each approved key expires. Every key keeps the time it was approved for.
     public fileprivate(set) var keyExpiries: [String: TimeInterval]
+    /// When the approval behind each expiry was given.
+    fileprivate var keyApprovals: [String: TimeInterval]
 
     public var allowedKeys: Set<String> { Set(keyExpiries.keys) }
     /// When the last key expires, and the grant with it.
@@ -281,6 +309,7 @@ public struct SessionGrant: Identifiable, Sendable {
         for key in keys {
             cachedValues.removeValue(forKey: key)?.wipe()
             keyExpiries[key] = nil
+            keyApprovals[key] = nil
         }
     }
 }
@@ -295,29 +324,47 @@ public struct SessionPolicyStore {
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
     /// Approving more keys for the same target, master key, vault, operation and level adds them to the existing grant.
-    /// Approving a key again never shortens it. A grant for other contents of the vault is replaced.
+    /// Approving a key again never shortens it, and with the same end the latest approval counts, as in `PersistedGrants`.
+    /// A grant for other contents of the vault is replaced.
+    /// - Parameters:
+    ///   - lifetime: from now on, infinite for one without an end.
+    ///   - age: how long ago it was approved.
+    ///   - id: for a new grant.
+    /// - Returns: the grant's id.
+    @discardableResult
     public mutating func add(
         _ target: GrantTarget, label: String, keyName: String, vaultName: String? = nil, vaultPath: String,
         operation: VaultOperation, keys: Set<String>, lifetime: TimeInterval = Self.lifetime,
-        risk: RiskLevel = .standard, vaultDigest: Data = Data(), values: [String: SecretBuffer] = [:]
-    ) {
+        risk: RiskLevel = .standard, vaultDigest: Data = Data(), values: [String: SecretBuffer] = [:],
+        requirement: Data? = nil, age: TimeInterval = 0, id: String? = nil
+    ) -> String {
         removeExpired()
         let expiresAt = now() + lifetime
         let expiries = Dictionary(uniqueKeysWithValues: keys.map { ($0, expiresAt) })
         let isSame = { (grant: SessionGrant) in
-            grant.keyName == keyName && grant.target == target && grant.vaultPath == vaultPath && grant.operation == operation && grant.risk == risk
+            grant.keyName == keyName && grant.requirement == requirement && grant.vaultName == vaultName
+                && (grant.target == target || (requirement != nil && grant.target.withOwner(target.owner) == target))
+                && grant.vaultPath == vaultPath && grant.operation == operation && grant.risk == risk
         }
         remove { isSame($0) && $0.vaultDigest != vaultDigest }
         if let index = grants.firstIndex(where: isSame) {
-            grants[index].keyExpiries.merge(expiries, uniquingKeysWith: max)
+            grants[index].target = target
+            for key in keys {
+                let (expiry, approval) = (grants[index].keyExpiries[key] ?? -.infinity, now() - age)
+                guard expiry <= expiresAt else { continue }
+                let latest = expiry == expiresAt ? max(approval, grants[index].keyApprovals[key] ?? approval) : approval
+                (grants[index].keyExpiries[key], grants[index].keyApprovals[key]) = (expiresAt, latest)
+            }
             for (key, value) in values { grants[index].cachedValues.updateValue(value, forKey: key)?.wipe() }
-            return
+            return grants[index].id
         }
+        let id = id ?? UUID().uuidString.prefix(8).lowercased()
         grants.append(SessionGrant(
-            id: UUID().uuidString.prefix(8).lowercased(), target: target, label: label, keyName: keyName,
+            id: id, target: target, label: label, requirement: requirement, keyName: keyName,
             vaultName: vaultName, vaultPath: vaultPath, operation: operation, risk: risk, vaultDigest: vaultDigest,
-            cachedValues: values, keyExpiries: expiries
+            cachedValues: values, keyExpiries: expiries, keyApprovals: expiries.mapValues { _ in now() - age }
         ))
+        return id
     }
 
     /// The requested keys with their cached values, or with nil where the master key is needed. Nil unless grants
@@ -329,7 +376,7 @@ public struct SessionPolicyStore {
     ) -> [String: SecretBuffer?]? {
         let covering = active.filter {
             $0.keyName == keyName && $0.vaultPath == vaultPath && $0.operation == operation && $0.vaultDigest == vaultDigest
-                && caller.isCovered(by: $0.target)
+                && caller.isCovered(by: $0.target, requirement: $0.requirement)
         }
         var result: [String: SecretBuffer?] = [:]
         for (key, risk) in keys {
@@ -357,10 +404,30 @@ public struct SessionPolicyStore {
         return drop { grant in grant.keyExpiries.filter { $0.value <= now }.map(\.key) }
     }
 
-    /// Drops the grants of sessions and hosts that are gone. Nothing can use those any more.
+    /// Applies a new limit to approved `standard` reads, counted from when each key was approved.
+    @discardableResult
+    mutating func tighten(to limit: TimeInterval) -> Bool {
+        var isChanged = false
+        for index in grants.indices where grants[index].outlivesScreenLock {
+            for (key, expiry) in grants[index].keyExpiries {
+                guard let approval = grants[index].keyApprovals[key], approval + limit < expiry else { continue }
+                grants[index].keyExpiries[key] = approval + limit
+                isChanged = true
+            }
+        }
+        return removeExpired() || isChanged
+    }
+
+    /// Drops the grants for vaults that belong to another vault directory than when they were approved, or to none.
+    @discardableResult
+    mutating func removeRebound(_ config: KeyOtterConfig) -> Bool {
+        drop { config.vault(containing: $0.vaultPath)?.name == $0.vaultName ? [] : Array($0.keyExpiries.keys) }
+    }
+
+    /// Drops the grants of sessions and hosts that are gone. Nothing can use those any more, unless another instance may.
     @discardableResult
     mutating func removeExited(isAlive: (ProcessIdentity) -> Bool) -> Bool {
-        drop { isAlive($0.target.owner) ? [] : Array($0.keyExpiries.keys) }
+        drop { $0.requirement != nil || isAlive($0.target.owner) ? [] : Array($0.keyExpiries.keys) }
     }
 
     /// Drops what no longer matches a vault: reads of other contents, and keys whose level was raised since.

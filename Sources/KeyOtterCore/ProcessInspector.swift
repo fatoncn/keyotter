@@ -102,6 +102,83 @@ public struct CodeIdentity: @unchecked Sendable {
     }
 }
 
+/// Recognizes a later instance of the program that a grant was given to, by a requirement on its code signature.
+/// Always asks about the running process, never about the file at its path.
+enum HostSignature {
+    /// A compiled requirement that this very process satisfies and that only the same program can: Apple's own or one signed
+    /// with a Developer ID by identifier and team, whatever its version, and an ad-hoc signed one by its exact build.
+    /// Nil for any other signature, and for a process that is not the one in `node` any more.
+    static func requirement(of node: ProcessNode) -> Data? {
+        var staticCode: SecStaticCode?
+        var info: CFDictionary?
+        guard let code = code(of: node), SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let info = info as? [CFString: Any]
+        else { return nil }
+        var candidates: [String] = []
+        // Both end up in the text of a requirement, so nothing in them may have a meaning there.
+        if let identifier = info[kSecCodeInfoIdentifier] as? String, isPlain(identifier) {
+            candidates.append("anchor apple and identifier \"\(identifier)\"")
+            if let team = info[kSecCodeInfoTeamIdentifier] as? String, isPlain(team) {
+                candidates.append("""
+                anchor apple generic and identifier "\(identifier)" and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+                and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "\(team)"
+                """)
+            }
+        }
+        if let flags = info[kSecCodeInfoFlags] as? UInt32, SecCodeSignatureFlags(rawValue: flags).contains(.adhoc),
+           let hash = info[kSecCodeInfoUnique] as? Data {
+            candidates.append("cdhash H\"\(hash.map { String(format: "%02x", $0) }.joined())\"")
+        }
+        return candidates.lazy.compactMap { text -> Data? in
+            var requirement: SecRequirement?
+            var data: CFData?
+            guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement,
+                  SecRequirementCopyData(requirement, [], &data) == errSecSuccess, let data = data as Data?,
+                  isSatisfied(data, by: node)
+            else { return nil }
+            return data
+        }.first
+    }
+
+    static func isSatisfied(_ requirement: Data, by node: ProcessNode) -> Bool {
+        guard let requirement = compiled(requirement), let code = code(of: node) else { return false }
+        // Looked at again afterwards: the PID could have changed hands, or the process its program, in between.
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess && isCurrent(node)
+    }
+
+    /// For showing a grant whose program is not at hand: the signing identifier, or the start of the build's hash.
+    static func name(of requirement: Data) -> String {
+        var text: CFString?
+        guard let compiled = compiled(requirement), SecRequirementCopyString(compiled, [], &text) == errSecSuccess,
+              let text = text as String? else { return "未知程序" }
+        if let match = text.firstMatch(of: #/identifier "([^"]+)"/#) ?? text.firstMatch(of: #/identifier ([^ ]+)/#) { return DisplayText.plain(String(match.1)) }
+        return text.firstMatch(of: #/cdhash H"([0-9a-f]{8})/#).map { "构建 \($0.1)" } ?? "未知程序"
+    }
+
+    static func compiled(_ data: Data) -> SecRequirement? {
+        var requirement: SecRequirement?
+        return SecRequirementCreateWithData(data as CFData, [], &requirement) == errSecSuccess ? requirement : nil
+    }
+
+    private static func code(of node: ProcessNode) -> SecCode? {
+        var code: SecCode?
+        guard isCurrent(node),
+              SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: node.identity.pid] as CFDictionary, [], &code) == errSecSuccess
+        else { return nil }
+        return code
+    }
+
+    private static func isCurrent(_ node: ProcessNode) -> Bool {
+        let current = ProcessInspector.node(node.identity.pid)
+        return current?.identity == node.identity && current?.path == node.path && !node.path.isEmpty
+    }
+
+    private static func isPlain(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 255 && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }
+    }
+}
+
 public enum ProcessInspector {
     static let maximumDepth = 64
 

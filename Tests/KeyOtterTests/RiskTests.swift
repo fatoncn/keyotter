@@ -161,7 +161,11 @@ final class RiskWindowTests: XCTestCase {
     func testWhatEachLevelAllows() {
         let read = request(risk: .standard)
         XCTAssertEqual(allowed(read).scopes, GrantScope.allCases)
-        XCTAssertEqual(allowed(read).durations, GrantDuration.allCases)
+        XCTAssertEqual(read.durationOptions, [.halfHour, .oneDay, .sevenDays, .ninetyDays])
+        XCTAssertEqual(allowed(read).durations, [.halfHour, .oneDay, .sevenDays, .ninetyDays])
+        let view = ApprovalView(request: read) { _ in }
+        XCTAssertEqual(view.unavailableReason(GrantDuration.oneYear), "当前偏好限制普通读取最长 90 天")
+        XCTAssertEqual(view.unavailableReason(GrantDuration.always), "当前偏好限制普通读取最长 90 天")
         XCTAssertEqual(read.grantDuration, .sevenDays)
         XCTAssertEqual(read.initialScope, .project)
         XCTAssertNil(ApprovalSummary(read).warning)
@@ -170,17 +174,21 @@ final class RiskWindowTests: XCTestCase {
         for tier in [EnvironmentTier.dev, .prod] {
             let asset = request(risk: .asset, tier: tier)
             XCTAssertEqual(allowed(asset).scopes, [.once, .session, .project])
-            XCTAssertEqual(allowed(asset).durations, [.halfHour, .twoHours])
-            XCTAssertEqual(asset.grantDuration, .twoHours)
+            XCTAssertEqual(asset.durationOptions, [.halfHour, .oneDay, .sevenDays, .ninetyDays])
+            XCTAssertEqual(allowed(asset).durations, [.halfHour])
+            XCTAssertEqual(asset.grantDuration, .halfHour)
             XCTAssertEqual(asset.initialScope, .once)
+            XCTAssertEqual(ApprovalView(request: asset) { _ in }.unavailableReason(.oneDay), "资产类密钥免弹时长最长 30 分钟")
             XCTAssertEqual(ApprovalSummary(asset).warning, "这是资产类密钥，锁屏即清空授权，请核对命令后再放行。")
-            XCTAssertTrue(ApprovalSummary(asset).note(for: .session, lasting: .twoHours).hasSuffix("免弹窗，锁屏即失效。"))
+            XCTAssertTrue(ApprovalSummary(asset).note(for: .session, lasting: .halfHour).hasSuffix("免弹窗，锁屏即失效。"))
         }
 
         let write = request(.write, risk: .standard)
-        XCTAssertEqual(allowed(write).durations, [.halfHour, .twoHours])
-        XCTAssertEqual(write.grantDuration, .twoHours)
-        XCTAssertTrue(ApprovalSummary(write).note(for: .session, lasting: .twoHours).hasSuffix("免弹窗，锁屏即失效。"))
+        XCTAssertEqual(write.durationOptions, [.halfHour, .oneDay, .sevenDays, .ninetyDays])
+        XCTAssertEqual(allowed(write).durations, [.halfHour])
+        XCTAssertEqual(write.grantDuration, .halfHour)
+        XCTAssertEqual(ApprovalView(request: write) { _ in }.unavailableReason(.oneDay), "写入授权最长 30 分钟")
+        XCTAssertTrue(ApprovalSummary(write).note(for: .session, lasting: .halfHour).hasSuffix("免弹窗，锁屏即失效。"))
 
         for operation in [VaultOperation.risk, .write] {
             let lowering = request(operation, risk: .asset, lowersRisk: true)
@@ -204,6 +212,15 @@ final class RiskWindowTests: XCTestCase {
             NSHostingView(rootView: ApprovalView(request: request(.risk, risk: .asset, lowersRisk: true, project: project), scope: .once) { _ in }).fittingSize.height
         }
         XCTAssertEqual(heights[0], heights[1])
+    }
+
+    /// One row of four, in the 480 points between the margins: no label may be cut, not even in bold.
+    func testEveryDurationFitsItsButton() {
+        let font = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .semibold)
+        let cell = (ApprovalView.width - 40 - 4 - 3 * 2) / 4 - 8
+        for duration in GrantDuration.allCases {
+            XCTAssertLessThan((duration.title as NSString).size(withAttributes: [.font: font]).width, cell, duration.title)
+        }
     }
 
     func testNoChoiceMovesTheButtons() {
@@ -293,7 +310,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         for file in ["shared/observability.yaml", "app/prod.yaml"] { try createVault(personal + "/" + file, for: store.key(named: "default").recipient) }
         XCTAssertEqual(try read("shared/observability.yaml").stdout, "v\n")
         XCTAssertEqual(unlocked, [], "the approved values are enough")
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         XCTAssertEqual(try read("app/prod.yaml").stdout, "v\n")
         XCTAssertEqual(try set("shared/observability.yaml", "TWO", "w").stderr, "")
         XCTAssertEqual(unlocked, ["default"])
@@ -510,17 +527,17 @@ final class RiskEndToEndTests: MultiKeyTestCase {
 
     /// Whatever the window sends, the agent decides what is possible.
     func testAgentRefusesDurationsThatAreTooLong() throws {
-        try startService(deciding: .allow(.project, .eightHours))
+        try startService(deciding: .allow(.project, .oneDay))
         try createVault(personal + "/prod.yaml", for: store.key(named: "default").recipient)
         try createVault(personal + "/dev.yaml", for: store.key(named: "default").recipient)
         for output in [try read("prod.yaml"), try set("dev.yaml")] {
             XCTAssertEqual(output.status, 1)
-            XCTAssertTrue(output.stderr.contains("时长"), output.stderr)
+            XCTAssertTrue(output.stderr.contains("最长 30 分钟"), output.stderr)
         }
         XCTAssertEqual(service.status.grants.count, 0)
         XCTAssertEqual(try read("dev.yaml").stdout, "v\n")
         XCTAssertEqual(service.status.grants.count, 1)
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         XCTAssertEqual(try read("prod.yaml").stdout, "v\n")
         XCTAssertEqual(service.status.grants.count, 2)
     }
@@ -654,7 +671,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     }
 
     func testWriteGrantDoesNotCoverALowerLevel() throws {
-        try startService(deciding: .allow(.project, .twoHours))
+        try startService(deciding: .allow(.project, .halfHour))
         try createVault(personal + "/prod.yaml", for: store.key(named: "default").recipient)
         for value in ["a", "b"] { XCTAssertEqual(try set("prod.yaml", "ONE", value).stderr, "") }
         XCTAssertEqual(prompts, 1)
@@ -664,7 +681,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
     }
 
     func testStandardWriteGrantDoesNotCoverRaisingALevel() throws {
-        try startService(deciding: .allow(.host, .twoHours))
+        try startService(deciding: .allow(.host, .halfHour))
         try createVault(personal + "/a.yaml", for: store.key(named: "default").recipient)
         for value in ["a", "b"] { XCTAssertEqual(try set("a.yaml", "ONE", value).stderr, "") }
         XCTAssertEqual(prompts, 1)
@@ -677,7 +694,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try String(contentsOfFile: policy, encoding: .utf8), before, "nothing was changed")
         XCTAssertEqual(try set("a.yaml", "ONE", "d", "--risk", "standard").stderr, "")
         XCTAssertEqual(prompts, 2, "the level it has anyway")
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         for value in ["e", "f"] { XCTAssertEqual(try set("a.yaml", "ONE", value, "--risk", "asset").stderr, "") }
         XCTAssertEqual(prompts, 3)
         XCTAssertEqual(service.status.grants.map(\.risk), [.asset])
@@ -700,7 +717,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(prompts, 3)
 
         // The same when a grant covers the write.
-        decide(.allow(.host, .twoHours))
+        decide(.allow(.host, .halfHour))
         XCTAssertEqual(try set("b.yaml", "TWO", "w").stderr, "")
         XCTAssertEqual(try read("b.yaml").stdout, "v\n")
         XCTAssertEqual(service.status.grants.map(\.operation), [.write, .read])

@@ -234,7 +234,7 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
 
         // One that an earlier version accepted stays, and other preferences can still be changed.
         try store.bind("work", home + "/Downloads")
-        XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 0)
+        XCTAssertEqual(try cli("config", "--grant-ttl", "24h").status, 0)
         XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("work", home + "/Downloads")])
     }
 
@@ -623,15 +623,15 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
             XCTAssertEqual(try self.cli("run", "--file", path, "--", "/usr/bin/true", in: self.directory + "/project").stderr, "")
         }
         for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/prod.yaml", for: key) }
-        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.halfHour.rawValue }
+        try service.updateConfig { $0.defaultGrantDuration = .halfHour }
         try read(personal + "/prod.yaml")
-        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.twoHours.rawValue }
+        offset = 60
         try read(work + "/prod.yaml")
         XCTAssertEqual(unlocked, ["default", "work"])
         offset = GrantDuration.halfHour.seconds
         service.refresh()
         XCTAssertEqual(unlocked, ["work"])
-        offset = GrantDuration.twoHours.seconds
+        offset = GrantDuration.halfHour.seconds + 60
         service.refresh()
         XCTAssertEqual(unlocked, [])
     }
@@ -639,7 +639,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
     func testProductionRulesApplyInEveryDirectory() throws {
         try startService(deciding: .allow(.host))
         try createVault(work + "/api/prod.yaml", for: workKey)
-        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.eightHours.rawValue }
+        try service.updateConfig { $0.defaultGrantDuration = .oneDay }
         let refused = try read("-v", "work", "-p", "api", "-e", "prod", "--scope", "host")
         XCTAssertEqual(refused.status, 1)
         XCTAssertTrue(refused.stderr.contains("无法授予所选范围"), refused.stderr)
@@ -648,14 +648,14 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(request.tier, .prod)
         XCTAssertEqual(request.initialScope, .once)
         XCTAssertFalse(request.allows(.host))
-        XCTAssertEqual(request.grantDuration, .twoHours)
+        XCTAssertEqual(request.grantDuration, .halfHour)
 
         decide(.allow(.project))
         try makeDirectory(directory + "/project")
         let output = try cli("run", "-v", "work", "-p", "api", "-e", "prod", "--", "/usr/bin/true", in: directory + "/project")
         XCTAssertEqual(output.stderr, "")
         XCTAssertEqual(unlocked, ["work"])
-        offset = GrantDuration.twoHours.seconds
+        offset = GrantDuration.halfHour.seconds
         service.refresh()
         XCTAssertEqual(unlocked, [])
     }

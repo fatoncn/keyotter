@@ -303,7 +303,7 @@ struct ApprovalView: View {
     /// Always there, so that choosing a scope does not move the buttons. A one-time approval has no duration.
     private var durationPicker: some View {
         SegmentRow(
-            options: GrantDuration.allCases, selection: $duration, title: \.title, tint: { _ in .accentColor },
+            options: request.durationOptions, selection: $duration, title: \.title, tint: { _ in .accentColor },
             isAvailable: { scope != .once && request.allows($0) }, unavailableReason: unavailableReason
         )
     }
@@ -311,7 +311,7 @@ struct ApprovalView: View {
     /// As high as the longest text any available choice would show, within reason, so that a long project name does not move the buttons.
     private var note: some View {
         ZStack(alignment: .topLeading) {
-            ForEach(GrantScope.allCases.filter(request.allows), id: \.self) { Text(summary.note(for: $0, lasting: .halfHour)).lineLimit(2).hidden() }
+            ForEach(GrantScope.allCases.filter(request.allows), id: \.self) { Text(summary.note(for: $0, lasting: .strictLimit)).lineLimit(2).hidden() }
             Text(summary.note(for: scope, lasting: duration)).foregroundStyle(scope == .host ? Color.orange : Color.secondary)
         }
         .font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -333,6 +333,7 @@ struct ApprovalView: View {
         if let oneTimeReason { return oneTimeReason }
         if !request.allows(option) {
             let limit = GrantDuration.strictLimit.title
+            if request.risk < .asset, request.operation == .read { return "当前偏好限制普通读取最长 \(request.grantLimit.title)" }
             return request.risk == .asset ? "资产类密钥免弹时长最长 \(limit)" : "写入授权最长 \(limit)"
         }
         return "仅本次放行不留授权，无需选择时长"

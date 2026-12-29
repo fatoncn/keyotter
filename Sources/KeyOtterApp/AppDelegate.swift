@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     /// Replaceable so that tests show nothing.
     lazy var confirmPush: @MainActor (PendingPush) -> Bool = { [weak self] in self?.askToPush($0) ?? false }
+    lazy var showError: @MainActor (_ title: String, _ text: String) -> Void = { [weak self] in self?.showAlert($0, $1) }
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -125,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Goes by the grants, not by whether a master key is in memory: `standard` reads stay approved while the screen is locked.
     static func iconState(for status: AgentStatus) -> OtterIconRenderer.State {
-        status.state != .uninitialized && !status.grants.isEmpty ? .active : .locked
+        status.state != .uninitialized && status.grants.contains { $0.isDormant != true } ? .active : .locked
     }
 
     // MARK: Menu
@@ -184,14 +185,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for grant in remainingGrants { addGrant(grant, in: vaults, to: more) }
             more.addItem(.separator())
         }
-        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: more)
+        add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: more)
     }
 
     private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
         let item = add(grant.compactSummary(in: vaults), #selector(revokeGrant), to: menu)
         item.representedObject = grant.id
         let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
+        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\n\(grant.ownerNote)"
     }
 
     private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
@@ -263,14 +264,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addPreferences(_ config: KeyOtterConfig, startsAtLogin: Bool, to menu: NSMenu) {
-        let durations = addSubmenu("默认预选时长：\(config.grantDuration.title)", to: menu)
-        for duration in GrantDuration.allCases {
-            let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
-            item.tag = duration.rawValue
-            item.state = duration == config.grantDuration ? .on : .off
+        let durations = addSubmenu("默认预选时长：\(config.grantDurationTitle)", to: menu)
+        for duration in DefaultGrantDuration.allCases {
+            let item = add(
+                duration.title(for: config.grantLimit) + (duration == .standard ? "（默认）" : ""),
+                #selector(setGrantDuration), to: durations
+            )
+            item.representedObject = duration
+            item.state = duration == config.defaultGrantDuration ? .on : .off
         }
         durations.addItem(.separator())
         addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
+
+        let limits = addSubmenu("最长授权上限：\(config.grantLimit.title)", to: menu)
+        for limit in GrantLimit.allCases {
+            let item = add(limit.title + (limit == .standard ? "（默认）" : ""), #selector(setGrantLimit), to: limits)
+            item.representedObject = limit
+            item.state = limit == config.grantLimit ? .on : .off
+        }
+        limits.addItem(.separator())
+        addNote("只用于普通变量的读取；调低后，已有授权按批准时间立即收紧", to: limits)
 
         let scopes = addSubmenu("默认预选范围：\(config.preselectedScope.title)", to: menu)
         for scope in KeyOtterConfig.selectableScopes {
@@ -317,10 +330,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showAuditLog() { auditLogWindow.show() }
     @objc private func showCreateVault() { setupWindow.show(.create) }
     @objc private func showAttachVault() { setupWindow.show(.attach) }
-    @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
-    @objc private func lockNow() { service.lockNow() }
+    @objc private func revokeGrant(_ sender: NSMenuItem) { report(service.revoke(id: sender.representedObject as? String)) }
+    @objc private func lockNow() { report(service.lockNow()) }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
     @objc private func checkForUpdates() { updateReminder.checkManually() }
+
+    /// Otherwise the menu would look as if everything were gone.
+    private func report(_ result: AgentService.Revocation) {
+        guard result == .notSaved else { return }
+        showError("磁盘上的授权记录没有更新", "内存中授权已收回，但磁盘记录未能更新/删除，重启后可能恢复。请检查数据目录权限并重试，或执行 keyotter revoke --all。")
+    }
 
     /// The public half of a master key: anyone may see it, and it can only encrypt.
     @objc private func copyRecipient(_ sender: NSMenuItem) {
@@ -378,7 +397,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshSync() { service.refreshSync() }
 
-    @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }
+    @objc private func setGrantDuration(_ sender: NSMenuItem) {
+        guard let duration = sender.representedObject as? DefaultGrantDuration else { return }
+        updateConfig { $0.defaultGrantDuration = duration }
+    }
+
+    @objc private func setGrantLimit(_ sender: NSMenuItem) {
+        guard let limit = sender.representedObject as? GrantLimit else { return }
+        updateConfig { $0.maxGrantDuration = limit }
+    }
 
     @objc private func setDefaultScope(_ sender: NSMenuItem) {
         updateConfig { $0.defaultScope = sender.representedObject as? GrantScope }
@@ -390,7 +417,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) {
-        do { try service.updateConfig(change) } catch { showError("无法保存设置", error.localizedDescription) }
+        do {
+            guard try !service.updateConfig(change) else { return }
+            showError("磁盘上的授权记录没有更新", "设置已保存，并已应用到内存中的授权，但磁盘记录未能更新/删除。请检查数据目录权限并重试，或执行 keyotter revoke --all。")
+        } catch { showError("无法保存设置", error.localizedDescription) }
     }
 
     @objc private func toggleLoginItem() {
@@ -405,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showError(_ title: String, _ text: String) {
+    private func showAlert(_ title: String, _ text: String) {
         updateReminder.dismiss()
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()

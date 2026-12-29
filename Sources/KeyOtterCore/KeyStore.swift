@@ -8,13 +8,14 @@ public struct MasterKey: Equatable, Sendable {
     public var recipient: String { sealed.recipient }
 }
 
-/// The KeyOtter data directory: `keys/`, `config.json`, `recent.json`, the call log and the agent socket.
+/// The KeyOtter data directory: `keys/`, `config.json`, `recent.json`, `grants.json`, the call log and the agent socket.
 public struct KeyStore: Sendable {
     public let directory: String
     /// Every master key, as `<name>.json`.
     public var keysDirectory: String { directory + "/keys" }
     public var configPath: String { directory + "/config.json" }
     public var recentKeysPath: String { directory + "/recent.json" }
+    public var grantsPath: String { directory + "/grants.json" }
     public var socketPath: String { directory + "/agent.sock" }
     public var auditLog: AuditLog { AuditLog(store: self) }
 
@@ -214,6 +215,25 @@ public struct KeyStore: Sendable {
         guard fd >= 0 else { throw KeyOtterError.posix("打开设置锁文件") }
         defer { close(fd) }
         try FileLock.acquire(fd, "设置")
+        return try body()
+    }
+
+    // MARK: Saved grants
+
+    /// Held by whoever changes `grants.json`, and by the app while it takes the file over or gives it up. Between processes
+    /// only this lock decides who may. Not reentrant, and nothing slow may happen inside: no request to the app, no Touch ID,
+    /// no sops and no waiting for another file lock.
+    func withGrantsLock<T>(_ body: () throws -> T) throws -> T {
+        try prepareDirectory()
+        // The file stays, because removing it would let two holders in.
+        let fd = open(directory + "/.grants.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw KeyOtterError.posix("打开授权状态锁文件") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, AuditLog.isPrivate(info) else {
+            throw KeyOtterError("授权状态锁文件必须是归当前用户所有、权限 0600、没有硬链接的普通文件：\(directory)/.grants.lock")
+        }
+        try FileLock.acquire(fd, "授权状态")
         return try body()
     }
 

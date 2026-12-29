@@ -40,6 +40,15 @@ final class InterfaceTests: XCTestCase {
         XCTAssertEqual(collapsed.width, 520)
         XCTAssertLessThan(collapsed.height, 550)
         XCTAssertLessThan(size(ApprovalView(request: prod) { _ in }).height, 570)
+        XCTAssertEqual(dev.durationOptions, [.halfHour, .oneDay, .sevenDays, .ninetyDays])
+        for limit in GrantLimit.allCases {
+            let limited = ApprovalRequest(
+                operation: .read, vaults: dev.vaults, tier: dev.tier, command: dev.command, resolvedTarget: dev.resolvedTarget,
+                chain: dev.chain, hints: dev.hints, bindings: dev.bindings, keyName: dev.keyName, grantLimit: limit, home: dev.home
+            )
+            XCTAssertEqual(limited.durationOptions, [.halfHour, .oneDay, .sevenDays, limit.duration])
+            XCTAssertEqual(size(ApprovalView(request: limited) { _ in }), collapsed, "single-row 4-tier height stays compact for \(limit.rawValue)")
+        }
         XCTAssertEqual(size(ApprovalView(request: dev, scope: .host) { _ in }), collapsed, "choosing a scope must not move the buttons")
         let expanded = size(ApprovalView(request: dev, showsDetails: true) { _ in })
         XCTAssertGreaterThan(expanded.height, collapsed.height + 150)
@@ -192,7 +201,7 @@ final class MenuTests: XCTestCase {
             let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
             XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle, "云同步：检查中…"] + bottom)
             let more = try submenu(submenuTitle)
-            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（清内存）"], "nothing from the first level again")
+            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（含已保存）"], "nothing from the first level again")
             XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])
             let ids = { (menu: NSMenu) in menu.items.compactMap { $0.representedObject as? String } }
             XCTAssertEqual(ids(menu), (0..<min(count, 2)).map { "\($0)" })
@@ -347,10 +356,13 @@ final class MenuTests: XCTestCase {
 
     func testPreferences() throws {
         fill()
-        XCTAssertEqual(titles(try preferences()), ["默认预选时长：7 天", "默认预选范围：当前项目", "启用全局快捷键（⌥⌘K）", "登录时自动启动"])
-        XCTAssertEqual(try preferences().items.map(\.isSeparatorItem), [false, false, true, false, false])
+        XCTAssertEqual(titles(try preferences()), ["默认预选时长：7 天", "最长授权上限：90 天", "默认预选范围：当前项目", "启用全局快捷键（⌥⌘K）", "登录时自动启动"])
+        XCTAssertEqual(try preferences().items.map(\.isSeparatorItem), [false, false, false, true, false, false])
         var durations = try submenu("默认预选时长", in: preferences())
-        XCTAssertEqual(titles(durations), ["30 分钟", "2 小时", "8 小时", "24 小时", "7 天（默认）", "资产类密钥和写入最长 2 小时"])
+        XCTAssertEqual(titles(durations), ["30 分钟", "24 小时", "7 天（默认）", "长期（90 天）", "资产类密钥和写入最长 30 分钟"])
+        let limits = try submenu("最长授权上限", in: preferences())
+        XCTAssertEqual(titles(limits), ["90 天（默认）", "365 天", "始终允许", "只用于普通变量的读取；调低后，已有授权按批准时间立即收紧"])
+        XCTAssertEqual(checked(limits), ["90 天（默认）"])
         XCTAssertEqual(checked(durations), ["7 天（默认）"])
         XCTAssertFalse(try item("资产类", in: durations).isEnabled)
         var scopes = try submenu("默认预选范围", in: preferences())
@@ -360,14 +372,24 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）"])
 
         var config = KeyOtterConfig()
-        (config.grantDurationSeconds, config.defaultScope) = (28800, .host)
+        (config.grantDurationSeconds, config.defaultScope) = (86400, .host)
         fill(config: config, startsAtLogin: true)
-        XCTAssertEqual(titles(try preferences()).prefix(2), ["默认预选时长：8 小时", "默认预选范围：整个应用"])
+        XCTAssertEqual(titles(try preferences()).prefix(3), ["默认预选时长：24 小时", "最长授权上限：90 天", "默认预选范围：整个应用"])
         durations = try submenu("默认预选时长", in: preferences())
         scopes = try submenu("默认预选范围", in: preferences())
-        XCTAssertEqual(checked(durations), ["8 小时"])
+        XCTAssertEqual(checked(durations), ["24 小时"])
         XCTAssertEqual(checked(scopes), ["整个应用"])
         XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）", "登录时自动启动"])
+
+        config.defaultGrantDuration = .longTerm
+        for limit in GrantLimit.allCases {
+            config.maxGrantDuration = limit
+            fill(config: config)
+            XCTAssertEqual(titles(try preferences()).prefix(2), ["默认预选时长：长期（\(limit.title)）", "最长授权上限：\(limit.title)"])
+            durations = try submenu("默认预选时长", in: preferences())
+            XCTAssertEqual(titles(durations), ["30 分钟", "24 小时", "7 天（默认）", "长期（\(limit.title)）", "资产类密钥和写入最长 30 分钟"])
+            XCTAssertEqual(checked(durations), ["长期（\(limit.title)）"])
+        }
     }
 
     func testQuickFillItemShowsTheStateOfTheHotKey() throws {
@@ -412,8 +434,22 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "age1demo")
 
         try perform(item("30 分钟", in: submenu("默认预选时长", in: preferences())))
+        XCTAssertEqual(try store.loadConfig().defaultGrantDuration, .halfHour)
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
         XCTAssertEqual(checked(try submenu("默认预选时长", in: preferences())), ["30 分钟"])
+        try perform(item("长期（90 天）", in: submenu("默认预选时长", in: preferences())))
+        XCTAssertEqual(try store.loadConfig().defaultGrantDuration, .longTerm)
+        XCTAssertEqual(try store.loadConfig().grantDuration, .ninetyDays)
+        XCTAssertEqual(titles(try preferences())[0], "默认预选时长：长期（90 天）")
+        for (title, limit) in [("始终允许", GrantLimit.always), ("365 天", .oneYear), ("90 天", .ninetyDays)] {
+            try perform(item(title, in: submenu("最长授权上限", in: preferences())))
+            XCTAssertEqual(try store.loadConfig().grantLimit, limit)
+            XCTAssertEqual(try store.loadConfig().defaultGrantDuration, .longTerm, "longTerm stays selected across limit changes")
+            XCTAssertEqual(try store.loadConfig().grantDuration, limit.duration, "resolves dynamically to the new limit")
+            XCTAssertEqual(titles(try preferences())[0], "默认预选时长：长期（\(limit.title)）")
+            XCTAssertEqual(checked(try submenu("默认预选时长", in: preferences())), ["长期（\(limit.title)）"])
+            XCTAssertEqual(checked(try submenu("最长授权上限", in: preferences())).count, 1)
+        }
         try perform(item("仅本次", in: submenu("默认预选范围", in: preferences())))
         XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
         try perform(item("整个应用", in: submenu("默认预选范围", in: preferences())))

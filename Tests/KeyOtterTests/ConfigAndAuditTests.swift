@@ -468,7 +468,7 @@ final class ConfigTests: MultiKeyTestCase {
         let recipient = try addKey("default", vaultDirectory: personal)
         try createVault(personal + "/a.yaml", for: recipient)
         try createVault(personal + "/prod.yaml", for: recipient)
-        try startService(deciding: .allow(.project, .twoHours))
+        try startService(deciding: .allow(.project, .halfHour))
         for file in ["a.yaml", "prod.yaml"] { XCTAssertEqual(try set(file, "URL", "u", "--risk", "config").stderr, "") }
         let log = store.auditLog.path
         let clean = { XCTAssertEqual(rename(log + ".kept", log), 0) }
@@ -491,7 +491,7 @@ final class ConfigTests: MultiKeyTestCase {
                 guard let request else { return }
                 presented.append(request)
                 XCTAssertEqual(chmod(log, 0o644), 0)
-                approvals.decide(request.id, .allow(.project, .twoHours))
+                approvals.decide(request.id, .allow(.project, .halfHour))
             }
             assertRefused(try read(file), "无法写入调用日志")
             XCTAssertEqual([prompts, unseals], [count + 1, count + 1])
@@ -499,7 +499,7 @@ final class ConfigTests: MultiKeyTestCase {
             XCTAssertEqual(service.status.keys.map(\.isUnlocked), [false])
             XCTAssertEqual(chmod(log, 0o600), 0)
         }
-        decide(.allow(.project, .twoHours))
+        decide(.allow(.project, .halfHour))
         for _ in 0..<2 { XCTAssertEqual(try read("a.yaml").stdout.split(separator: "\n").sorted(), ["ONE=v", "URL=u"]) }
         XCTAssertEqual(prompts, 3)
         XCTAssertEqual(try self.log(2), ["agent read granted touch_id ONE,URL", "agent read allowed grant ONE,URL"], "once each")
@@ -530,7 +530,7 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(try log(2), ["agent read granted touch_id ONE", "agent read allowed grant ONE"])
         let granted = try XCTUnwrap(events().suffix(2).first)
         XCTAssertEqual([granted.scope?.rawValue, granted.duration, granted.risk?.rawValue], ["host", "7d", "standard"])
-        decide(.allow(.host, .twoHours))
+        decide(.allow(.host, .halfHour))
         XCTAssertEqual(try set("a.yaml", "TWO", "w").stderr, "")
         for _ in 0..<2 { service.lockForScreenSleep() }
         XCTAssertEqual(try log(2), ["agent write granted touch_id TWO", "app lock allowed none "], "once, not for every event")
@@ -698,7 +698,7 @@ final class ConfigTests: MultiKeyTestCase {
     func testTurningASecretIntoConfig() throws {
         let recipient = try addKey("default", vaultDirectory: personal)
         try createVault(personal + "/web/prod.yaml", ["ONE": "1"], for: recipient)
-        try startService(deciding: .allow(.host, .twoHours))
+        try startService(deciding: .allow(.host, .halfHour))
         decide(.once)
         XCTAssertEqual(try set("web/prod.yaml", "TWO", "2").stderr, "")
         XCTAssertEqual(try keyotter("risk", "--file", "web/prod.yaml", "ONE", "asset").stderr, "")
@@ -743,7 +743,7 @@ final class ConfigTests: MultiKeyTestCase {
         for (file, risk) in [("prod/app.yaml", RiskLevel.asset), ("web/dev.yaml", .standard)] {
             for command in ["risk", "set"] {
                 try createVault(personal + "/" + file, for: recipient)
-                decide(.allow(.project, .twoHours))
+                decide(.allow(.project, .halfHour))
                 XCTAssertEqual(try set(file, "ONE", "w").stderr, "")
                 XCTAssertEqual(try read(file).stdout, "ONE=w\n")
                 XCTAssertEqual(Set(service.status.grants.map(\.risk)), [risk])

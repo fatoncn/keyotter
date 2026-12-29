@@ -411,7 +411,7 @@ final class KeyMetaWindowTests: XCTestCase {
         let heights = try (1...3).map { height(try vaults(1, $0)) }
         XCTAssertLessThan(heights[0], heights[1])
         XCTAssertLessThan(heights[1], heights[2])
-        XCTAssertLessThan(heights[2], 580)
+        XCTAssertLessThan(heights[2], 608)
         XCTAssertLessThan(height(try vaults(1, 3, description: nil)), heights[2] - 30, "no empty second line")
         XCTAssertEqual(height(try vaults(1, 3, name: nil, description: nil)), heights[2], accuracy: 12)
     }
@@ -465,7 +465,7 @@ final class KeyMetaWindowTests: XCTestCase {
         vaults.append(VaultSummary(path: "/v/c.yaml", keys: vaults[0].keys))
         XCTAssertEqual(ApprovalSummary(request(vaults)).overview, "共 3 个保险库 · 6 个变量")
         XCTAssertEqual(ApprovalSummary(request(vaults)).overlapNote, "同名变量以后面的文件为准")
-        XCTAssertTrue(ApprovalSummary(request(vaults)).note(for: .session, lasting: .twoHours).contains("这 6 个变量"))
+        XCTAssertTrue(ApprovalSummary(request(vaults)).note(for: .session, lasting: .halfHour).contains("这 6 个变量"))
     }
 
     func testTheWindowStaysOnTheScreen() {

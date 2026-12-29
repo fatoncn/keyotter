@@ -8,7 +8,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter status
   keyotter init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
   keyotter recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
+  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|24h|7d|max>] [--max-grant-ttl <90d|365d|always>] [--default-scope <once|session|project|host>]
   keyotter config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   keyotter list [-v <密钥库> | --all]
   keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
@@ -21,7 +21,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
                 [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
   keyotter revoke (--all | --id <授权编号>)
-  keyotter lock                          收回全部授权并清除内存中的主密钥
+  keyotter lock                          清除内存中的主密钥，收回资产类和写入授权；普通变量的读取授权保留，要全部收回用 revoke --all
   keyotter log [--limit <条数>] [--json]  查看本机调用日志，默认最近 50 条
 
 -p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
@@ -50,8 +50,8 @@ AI agent 调用规范（你组装请求，人只把关）：
      session  只限本会话
      project  同一应用里，在同一项目目录下的会话；当前目录不能当作项目时，自动收窄为 session
      host     整个应用的所有会话；不要主动要求，除非用户明说
-   默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长 7 天，锁屏后仍有效。
-   资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
+   默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长为用户设的上限（出厂 90 天），锁屏后仍有效；project 和 host 的授权在重启后也有效，首次读取由用户用一次 Touch ID 恢复，不弹窗。
+   资产类总是预选 once，不能选 host，最长 30 分钟，锁屏即失效；写入同样最长 30 分钟、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
@@ -488,7 +488,12 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?, pushes: Boo
         try write(.risk(file: file, change: change, hints: RequestHints(reason: reason)), pushes: pushes)
     } else {
         try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) { _ in
-            guard let value else { return try vault.levels.apply(change) }
+            guard let value else {
+                try vault.levels.apply(change)
+                // Without the app, the next start finds the new level by itself.
+                do { try applyToGrants { true } } catch { fputs("keyotter: 等级已保存，但没有确认应用到已有授权：\(error.localizedDescription)\n", stderr) }
+                return
+            }
             let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
             try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
         }
@@ -717,16 +722,43 @@ func showLog(_ options: inout Options) throws {
 
 /// Says so when some grants are shorter than the preference.
 func limitNote(_ config: KeyOtterConfig) -> String {
-    config.grantDuration.isAllowed(for: .asset, .read) ? "" : "；资产类密钥和写入最长 \(GrantDuration.strictLimit.title)"
+    config.grantDuration <= .strictLimit ? "" : "；资产类密钥和写入最长 \(GrantDuration.strictLimit.title)"
+}
+
+/// Leaves it to the app, or does it here when the app is not running.
+/// - Parameter offline: returns false, without having done anything, when the app has been started in the meantime.
+/// - Returns: the app's answer, or nil when it was done here.
+func askOrDo(_ request: AgentRequest, offline: () throws -> Bool) throws -> AgentResponse? {
+    for _ in 0..<3 {
+        do { return try ask(request) } catch let error as KeyOtterError where error == AgentClient.notRunning {
+            if try offline() { return nil }
+        }
+    }
+    throw KeyOtterError("KeyOtter.app 正在启动或退出，请稍后重试")
+}
+
+/// Lets the running app apply what this process has just changed to its grants, or does it for the next start. The change
+/// itself is done, and the app also looks for it by itself before every use. Throws unless memory and `grants.json` both follow it.
+func applyToGrants(offline: () throws -> Bool) throws {
+    guard let answer = try askOrDo(.status, offline: offline) else { return }
+    guard case .status(let status) = answer, status.areGrantsSaved == true else {
+        throw KeyOtterError("磁盘上的授权记录未能更新，请检查数据目录权限并重试，或执行 keyotter revoke --all")
+    }
 }
 
 func configure(_ options: inout Options) throws {
     let directory = try options.value("--vault-dir")
     let duration = try options.value("--grant-ttl").map { name in
-        guard let duration = GrantDuration(shortName: name) else {
-            throw UsageError(message: "--grant-ttl 只能是 \(GrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
+        guard let duration = DefaultGrantDuration(shortName: name) else {
+            throw UsageError(message: "--grant-ttl 只能是 \(DefaultGrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
         }
         return duration
+    }
+    let limit = try options.value("--max-grant-ttl").map { name in
+        guard let limit = GrantLimit(rawValue: name) else {
+            throw UsageError(message: "--max-grant-ttl 只能是 \(GrantLimit.allCases.map(\.rawValue).joined(separator: "、"))")
+        }
+        return limit
     }
     let scope = try options.value("--default-scope").map { name in
         guard let scope = GrantScope(rawValue: name) else {
@@ -744,7 +776,7 @@ func configure(_ options: inout Options) throws {
     }
     guard key == nil || bound != nil else { throw UsageError(message: "--key 只能与 --bind-vault 一起使用") }
     guard directory == nil || bound != nil else { throw UsageError(message: "--vault-dir 需要与 --bind-vault <名称> 一起使用") }
-    guard bound != nil || duration != nil || scope != nil || unbound != nil || preferred != nil else {
+    guard bound != nil || duration != nil || limit != nil || scope != nil || unbound != nil || preferred != nil else {
         throw UsageError(message: "config 至少需要一个设置项")
     }
     let saved = try KeyStore.standard.updateConfig {
@@ -753,18 +785,25 @@ func configure(_ options: inout Options) throws {
         }
         if let unbound { try $0.unbind(unbound) }
         if let preferred { try $0.chooseDefaultVault(preferred) }
-        if let duration { $0.grantDurationSeconds = duration.rawValue }
+        if let duration { $0.defaultGrantDuration = duration }
+        if let limit { $0.maxGrantDuration = limit }
         if let scope { $0.defaultScope = scope }
+    }
+    var failure: Error?
+    if limit != nil || unbound != nil {
+        do { try applyToGrants { try KeyStore.standard.applyConfigToSavedGrants() } } catch { failure = error }
     }
     if let bound { try describeBinding(of: bound) }
     if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
     if preferred != nil, let vault = saved.effectiveDefaultVault {
         print("默认密钥库：\(vault.name)（\(DisplayText.plain(vault.path))），读取和运行不写 -v 时使用")
     }
-    if duration != nil { print("默认预选时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
+    if duration != nil { print("默认预选时长：\(saved.grantDurationTitle)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
+    if limit != nil, failure == nil { print("最长授权上限：\(saved.grantLimit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧") }
     if scope != nil {
         print("默认预选范围：\(saved.preselectedScope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用")
     }
+    if let failure { throw KeyOtterError("设置已保存，但没有确认应用到已有授权：\(failure.localizedDescription)") }
 }
 
 func showStatus() throws {
@@ -777,11 +816,12 @@ func showStatus() throws {
         print("密钥库 \(vault.name)\(vault.name == preferred ? "（默认）" : "")：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
     }
     for sync in status.syncs { print("云同步 \(sync.vaultName)：\(sync.note)") }
-    print("默认预选时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
+    print("默认预选时长：\(config.grantDurationTitle)\(config.defaultGrantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
+    print("最长授权上限：\(config.grantLimit.title)\(config.grantLimit == .standard ? "（默认）" : "")")
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == KeyOtterConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
         let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
-        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · PID \(grant.ownerPID)")
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)")
     }
 }
 
@@ -847,12 +887,19 @@ func main(_ arguments: [String]) throws {
         let id = try options.value("--id")
         guard options.flag("--all") != (id != nil) else { throw UsageError(message: "revoke 需要 --all 或 --id 之一") }
         try options.finish()
-        _ = try ask(.revoke(id: id))
+        _ = try askOrDo(.revoke(id: id)) {
+            guard id == nil else { throw AgentClient.notRunning }
+            // Without the app nothing is in memory, only in the file.
+            let result = Result { try KeyStore.standard.deleteSavedGrants() }
+            if case .success(false) = result { return false }
+            try recorded(.revoke) { _ in _ = try result.get() }
+            return true
+        }
         print("已撤销")
     case "lock":
         try options.finish()
         _ = try ask(.lock)
-        print("已收回全部免弹授权，并清除内存中的全部主密钥")
+        print("已清除内存中的全部主密钥，并收回资产类和写入授权。普通变量的读取授权保留，要全部收回请执行 keyotter revoke --all")
     case "log": try showLog(&options)
     case "--internal-sops-key":
         let key = try client().fetchSopsKey(nonce: options.positional("编号"))

@@ -86,7 +86,7 @@ open /Applications/KeyOtter.app
 
 - **Automatic reminder & manual check**: when a newer stable release is available, KeyOtter displays a non-activating panel in the top right corner (at most once every 30 days). You can also click 「检查更新…」 (Check for Updates…) in the menu bar at any time to bypass the 30-day cooldown.
 - **Verified replacement**: clicking 「立即更新并重启」 (Update & Restart) downloads the `.zip` and `.zip.sig`, verifies the raw `.zip` bytes with the built-in Ed25519 public key **before** extraction, checks bundle layout, zero symlinks, hardened-runtime code signatures across architectures, and version metadata, and stages `.KeyOtter.app.new.<pid>` in the target directory before exiting and relaunching. If writing to `/Applications` is denied (missing write permission or macOS **App Management** TCC), KeyOtter keeps the running daemon and in-memory grants intact and prompts you to install via `.pkg` or allow KeyOtter under **System Settings → Privacy & Security → App Management**.
-- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected** (coming from v1.0.0, read the note below first). Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
+- **Restart impact**: restarting clears memory. `project` and `host` grants for reading `standard` variables are kept: the first read afterwards takes one Touch ID and no approval window. All other grants need a new approval. Meanwhile, **master keys and vault configurations are unaffected** (coming from v1.0.0, read the note below first). Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
 
 > **Before upgrading from v1.0.0 to v1.1.0 or later**, look into `~/Library/Application Support/KeyOtter`. If it has a `keystore.json`, or a `defaultVaultDir` in `config.json`, quit KeyOtter and move them as described in the [changelog for 1.1.0](./CHANGELOG.md#110---2026-12-29) first. Otherwise the new version cannot find that master key or vault directory. The in-app update does not remind you. With neither of them, or once they are moved, update right away.
 >
@@ -123,15 +123,18 @@ Copied secrets are marked so that clipboard managers following [nspasteboard.org
 
 ### Preferences
 
-All of them are in the menu bar menu: the vault directories under 「密钥库」 (vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 2 hours at most, whatever is selected here.
+All of them are in the menu bar menu: the vault directories under 「密钥库」 (vaults), the rest under 「偏好设置」 (preferences). Changes apply to new requests at once and leave existing grants alone, except for a lower maximum duration. Duration and scope are only preselected, and you can change both in every approval window. Grants for `asset` variables and for writes last 30 minutes at most, whatever is selected here.
 
 | Setting | Choices | Command line |
 | --- | --- | --- |
 | 默认密钥库 (preferred vault directory) | Any bound vault directory | `keyotter config --default-vault <name>` |
-| 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default) | `keyotter config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
+| 默认预选时长 (preselected duration) | 30 minutes, 24 hours, 7 days (default), long-term (follows maximum duration) | `keyotter config --grant-ttl <30m\|24h\|7d\|max>` |
+| 最长授权上限 (maximum duration) | 90 days (default), 365 days, always | `keyotter config --max-grant-ttl <90d\|365d\|always>` |
 | 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `keyotter config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
 | 登录时自动启动 (start at login) | On, off | — |
+
+The maximum duration is only about reading `standard` variables. The fourth duration slot in the approval window and the long-term (`max`) preference follow it (90 days, 365 days, or always). Lowering it tightens existing grants at once, counted from when they were approved, and revokes those that are already over. Raising it again does not bring them back.
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
@@ -139,7 +142,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
-While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
+While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
 
 ## Best Practices
 
@@ -237,8 +240,9 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 | --- | --- | --- | --- |
 | By default | Never, only variable by variable | Every other file | Any directory or file name inside the vault directory contains `prod` or `production` |
 | Stored | In **plain text**, in `.keyotter.json` | Encrypted by SOPS | Encrypted by SOPS |
-| Reading | No prompt, only logged | Approved, for 7 days at most | Approved, for 2 hours at most |
+| Reading | No prompt, only logged | Approved, for your maximum duration at most (90 days by default) | Approved, for 30 minutes at most |
 | Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
+| Restarting KeyOtter or the Mac | Not affected | `project` and `host` reads come back with one Touch ID, others end | Grants end |
 | Can be opened to `host` | Needs no grant | Yes | No |
 | Preselected | No prompt | Your preferences for reading, `once` for writing | `once` |
 
@@ -246,7 +250,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 > **`config` is not encrypted.** Its values are written to `.keyotter.json` in plain text and synced through Git, so the vault repository must stay **private**. Real credentials (passwords, tokens, private keys, connection strings with a password) must be `standard` or `asset`.
 > If a real secret ends up in `config`, raising its level **does not erase the old plain text from Git history**: rotate the secret at once and clean up the history.
 
-For encrypted variables, write grants last 2 hours at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
+For encrypted variables, write grants last 30 minutes at most and end when the screen locks, whatever the level. One `asset` variable makes the whole request `asset`, so pick variables with `--only`.
 
 ```sh
 keyotter risk -p webapp -e dev                          # every variable's level and where it comes from
@@ -305,11 +309,12 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 | `host` | Rarely needed; you trust every session in the application | Chosen in the window | Every session in that terminal, editor or orchestrator |
 
 - Grants cover only the approved variables. Other variables and writes need their own approval.
-- Choose 30 minutes, 2 hours, 8 hours, 24 hours or 7 days in the window. Approving a variable again never shortens an existing grant.
+- Choose 30 minutes, 24 hours, 7 days, or your current maximum duration (90 days by default, or 365 days / always) in a single row of 4 options in the window. Approving a variable again never shortens an existing grant. "Always" only removes the time limit; everything else below that ends a grant still does.
+- **After a restart**, `project` and `host` grants for reading `standard` variables are still valid, whether KeyOtter was updated or the Mac restarted. The first read asks for one Touch ID without an approval window, and the remaining time goes on. Grants recognize an application by its code signature, so a terminal or orchestrator may restart or update as well; an ad-hoc signed program needs a new approval for every new build. For shells and interpreters such as `python` or `node` that macOS starts directly, `host` grants end with the process, while `project` grants can be kept.
 - **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
 - Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.
 - Any change to a vault file, including `git pull` and `keyotter set`, ends its read grants, and the next use asks again.
-- To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（清内存）」), or run `keyotter lock`.
+- To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（含已保存）」), or run `keyotter revoke --all`, which also works while the app is not running. If the saved grants on disk cannot be updated, both say so: check the permissions of the data directory and try again. `keyotter lock` does the same as locking the screen and keeps `standard` reads.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
 ### 7. More devices and other platforms
@@ -354,9 +359,10 @@ keyotter sync                                    # push now and wait; or -v <dir
 keyotter run -p webapp -e dev -- <command>       # inject and run
 keyotter revoke --all                            # or --id <grant>
 keyotter log                                     # calls logged on this Mac; or --limit <n>, --json
-keyotter lock                                    # revoke everything and wipe the keys
+keyotter lock                                    # wipe the keys, revoke asset and write grants; standard reads stay
 keyotter config --default-vault work             # the one to read from and run with when there is no -v
 keyotter config --grant-ttl 30m --default-scope once
+keyotter config --max-grant-ttl 365d             # the longest for reading standard variables; lowering it tightens existing grants
 keyotter init -v work --vault-dir ~/work-secrets               # or import
 keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-vault work
 ```
@@ -388,7 +394,8 @@ KeyOtter keeps plaintext secrets off the disk and out of command-line arguments 
 - **Reading `config` variables.** They are plain text. Any program of the same user can read and change `.keyotter.json` directly, without a prompt and without a trace in the log.
 - **Changes to the call log.** It helps you look back and is not tamper-proof: programs of the same user can change or delete it, and decrypting with `sops` directly is not logged.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.
-- **`standard` values in memory.** While a grant for reading `standard` variables is valid, up to 7 days, the approved values stay in the memory of `KeyOtter.app`, also while the screen is locked. They are never written to a file and are wiped when the grant ends or its session exits. Master keys and `asset` grants are still cleared on every lock. macOS may move memory to its encrypted swap file or a hibernation image.
+- **`standard` values in memory.** While a grant for reading `standard` variables is valid, the approved values stay in the memory of `KeyOtter.app`, also while the screen is locked. They are never written to a file and are wiped when the grant ends or its session exits. Master keys and `asset` grants are still cleared on every lock. macOS may move memory to its encrypted swap file or a hibernation image.
+- **Putting back an old grant file.** Every grant in `grants.json` is signed with a subkey of the master key, so any change is noticed when it is restored: the grant is discarded and the approval window asks again. A program that can write files as you could, however, put back an unchanged older file with grants that you approved and **later revoked or tightened**, and their signatures are still good. Even then, restoring takes your Touch ID, the caller, scope, vault contents and level must be what they were, and the time still counts from the original approval under the current maximum. Cancel a prompt to restore grants (「恢复…已批准的普通读取授权」) that you did not expect.
 - **Memory remnants.** Buffers for master keys and values are wiped, but copies made while decrypting or inside system frameworks cannot be guaranteed.
 
 ## Privacy & Uninstalling
@@ -404,6 +411,7 @@ Local data lives in `~/Library/Application Support/KeyOtter/`:
 
 - `keys/<name>.json`: one file per master key, sealed by this Mac's Secure Enclave and useless on any other machine.
 - `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
+- `grants.json`: `project` and `host` grants for reading `standard` variables, with vault paths and digests, variable names, the application's signing requirement, project directories, approval times and signatures. No values, master keys or derived keys. Only your user can read it (`0600`), and the app reads it once, when it starts. To revoke grants, use `keyotter revoke --all`. Deleting this file by hand is reliable only while the app is stopped: while it runs, its memory counts, and the next change to a grant writes the file again.
 - `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
 
 `audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. A sync that deletes something gets a second line once it is confirmed. When the log cannot be written, `keyotter sync` and pushing from the menu are refused; the automatic push after a write goes on. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
