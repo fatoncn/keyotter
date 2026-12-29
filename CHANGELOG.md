@@ -4,16 +4,27 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [1.3.0] - 2026-12-30
+
+**启动时用 Touch ID 一次恢复已保存的授权，菜单里的授权更易读。`keyotter run` 现在必须写明用途。**
+
+### 新增
+
+- **启动时自动恢复已保存的授权**：KeyOtter 启动后，如果有「当前项目」或「整个应用」的普通读取授权待恢复，会请你用 Touch ID 恢复，每把主密钥一次，恢复完立即擦除主密钥。取消、超时或锁屏都不会报错，授权仍然保留，首次读取时再恢复。
+- 偏好「启动时自动恢复已保存授权」，默认开启。可在「偏好设置」里关闭，或用 `keyotter config --restore-on-launch <on|off>`；`keyotter status` 会显示当前设置。
+- 菜单「授权管理与收回」在有待恢复的授权时，显示「立即恢复已保存授权」。
+- 恢复期间到达的读取请求会排队等待，恢复后直接使用，不会再要一次 Touch ID。
 
 ### 修复
 
-- **重启后待恢复的授权显示应用名**：菜单和 `keyotter status` 不再只显示 `com.example.ide` 这样的程序标识，而是显示已安装应用的名称；找不到应用时仍显示标识。原标识保留在菜单的悬停提示和 `keyotter status` 里。
+- **重启后待恢复的授权显示应用名**：菜单和 `keyotter status` 不再只显示 `com.example.ide` 这样的程序标识，而是显示已安装应用的名称；找不到应用时仍显示标识。恢复后名称保持不变，原标识保留在菜单的悬停提示和 `keyotter status` 里。
 
 ### 变更
 
 - **`keyotter run` 必须写 `--reason <用途>`**：说明读取密钥的用途，显示在审批弹窗里。缺少、留空或超过 120 字符时报参数错误（退出码 2），不弹窗。已有脚本和 AI agent 规则里不带 `--reason` 的 `keyotter run` 需要补上。`set`、`rm`、`risk`、`sync` 的 `--reason` 仍然选填。
 - **菜单里的授权更易读**：保险库改用 `库名:目录/文件` 的写法。太长时先省略外层目录，再缩短变量名，尽量完整保留应用名、库名和文件名。完整路径和变量名仍在悬停提示里。
+- 首次读取时用 Touch ID 恢复授权，会一并恢复同一把主密钥名下其他保险库的已保存授权。
+- 没有绑定具体进程的授权，在菜单提示和 `keyotter status` 里显示「按应用签名匹配」，不再显示「宿主未运行」。
 
 ## [1.2.1] - 2026-12-29
 
@@ -423,6 +434,10 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[1.3.0]: https://github.com/fatoncn/keyotter/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/fatoncn/keyotter/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/fatoncn/keyotter/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/fatoncn/keyotter/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/fatoncn/keyotter/releases/tag/v1.0.0
 [0.10.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.9.0

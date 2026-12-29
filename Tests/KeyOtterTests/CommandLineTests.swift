@@ -16,7 +16,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符", "[--scope <范围>] --reason <用途> -- <命令>", "run 必填 --reason", "写操作可以不写",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
-            "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 30 分钟", "--grant-ttl <30m|24h|7d|max>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
+            "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "KeyOtter 启动时请用户用 Touch ID 恢复", "--restore-on-launch <on|off>", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 30 分钟", "--grant-ttl <30m|24h|7d|max>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | keyotter set -p", "keyotter risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "keyotter log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
@@ -462,6 +462,31 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         }
     }
 
+    func testRestoringOnLaunchCanBeTurnedOff() throws {
+        let store = KeyStore(directory: directory)
+        XCTAssertTrue(KeyOtterConfig().restoresGrantsOnLaunch)
+        for (name, isOn, note) in [("off", false, "关闭"), ("on", true, "开启")] {
+            let output = try cli("config", "--restore-on-launch", name)
+            XCTAssertEqual(output.status, 0, output.stderr)
+            XCTAssertTrue(output.stdout.hasPrefix("启动时自动恢复已保存授权：\(note)，"), output.stdout)
+            XCTAssertEqual(try store.loadConfig().restoreGrantsOnLaunch, isOn)
+            XCTAssertEqual(try store.loadConfig().restoresGrantsOnLaunch, isOn)
+        }
+        XCTAssertEqual(try cli("config", "--restore-on-launch", "off", "--grant-ttl", "24h").status, 0)
+        for value in ["yes", "ON", "true", ""] {
+            let output = try cli("config", "--restore-on-launch", value)
+            XCTAssertEqual(output.status, 2, value)
+            XCTAssertTrue(output.stderr.hasPrefix("keyotter: --restore-on-launch 只能是 on 或 off\n"), output.stderr)
+        }
+        XCTAssertEqual(try cli("config", "--restore-on-launch").status, 2)
+        XCTAssertFalse(try store.loadConfig().restoresGrantsOnLaunch, "unchanged")
+        for damaged in [#""off""#, "0.5", "null", "{}", "[]"] {
+            try writeConfig("{\"restoreGrantsOnLaunch\":\(damaged),\"grantDurationSeconds\":86400}")
+            XCTAssertTrue(try store.loadConfig().restoresGrantsOnLaunch, damaged)
+            XCTAssertEqual(try store.loadConfig().defaultGrantDuration, .oneDay, damaged)
+        }
+    }
+
     func testEveryScopeCanBePreferred() throws {
         XCTAssertEqual(KeyOtterConfig.selectableScopes, [.once, .session, .project, .host])
         let store = KeyStore(directory: directory)
@@ -523,7 +548,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try service.start()
         defer { service.stop() }
         let initial = try cli("status").stdout
-        XCTAssertTrue(initial.contains("默认预选时长：7 天（默认）；资产类密钥和写入最长 30 分钟\n最长授权上限：90 天（默认）\n默认预选范围：当前项目（默认）\n"), initial)
+        XCTAssertTrue(initial.contains("默认预选时长：7 天（默认）；资产类密钥和写入最长 30 分钟\n最长授权上限：90 天（默认）\n默认预选范围：当前项目（默认）\n启动自动恢复：开启（默认）\n"), initial)
 
         let vaults = directory + "/vaults"
         try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)
@@ -539,8 +564,9 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let changed = try cli("status").stdout
         XCTAssertTrue(changed.contains("密钥库 default（默认）：\(vaults) · 主密钥 default\n云同步 default：仅本地（未初始化 Git）\n默认预选时长：30 分钟\n最长授权上限：90 天（默认）\n默认预选范围：仅本次\n"), changed)
 
-        XCTAssertEqual(try cli("config", "--grant-ttl", "max", "--max-grant-ttl", "365d").status, 0)
+        XCTAssertEqual(try cli("config", "--grant-ttl", "max", "--max-grant-ttl", "365d", "--restore-on-launch", "off").status, 0)
         let longTerm = try cli("status").stdout
+        XCTAssertTrue(longTerm.contains("\n启动自动恢复：关闭\n"), longTerm)
         XCTAssertTrue(longTerm.contains("默认预选时长：长期（365 天）；资产类密钥和写入最长 30 分钟\n最长授权上限：365 天\n"), longTerm)
 
         XCTAssertEqual(try cli("config", "--unbind-vault", "default", "--default-scope", "session", "--grant-ttl", "30m").status, 0)

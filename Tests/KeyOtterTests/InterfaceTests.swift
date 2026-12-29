@@ -215,6 +215,23 @@ final class MenuTests: XCTestCase {
         assertIsTidy(menu)
     }
 
+    func testSavedGrantsCanBeRestoredFromTheMenu() throws {
+        for (count, title) in [(1, "授权管理与收回"), (3, "更多授权与收回")] {
+            var grants = grants(count)
+            fill(.locked, grants: grants, config: demoConfig)
+            XCTAssertFalse(titles(try submenu(title)).contains("立即恢复已保存授权"), "all of them are in memory")
+            grants[0] = .init(
+                id: "0", scope: .host, label: "整个 Orca", ownerPID: 0, keyName: "default", vaultName: "default",
+                vaultPath: "/Users/demo/vaults/app0/staging.yaml", operation: .read, keys: ["A"], secondsLeft: 604799, isDormant: true
+            )
+            fill(.locked, grants: grants, config: demoConfig)
+            XCTAssertEqual(titles(try submenu(title)).suffix(2), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
+            XCTAssertFalse(titles(menu).contains("立即恢复已保存授权"))
+            XCTAssertTrue(try item("整个 Orca", in: menu).toolTip?.hasSuffix("\n重启前批准，可从菜单或首次读取时用 Touch ID 恢复") == true)
+            assertIsTidy(menu)
+        }
+    }
+
     func testCommandLReachesBothFormsOfTheSubmenu() throws {
         _ = NSApplication.shared  // dispatches key equivalents
         let directory = try makeTestDirectory()
@@ -373,8 +390,8 @@ final class MenuTests: XCTestCase {
 
     func testPreferences() throws {
         fill()
-        XCTAssertEqual(titles(try preferences()), ["默认预选时长：7 天", "最长授权上限：90 天", "默认预选范围：当前项目", "启用全局快捷键（⌥⌘K）", "登录时自动启动"])
-        XCTAssertEqual(try preferences().items.map(\.isSeparatorItem), [false, false, false, true, false, false])
+        XCTAssertEqual(titles(try preferences()), ["默认预选时长：7 天", "最长授权上限：90 天", "默认预选范围：当前项目", "启用全局快捷键（⌥⌘K）", "启动时自动恢复已保存授权", "登录时自动启动"])
+        XCTAssertEqual(try preferences().items.map(\.isSeparatorItem), [false, false, false, true, false, false, false])
         var durations = try submenu("默认预选时长", in: preferences())
         XCTAssertEqual(titles(durations), ["30 分钟", "24 小时", "7 天（默认）", "长期（90 天）", "资产类密钥和写入最长 30 分钟"])
         let limits = try submenu("最长授权上限", in: preferences())
@@ -386,10 +403,10 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次", "资产类密钥始终预选仅本次，且不可选整个应用"])
         XCTAssertEqual(checked(scopes), ["当前项目（默认）"])
         XCTAssertFalse(try item("资产类", in: scopes).isEnabled)
-        XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）"])
+        XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）", "启动时自动恢复已保存授权"])
 
         var config = KeyOtterConfig()
-        (config.grantDurationSeconds, config.defaultScope) = (86400, .host)
+        (config.grantDurationSeconds, config.defaultScope, config.restoreGrantsOnLaunch) = (86400, .host, false)
         fill(config: config, startsAtLogin: true)
         XCTAssertEqual(titles(try preferences()).prefix(3), ["默认预选时长：24 小时", "最长授权上限：90 天", "默认预选范围：整个应用"])
         durations = try submenu("默认预选时长", in: preferences())
@@ -478,6 +495,11 @@ final class MenuTests: XCTestCase {
         try perform(item("启用全局快捷键", in: preferences()))
         XCTAssertTrue(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertNotEqual(hotKey.state, .off, "takes effect without a restart")
+        for isOn in [false, true] {
+            try perform(item("启动时自动恢复已保存授权", in: preferences()))
+            XCTAssertEqual(try store.loadConfig().restoresGrantsOnLaunch, isOn)
+            XCTAssertEqual(try item("启动时自动恢复已保存授权", in: preferences()).state, isOn ? .on : .off)
+        }
         // Neither the directory nor the binding of any vault changes, so nothing can conflict.
         try store.bind("work", directory + "/work")
         let before = try store.loadConfig()
