@@ -140,6 +140,14 @@ final class Recorder<Value>: @unchecked Sendable {
     var values: [Value] { lock.withLock { stored } }
 }
 
+/// Time that passes only when a test says so.
+final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: TimeInterval = 0
+    var now: TimeInterval { lock.withLock { time } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { time += seconds } }
+}
+
 struct Output {
     let status: Int32
     let stdout: String

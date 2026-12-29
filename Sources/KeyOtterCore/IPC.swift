@@ -289,7 +289,8 @@ public struct AgentClient {
             throw Self.notRunning
         }
         defer { close(fd) }
-        UnixSocket.setTimeout(300, on: fd)
+        // Longer than the approval queue keeps a request, so that its own error arrives first.
+        UnixSocket.setTimeout(3660, on: fd)
         let server = try Peer(socket: fd)
         guard server.euid == geteuid(), trust(server) else { throw KeyOtterError("socket 另一端不是配套的 KeyOtter.app，已中止") }
         try Frame.send(request, to: fd)

@@ -106,6 +106,35 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(output.stderr.contains("超时"))
     }
 
+    func testAllowingAtTheLastMomentLeavesTimeForTouchID() throws {
+        final class TimingSealer: KeySealer, @unchecked Sendable {
+            let inner = InMemoryKeySealer()
+            let timeouts = Recorder<TimeInterval>()
+            func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
+            func unseal(
+                _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+            ) throws -> SecretBuffer {
+                timeouts.append(timeout)
+                return try inner.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
+            }
+        }
+        let (clock, sealer) = (TestClock(), TimingSealer())
+        try startService(deciding: .once, approvalTimeout: 600, now: { clock.now }, sealer: sealer)
+        let path = try vault("a.env", ["ONE": "v"])
+        for (waited, left) in [(100.0, 500.0), (598, 60)] {
+            service.approvals.onPresent = { [approvals = service.approvals] in
+                guard let request = $0 else { return }
+                clock.advance(waited)
+                approvals.decide(request.id, .once)
+            }
+            XCTAssertEqual(try cli("run", "--file", path, "--", "/usr/bin/true").stderr, "")
+            XCTAssertEqual(sealer.timeouts.values.last, left)
+        }
+        // A quick fill has no window to read.
+        XCTAssertEqual(try service.decryptKeyForQuickFill(vaultPath: path, key: "ONE"), "v")
+        XCTAssertEqual(sealer.timeouts.values.last, 120)
+    }
+
     func testSetUpdatesExistingVault() throws {
         try startService(deciding: .once)
         let path = try vault("a.yaml", ["ONE": "old", "TWO": "keep"])

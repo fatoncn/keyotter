@@ -5,7 +5,7 @@ import Foundation
 /// master key only while a grant that uses it is active. Approved `standard` reads do not: they keep
 /// their own values, which is why they can outlive a screen lock.
 public final class AgentService: @unchecked Sendable {
-    public let approvals = ApprovalQueue()
+    public let approvals: ApprovalQueue
     /// Called off the main thread whenever `status` may have changed.
     public var onChange: (@Sendable () -> Void)?
     /// Called on every lock, whoever asked for it, on the thread that asked.
@@ -41,7 +41,7 @@ public final class AgentService: @unchecked Sendable {
         store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool
     ) {
         self.init(
-            store: store, sealer: sealer, sops: sops, trust: trust, approvalTimeout: 120, now: monotonicNow,
+            store: store, sealer: sealer, sops: sops, trust: trust, approvalTimeout: 600, now: monotonicNow,
             readChain: { ProcessInspector.chain(from: $0) }
         )
     }
@@ -60,6 +60,7 @@ public final class AgentService: @unchecked Sendable {
         self.now = now
         self.gitSync = gitSync
         policy = SessionPolicyStore(now: now)
+        approvals = ApprovalQueue(now: now)
     }
 
     public func start() throws {
@@ -614,7 +615,7 @@ public final class AgentService: @unchecked Sendable {
         let label = ApprovalSummary.label(forVault: vault.path, in: config.allVaults)
         let secret = try unseal(
             masterKey.sealed, reason: "填入密钥 \(DisplayText.plain(key))（\(label.name) · 主密钥 \(masterKey.name)）",
-            timeout: approvalTimeout, generation: generation
+            timeout: min(approvalTimeout, 120), generation: generation
         )
         record.event.auth = .touchID
         defer {
@@ -661,7 +662,9 @@ public final class AgentService: @unchecked Sendable {
             shortcut: reuse,
             authorize: { scope, duration, remaining in
                 let reason = ApprovalSummary(request).authenticationReason
-                let secret = try unseal(sealed, reason: reason, timeout: remaining, generation: generation)
+                // Whoever allows it at the last moment still has time for Touch ID.
+                let timeout = max(remaining, min(approvalTimeout, 60))
+                let secret = try unseal(sealed, reason: reason, timeout: timeout, generation: generation)
                 defer { finish(with: secret) }
                 (record.event.auth, record.event.result) = (.touchID, .granted)
                 (record.event.scope, record.event.duration) = (scope, scope == .once ? nil : duration.shortName)

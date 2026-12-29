@@ -97,7 +97,8 @@ public enum ApprovalDecision: Equatable, Sendable {
 }
 
 /// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
-/// has finished. Callers block on their own thread and always return by the deadline.
+/// has finished. Each one gets its full time to be read, however long it waited for its turn. Callers block on
+/// their own thread and always return by a deadline.
 public final class ApprovalQueue: @unchecked Sendable {
     /// Called off the main thread with the request to present, or nil when the current one is done.
     public var onPresent: (@Sendable (ApprovalRequest?) -> Void)?
@@ -113,16 +114,24 @@ public final class ApprovalQueue: @unchecked Sendable {
     private let condition = NSCondition()
     private var entries: [Entry] = []
 
-    public init() {}
+    private let now: () -> TimeInterval
+
+    public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
+
+    /// How long a request may stay in the queue altogether. Without a limit, a full queue that nobody answers
+    /// would keep its callers for hours.
+    static func longestWait(for timeout: TimeInterval) -> TimeInterval { max(timeout * 6, timeout >= 60 ? 3600 : 0) }
 
     /// - Parameters:
+    ///   - timeout: how long the user has to decide, from the moment the request is presented.
     ///   - shortcut: returns a result without asking, e.g. when an earlier approval now covers this request.
     ///   - authorize: runs after the user allowed the request; receives the time left.
     func perform<T>(
         _ request: ApprovalRequest, timeout: TimeInterval, isAbandoned: () -> Bool,
         shortcut: () throws -> T?, authorize: (GrantScope, GrantDuration, TimeInterval) throws -> T
     ) throws -> T {
-        let deadline = monotonicNow() + timeout
+        let latest = now() + Self.longestWait(for: timeout)
+        var deadline = latest
         let entry = Entry(id: request.id)
         var presented = false
 
@@ -149,7 +158,7 @@ public final class ApprovalQueue: @unchecked Sendable {
             condition.unlock()
 
             if cancelled { throw KeyOtterError("请求已取消：KeyOtter 被锁定", outcome: .locked) }
-            let remaining = deadline - monotonicNow()
+            let remaining = deadline - now()
             if remaining <= 0 { throw KeyOtterError("等待确认超时，已自动拒绝", outcome: .timeout) }
             if isAbandoned() { throw KeyOtterError("调用方已退出", outcome: .cancelled) }
             if isHead {
@@ -161,13 +170,14 @@ public final class ApprovalQueue: @unchecked Sendable {
                 if !presented {
                     if let result = try shortcut() { return result }
                     presented = true
+                    deadline = min(now() + timeout, latest)
                     onPresent?(request)
                 }
             }
 
             condition.lock()
             let isReady = entry.cancelled || (entries.first === entry && (entry.decision != nil || !presented))
-            if !isReady { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, remaining))) }
+            if !isReady { condition.wait(until: Date(timeIntervalSinceNow: min(0.2, deadline - now()))) }
             condition.unlock()
         }
     }

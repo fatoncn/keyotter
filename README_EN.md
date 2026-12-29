@@ -215,7 +215,7 @@ KeyOtter manages this project's secrets in the vaults `-p webapp -e <dev|staging
 - Normally leave out `--scope`, so that the user's preference applies. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
-- The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
+- The user has up to 10 minutes to answer once the window appears, and other requests may come first. Allow at least 12 minutes plus the command's own run time. If your tool cannot wait that long, run the command in the background and wait for it to finish.
 - Exit code 1 with stderr starting with `keyotter: ` means denied, timed out or failed: stop, tell the user why, do not retry.
 - Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | keyotter set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN`. A new secret needs a `--name` that a person understands. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
