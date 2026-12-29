@@ -1,5 +1,6 @@
 import AppKit
 import KeyOtterCore
+import os
 
 /// Everything the reminder does to the outside, replaceable so that tests need no network, window or preferences.
 @MainActor
@@ -13,6 +14,9 @@ struct UpdateEnvironment {
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Runs the 9-step self-update flow. Replaced in tests so no real bundle replacement or termination occurs.
     var installUpdate: (@Sendable (AvailableUpdate) async throws -> Void)? = nil
+    /// How long KeyOtter may keep running after the handover before the update counts as failed. Well above the
+    /// 15 seconds that the replacement script waits, so that it has given up and cleaned up before anyone retries.
+    var handoverTimeout = Duration.seconds(30)
     var terminate: @Sendable () -> Void = {
         DispatchQueue.main.async { MainActor.assumeIsolated { NSApp.terminate(nil) } }
     }
@@ -22,13 +26,20 @@ struct UpdateEnvironment {
 /// and drives in-app Ed25519-verified self-update without stealing focus.
 @MainActor
 final class UpdateReminder: NSObject, NSWindowDelegate {
+    private static let logger = Logger(subsystem: "com.fatoncn.keyotter", category: "update")
+    private static let installingStatus = "正在下载并校验安装包签名…"
+
     private let current: SemVer?
     private let environment: UpdateEnvironment
     private let isBusy: () -> Bool
     private var checks: Task<Void, Never>?
     private var manualCheckTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
+    /// Until the outcome is on the screen, not just until it is known.
     private(set) var isInstalling = false
+    private var installingUpdate: AvailableUpdate?
+    /// A failure that waits for an approval request or another window to go away.
+    private var pendingFailure: String?
     private(set) var panel: UpdatePanel?
 
     /// - Parameter isBusy: whether the user is in the middle of something that a reminder would get in the way of.
@@ -56,8 +67,7 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
         manualCheckTask?.cancel()
         manualCheckTask = nil
         installTask?.cancel()
-        installTask = nil
-        isInstalling = false
+        endInstall()
         dismiss()
     }
 
@@ -81,6 +91,15 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
     /// Manual check triggered from the menu bar: bypasses the 30-day cooldown and shows clear non-activating feedback.
     func checkManually() {
         guard manualCheckTask == nil, !isInstalling else {
+            if panel == nil, let update = installingUpdate {
+                if let failure = pendingFailure {
+                    installTask?.cancel()
+                    showFailure(failure, of: update)
+                } else {
+                    presentInstallPanel(update)?.setInstalling(true, status: Self.installingStatus)
+                }
+                return
+            }
             if let panel { environment.present(panel) }
             return
         }
@@ -167,20 +186,65 @@ final class UpdateReminder: NSObject, NSWindowDelegate {
             return
         }
         isInstalling = true
-        panel?.setInstalling(true, status: "正在下载并校验安装包签名…")
+        installingUpdate = update
+        panel?.setInstalling(true, status: Self.installingStatus)
 
         let installer = environment.installUpdate ?? defaultInstaller()
+        let (sleep, timeout) = (environment.sleep, environment.handoverTimeout)
+        let version = update.version.description
+        let started = ContinuousClock.now
+        Self.logger.info("operation=install status=started version=\(version, privacy: .public)")
         installTask = Task { [weak self] in
+            let failure: String
             do {
                 try await installer(update)
-                self?.isInstalling = false
-                self?.installTask = nil
+                Self.logger.info("operation=install status=handed_over version=\(version, privacy: .public) duration=\(started.duration(to: .now).description, privacy: .public)")
+                // Normally KeyOtter quits during this.
+                guard (try? await sleep(timeout)) != nil, !Task.isCancelled else { return }
+                Self.logger.error("operation=install status=failed version=\(version, privacy: .public) reason=still_running")
+                failure = "KeyOtter 没能退出，更新未完成，当前版本继续运行。可以重试，或退出 KeyOtter 后前往下载页安装 .pkg。"
             } catch {
-                self?.isInstalling = false
-                self?.installTask = nil
-                self?.panel?.setInstalling(false, status: error.localizedDescription, isError: true)
+                guard !Task.isCancelled else { return }
+                let level: OSLogType = error as? SelfUpdateError == .busy ? .default : .error
+                Self.logger.log(level: level, "operation=install status=failed version=\(version, privacy: .public) duration=\(started.duration(to: .now).description, privacy: .public) reason=\(Self.logReason(error), privacy: .public)")
+                failure = error.localizedDescription
             }
+            await self?.report(failure, of: update)
         }
+    }
+
+    /// The error up to its first path or address, which may name the user or a directory.
+    static func logReason(_ error: Error) -> String {
+        let text = error.localizedDescription
+        guard let slash = text.firstIndex(of: "/") else { return text }
+        return text[..<slash] + "<path>"
+    }
+
+    /// Puts the reason on the screen even if the panel was closed meanwhile, but never over an approval request or quick fill.
+    private func report(_ failure: String, of update: AvailableUpdate) async {
+        pendingFailure = failure
+        while panel == nil, isBusy() {
+            guard (try? await environment.sleep(.seconds(1))) != nil, !Task.isCancelled else { return }
+        }
+        showFailure(failure, of: update)
+    }
+
+    private func showFailure(_ failure: String, of update: AvailableUpdate) {
+        endInstall()
+        (panel ?? presentInstallPanel(update))?.setInstalling(false, status: failure, isError: true)
+    }
+
+    private func endInstall() {
+        installTask = nil
+        isInstalling = false
+        installingUpdate = nil
+        pendingFailure = nil
+    }
+
+    private func presentInstallPanel(_ update: AvailableUpdate) -> UpdatePanel? {
+        guard let current else { return nil }
+        presentAvailableUpdate(update, current: current)
+        return panel
     }
 
     private func defaultInstaller() -> @Sendable (AvailableUpdate) async throws -> Void {

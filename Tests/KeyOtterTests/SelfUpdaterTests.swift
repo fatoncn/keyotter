@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 import XCTest
 @testable import KeyOtterCore
 
@@ -813,6 +814,88 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(errText.contains(directory), "Error log must not leak local paths")
     }
 
+    private func makeSwap(_ name: String) throws -> (target: URL, new: URL, old: URL, staging: URL) {
+        let dir = URL(fileURLWithPath: directory).appendingPathComponent(name)
+        let swap = (
+            target: dir.appendingPathComponent("KeyOtter.app"), new: dir.appendingPathComponent(".KeyOtter.app.new.5"),
+            old: dir.appendingPathComponent(".KeyOtter.app.old.5"), staging: dir.appendingPathComponent("staging")
+        )
+        for url in [swap.target, swap.new, swap.staging] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        try Data("current".utf8).write(to: swap.target.appendingPathComponent("ver"))
+        try Data("new".utf8).write(to: swap.new.appendingPathComponent("ver"))
+        return swap
+    }
+
+    private func version(of app: URL) -> String? { try? String(contentsOf: app.appendingPathComponent("ver"), encoding: .utf8) }
+
+    private func finishedPID() throws -> pid_t {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try child.run()
+        child.waitUntilExit()
+        return child.processIdentifier
+    }
+
+    func testReplacementDoesNotNestIntoALeftoverBackup() throws {
+        let pid = try finishedPID()
+        let elsewhere = URL(fileURLWithPath: directory).appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let sentinel = elsewhere.appendingPathComponent("keep.txt")
+        try Data("untouched".utf8).write(to: sentinel)
+        for isLink in [false, true] {
+            let swap = try makeSwap("leftover-\(isLink)")
+            if isLink {
+                XCTAssertEqual(symlink(elsewhere.path, swap.old.path), 0)
+            } else {
+                try FileManager.default.createDirectory(at: swap.old, withIntermediateDirectories: true)
+                try Data("older".utf8).write(to: swap.old.appendingPathComponent("ver"))
+            }
+            let helper = try SelfUpdater.launchReplacementHelper(
+                oldPID: pid, targetAppPath: swap.target.path, newSiblingPath: swap.new.path, oldBackupPath: swap.old.path,
+                stagingDirPath: swap.staging.path, openExecutable: "/usr/bin/true", maxWaitTenths: 10
+            )
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus, 0)
+            XCTAssertEqual(version(of: swap.target), "new")
+            XCTAssertEqual(version(of: swap.old), "current")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: swap.old.path), ["ver"], "not nested")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), ["keep.txt"], "a link is replaced, not followed")
+        XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "untouched")
+    }
+
+    func testReplacementSaysWhyItGaveUp() throws {
+        let run = { (swap: (target: URL, new: URL, old: URL, staging: URL), pid: pid_t, open: String) throws -> String in
+            let pipe = Pipe()
+            let helper = try SelfUpdater.launchReplacementHelper(
+                oldPID: pid, targetAppPath: swap.target.path, newSiblingPath: swap.new.path, oldBackupPath: swap.old.path,
+                stagingDirPath: swap.staging.path, openExecutable: open, maxWaitTenths: 2, standardError: pipe
+            )
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus, 1)
+            XCTAssertFalse(text.contains(self.directory), "no local paths")
+            XCTAssertEqual(self.version(of: swap.target), "current")
+            return text
+        }
+        XCTAssertEqual(
+            try run(makeSwap("alive"), getpid(), "/usr/bin/false"),
+            "KeyOtter.updater: previous process did not exit in time; update abandoned\n"
+        )
+
+        // KeyOtter has quit by then, so it has to come back even though there is nothing to install.
+        let opened = URL(fileURLWithPath: directory).appendingPathComponent("opened")
+        let open = URL(fileURLWithPath: directory).appendingPathComponent("open")
+        try Data("#!/bin/sh\nprintf '%s' \"$*\" > '\(opened.path)'\n".utf8).write(to: open)
+        XCTAssertEqual(chmod(open.path, 0o755), 0)
+        let swap = try makeSwap("no-new")
+        try FileManager.default.removeItem(at: swap.new)
+        XCTAssertTrue(try run(swap, finishedPID(), open.path).contains("staged app is missing"))
+        XCTAssertEqual(try String(contentsOf: opened, encoding: .utf8), "-g \(swap.target.path)")
+    }
+
     // MARK: - 7. Non-Poisoning SIGTERM Signal Handling
 
     func testTerminationSignalDoesNotPoisonChildProcesses() throws {
@@ -947,7 +1030,242 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: foreignOld.path))
     }
 
-    // MARK: - 9. End-to-End Successful Pre-Flight + Staging
+    func testStartupCleanupRemovesOnlyAbandonedStagingDirectories() throws {
+        let base = directory + "/tmp"
+        let now = Date()
+        let make = { (name: String, content: [String], age: TimeInterval) in
+            let path = base + "/" + name
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            for item in content { try Data("x".utf8).write(to: URL(fileURLWithPath: path + "/" + item)) }
+            try FileManager.default.setAttributes([.modificationDate: now - age], ofItemAtPath: path)
+        }
+        try make("ko-upd-aB3dE6", [], 3700)
+        try make("ko-upd-full00", ["release.zip", "extracted"], 7200)
+
+        try make("ko-upd-recent", [], 3500)
+        try make("ko-upd-future", [], -7200)
+        try make("ko-upd-foreig", ["release.zip", "notes.txt"], 7200)
+        try make("ko-upd-toolong", [], 7200)
+        try make("ko-upd-a.b-c_", [], 7200)
+        try make("ko-other00", [], 7200)
+        try make("target", [], 7200)
+        try Data("x".utf8).write(to: URL(fileURLWithPath: base + "/ko-upd-file00"))
+        try FileManager.default.setAttributes([.modificationDate: now - 7200], ofItemAtPath: base + "/ko-upd-file00")
+        XCTAssertEqual(symlink(base + "/target", base + "/ko-upd-link00"), 0)
+        // The link itself is old enough as well, so only its type protects it.
+        var times = [timeval(tv_sec: Int(now.timeIntervalSince1970) - 7200, tv_usec: 0), timeval(tv_sec: Int(now.timeIntervalSince1970) - 7200, tv_usec: 0)]
+        XCTAssertEqual(lutimes(base + "/ko-upd-link00", &times), 0)
+
+        SelfUpdater.cleanupStaleStagingDirectories(in: base, now: now)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: base)), [
+            "ko-upd-recent", "ko-upd-future", "ko-upd-foreig", "ko-upd-toolong", "ko-upd-a.b-c_", "ko-other00", "target",
+            "ko-upd-file00", "ko-upd-link00"
+        ])
+        SelfUpdater.cleanupStaleStagingDirectories(in: base + "/missing", now: now)
+    }
+
+    // MARK: - 9. C Interoperability
+
+    func testSecureTempDirectoryIsUsable() throws {
+        for _ in 0..<100 {
+            let url = try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory)
+            XCTAssertEqual(url.deletingLastPathComponent().path, URL(fileURLWithPath: directory).path)
+            XCTAssertTrue(url.lastPathComponent.hasPrefix("ko-upd-"))
+            XCTAssertFalse(url.lastPathComponent.contains("X" + "XXXXX"))
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o7777, 0o700)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory).count, 100)
+        XCTAssertThrowsError(try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory + "/missing")) {
+            XCTAssertEqual($0.localizedDescription, "创建临时目录失败：\(String(cString: strerror(ENOENT)))")
+        }
+    }
+
+    func testSecureTempDirectoryReportsTheChmodErrorAndLeavesNothing() throws {
+        for isAlreadyGone in [false, true] {
+            XCTAssertThrowsError(try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory) { path, mode in
+                XCTAssertEqual(mode, 0o700)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+                // Makes the cleanup fail too, with an `errno` of its own.
+                if isAlreadyGone { XCTAssertEqual(rmdir(path), 0) }
+                errno = EPERM
+                return -1
+            }) {
+                XCTAssertEqual($0.localizedDescription, "设置临时目录权限失败：\(String(cString: strerror(EPERM)))")
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        }
+    }
+
+    /// Enough entries for several `readdir` buffers; run with `--sanitize=address` it also proves that no read leaves them.
+    func testTreeCheckReadsLargeDirectoriesCompletely() throws {
+        let root = directory + "/tree"
+        try FileManager.default.createDirectory(atPath: root + "/sub", withIntermediateDirectories: true)
+        for index in 0..<1600 {
+            let name = index % 100 == 0 ? String(repeating: "n", count: 240) + "\(index)" : "f\(index)"
+            XCTAssertTrue(FileManager.default.createFile(atPath: root + "/sub/" + name, contents: nil))
+        }
+        var seen = 0
+        try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root) {
+            let entry = readdir($0)
+            if entry != nil { seen += 1 }
+            return entry
+        }
+        XCTAssertEqual(seen, 1600 + 1 + 4, "all files, sub, and . and .. twice")
+
+        XCTAssertEqual(symlink("/etc/passwd", root + "/sub/link"), 0)
+        XCTAssertThrowsError(try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root)) {
+            XCTAssertEqual($0 as? SelfUpdateError, .unsafeBundleEntry(root + "/sub/link"))
+        }
+    }
+
+    func testTreeCheckRejectsADirectoryItCannotReadToTheEnd() throws {
+        let root = directory + "/tree"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        for index in 0..<5 { XCTAssertTrue(FileManager.default.createFile(atPath: root + "/f\(index)", contents: nil)) }
+        var calls = 0
+        XCTAssertThrowsError(try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root) {
+            calls += 1
+            if calls < 4 { return readdir($0) }
+            errno = EIO
+            return nil
+        }) {
+            guard case .unexpectedArchiveLayout(let detail) = $0 as? SelfUpdateError else { return XCTFail("\($0)") }
+            XCTAssertTrue(detail.contains(String(cString: strerror(EIO))), detail)
+        }
+        XCTAssertEqual(calls, 4)
+    }
+
+    /// Given an array with `&`, `mkdtemp` returns a pointer that is dangling as soon as the call is over. Whether an optimized build then reads
+    /// garbage depends on the compiler version, so the source is checked as well.
+    func testNoSourceKeepsAPointerFromMkdtemp() throws {
+        let pattern = try NSRegularExpression(pattern: #"mkdtemp\s*\(\s*&"#)
+        let matches = { (text: String) in pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+        XCTAssertTrue(matches("String(cString: mkdtemp" + "(&template))"))
+        XCTAssertTrue(matches("let created = mkdtemp" + "( &template )"))
+        XCTAssertFalse(matches("mkdtemp" + "(start)"))
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var users: Set<String> = []
+        for folder in ["Sources", "Tests"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil))
+            for case let file as URL in files where file.pathExtension == "swift" {
+                let text = try String(contentsOf: file, encoding: .utf8)
+                if text.contains("mkdtemp" + "(start)") { users.insert(file.lastPathComponent) }
+                XCTAssertFalse(matches(text), "\(file.lastPathComponent): use withUnsafeMutableBufferPointer and copy the path inside")
+            }
+        }
+        XCTAssertTrue(users.isSuperset(of: ["SelfUpdater.swift", "Support.swift"]), "the scan found the sources")
+    }
+
+    // MARK: - 10. Mach-O Architectures
+
+    private typealias Slice = (type: cpu_type_t, subtype: UInt32, offset: UInt64, size: UInt64)
+
+    private let arm64: Slice = (CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64_ALL), 4096, 100)
+    /// With the capability bit that real executables carry.
+    private let x86: Slice = (CPU_TYPE_X86_64, UInt32(CPU_SUBTYPE_X86_64_ALL) | 0x8000_0000, 8192, 100)
+
+    private func bytes<T: FixedWidthInteger>(_ value: T, bigEndian: Bool) -> Data {
+        withUnsafeBytes(of: bigEndian ? value.bigEndian : value.littleEndian) { Data($0) }
+    }
+
+    private func thin(_ type: cpu_type_t, _ subtype: UInt32, commands: UInt32 = 8, bigEndian: Bool = false) -> Data {
+        [MH_MAGIC_64, UInt32(bitPattern: type), subtype, UInt32(MH_EXECUTE), 1, commands, 0, 0, 0, 0]
+            .reduce(into: Data()) { $0 += bytes($1, bigEndian: bigEndian) }
+    }
+
+    private func fat(_ slices: [Slice], is64: Bool = false, bigEndian: Bool = true, count: UInt32? = nil, fileSize: Int = 10_000) -> Data {
+        var data = bytes(is64 ? FAT_MAGIC_64 : FAT_MAGIC, bigEndian: bigEndian) + bytes(count ?? UInt32(slices.count), bigEndian: bigEndian)
+        for slice in slices {
+            data += bytes(slice.type, bigEndian: bigEndian) + bytes(slice.subtype, bigEndian: bigEndian)
+            if is64 {
+                data += bytes(slice.offset, bigEndian: bigEndian) + bytes(slice.size, bigEndian: bigEndian) + bytes(UInt64(12), bigEndian: bigEndian)
+            } else {
+                data += bytes(UInt32(slice.offset), bigEndian: bigEndian) + bytes(UInt32(slice.size), bigEndian: bigEndian)
+                data += bytes(UInt32(12), bigEndian: bigEndian)
+            }
+        }
+        return data + Data(count: max(0, fileSize - data.count))
+    }
+
+    private func architectures(_ data: Data) throws -> [String] {
+        let path = directory + "/macho"
+        try data.write(to: URL(fileURLWithPath: path))
+        return try SelfUpdater.machOArchitectures(atPath: path)
+    }
+
+    private func assertRejected(_ data: Data, _ message: String, line: UInt = #line) {
+        XCTAssertThrowsError(try architectures(data), message, line: line) {
+            XCTAssertEqual($0 as? SelfUpdateError, .invalidCodeSignature("无法读取架构信息：macho"), message, line: line)
+        }
+    }
+
+    func testArchitecturesOfThinFiles() throws {
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, 0)), ["arm64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64_V8))), ["arm64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, UInt32(CPU_SUBTYPE_ARM64E) | 0x8000_0000)), ["arm64e"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_X86_64, x86.subtype)), ["x86_64"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_X86_64, UInt32(CPU_SUBTYPE_X86_64_H))), ["x86_64h"])
+        XCTAssertEqual(try architectures(thin(CPU_TYPE_ARM64, 0, bigEndian: true)), ["arm64"])
+    }
+
+    func testArchitecturesOfUniversalFiles() throws {
+        for is64 in [false, true] {
+            for bigEndian in [false, true] {
+                XCTAssertEqual(try architectures(fat([x86, arm64], is64: is64, bigEndian: bigEndian)), ["x86_64", "arm64"])
+            }
+        }
+        // Up to the last byte of the file.
+        XCTAssertEqual(try architectures(fat([x86], fileSize: 8292)), ["x86_64"])
+    }
+
+    func testArchitecturesOfRealBinaries() throws {
+        #if arch(arm64)
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["arm64"])
+        #else
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["x86_64"])
+        #endif
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: "/bin/ls"), ["x86_64", "arm64e"])
+    }
+
+    func testArchitecturesRejectTruncatedAndForeignFiles() throws {
+        assertRejected(Data(), "empty")
+        assertRejected(Data("#!/bin/sh\nexit 0\n".utf8), "script")
+        assertRejected(Data([0xCF, 0xFA]), "part of a magic number")
+        assertRejected(thin(CPU_TYPE_ARM64, 0).prefix(16), "part of a header")
+        assertRejected(thin(CPU_TYPE_ARM64, 0, commands: 9), "load commands beyond the end")
+        assertRejected(fat([x86, arm64]).prefix(40), "part of the table")
+        assertRejected(fat([x86, arm64], fileSize: 8291), "slice beyond the end")
+
+        let path = directory + "/link"
+        XCTAssertEqual(symlink("/bin/ls", path), 0)
+        for path in [path, directory, directory + "/missing"] {
+            XCTAssertThrowsError(try SelfUpdater.machOArchitectures(atPath: path)) {
+                guard case .invalidCodeSignature = $0 as? SelfUpdateError else { return XCTFail("\($0)") }
+            }
+        }
+    }
+
+    func testArchitecturesRejectUnknownRepeatedAndExcessiveSlices() {
+        assertRejected(thin(CPU_TYPE_ARM, 0), "32-bit")
+        assertRejected(thin(CPU_TYPE_ARM64, 77), "unknown subtype")
+        assertRejected(fat([arm64, (CPU_TYPE_POWERPC, 0, 8192, 100)]), "one unknown slice")
+        assertRejected(fat([arm64, arm64]), "repeated")
+        assertRejected(fat([]), "no slices")
+        assertRejected(fat([arm64], count: 17), "too many")
+        assertRejected(fat([arm64], count: .max), "far too many")
+        for is64 in [false, true] {
+            assertRejected(fat([(arm64.type, 0, 4096, 0)], is64: is64), "empty slice")
+            assertRejected(fat([(arm64.type, 0, 8, 100)], is64: is64), "slice over the table")
+            assertRejected(fat([(arm64.type, 0, 10_001, 1)], is64: is64), "offset beyond the end")
+        }
+        assertRejected(fat([(arm64.type, 0, 4096, .max)], is64: true), "size that would overflow")
+        assertRejected(fat([(arm64.type, 0, .max, 100)], is64: true), "offset that would overflow")
+    }
+
+    // MARK: - 11. End-to-End Successful Pre-Flight + Staging
 
     func testPerformUpdateSucceedsEndToEndAndStopsWhenADownloadFails() async throws {
         let key = Curve25519.Signing.PrivateKey()

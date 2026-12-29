@@ -217,8 +217,7 @@ final class MenuTests: XCTestCase {
 
     func testCommandLReachesBothFormsOfTheSubmenu() throws {
         _ = NSApplication.shared  // dispatches key equivalents
-        var template = Array("/private/tmp/ko-XXXXXX".utf8CString)
-        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        let directory = try makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let service = AgentService(
             store: KeyStore(directory: directory), sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false }
@@ -412,8 +411,7 @@ final class MenuTests: XCTestCase {
     }
 
     func testItemsDoWhatTheySay() throws {
-        var template = Array("/private/tmp/ko-XXXXXX".utf8CString)
-        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        let directory = try makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let store = KeyStore(directory: directory)
         for name in ["/own", "/work"] { try FileManager.default.createDirectory(atPath: directory + name, withIntermediateDirectories: false) }

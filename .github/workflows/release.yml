@@ -47,6 +47,10 @@ jobs:
       - name: Run tests
         run: swift test
 
+      # Debug builds hide pointer lifetime mistakes that only show up in what users get.
+      - name: Run self-update tests in Release mode
+        run: swift test -c release --filter 'SelfUpdaterTests|UpdateCheckerTests|UpdateReminderTests'
+
       - name: Build universal release archive
         run: ./scripts/build-app.sh --universal
 

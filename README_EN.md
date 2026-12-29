@@ -88,6 +88,8 @@ open /Applications/KeyOtter.app
 - **Verified replacement**: clicking 「立即更新并重启」 (Update & Restart) downloads the `.zip` and `.zip.sig`, verifies the raw `.zip` bytes with the built-in Ed25519 public key **before** extraction, checks bundle layout, zero symlinks, hardened-runtime code signatures across architectures, and version metadata, and stages `.KeyOtter.app.new.<pid>` in the target directory before exiting and relaunching. If writing to `/Applications` is denied (missing write permission or macOS **App Management** TCC), KeyOtter keeps the running daemon and in-memory grants intact and prompts you to install via `.pkg` or allow KeyOtter under **System Settings → Privacy & Security → App Management**.
 - **Restart impact**: restarting clears memory. `project` and `host` grants for reading `standard` variables are kept: the first read afterwards takes one Touch ID and no approval window. All other grants need a new approval. Meanwhile, **master keys and vault configurations are unaffected** (coming from v1.0.0, read the note below first). Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
 
+> **v0.8.0 to v1.2.0 cannot update in the app**: 「立即更新并重启」 fails with 「设置临时目录权限失败」. Download the `.pkg` from the [releases page](https://github.com/fatoncn/keyotter/releases/latest) and install v1.2.1 or later by hand once. In-app updates work again after that. Coming from v1.0.0 or earlier, read the two notes below first.
+
 > **Before upgrading from v1.0.0 to v1.1.0 or later**, look into `~/Library/Application Support/KeyOtter`. If it has a `keystore.json`, or a `defaultVaultDir` in `config.json`, quit KeyOtter and move them as described in the [changelog for 1.1.0](./CHANGELOG.md#110---2026-12-29) first. Otherwise the new version cannot find that master key or vault directory. The in-app update does not remind you. With neither of them, or once they are moved, update right away.
 >
 > From v0.10.0 or earlier, first install v1.0.0 by hand and start it once, so that it takes over the old data directory, and rename the settings file in every vault directory. See the [changelog for 1.0.0](./CHANGELOG.md#100---2026-12-29). Then continue as above.
@@ -377,7 +379,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v1.2.0 && git push origin v1.2.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.2.1 && git push origin v1.2.1`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 

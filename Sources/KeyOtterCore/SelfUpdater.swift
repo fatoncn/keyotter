@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 
 /// Empty C signal handler used instead of `SIG_IGN`.
 /// Unlike `SIG_IGN`, a caught signal handler is reset to `SIG_DFL` by the kernel across `execve`,
@@ -259,7 +260,7 @@ public enum SelfUpdater {
         try verifySignature(zipData: zipData, signatureBase64Data: sigData, publicKeyBase64: dependencies.publicKeyBase64)
 
         // Step 4: Write verified bytes into a `0700` staging directory and extract with `/usr/bin/ditto -x -k`.
-        let stagingDir = try makeSecureTempDirectory(prefix: "ko-upd-")
+        let stagingDir = try makeSecureTempDirectory(prefix: stagingPrefix)
         var keepStagingForHelper = false
         defer {
             if !keepStagingForHelper {
@@ -344,23 +345,35 @@ public enum SelfUpdater {
 
     // MARK: Verification Helpers
 
-    static func makeSecureTempDirectory(prefix: String) throws -> URL {
-        let base = NSTemporaryDirectory()
+    /// `mkdtemp` returns a pointer into the buffer it was given. That pointer must never outlive the closure:
+    /// optimized builds free an array right after its last use, and reading the path afterwards yields garbage.
+    static func makeSecureTempDirectory(
+        prefix: String,
+        in base: String = NSTemporaryDirectory(),
+        setMode: (String, mode_t) -> Int32 = { chmod($0, $1) }
+    ) throws -> URL {
         let templateString = (base as NSString).appendingPathComponent("\(prefix)XXXXXX")
         var template = Array(templateString.utf8CString)
-        guard let created = mkdtemp(&template) else {
-            throw KeyOtterError.posix("创建临时目录")
+        let path = try template.withUnsafeMutableBufferPointer { buffer -> String in
+            guard let start = buffer.baseAddress, mkdtemp(start) != nil else {
+                throw KeyOtterError.posix("创建临时目录")
+            }
+            return String(cString: start)
         }
-        let path = String(cString: created)
-        guard chmod(path, 0o700) == 0 else {
+        guard setMode(path, 0o700) == 0 else {
+            let code = errno
             try? FileManager.default.removeItem(atPath: path)
-            throw KeyOtterError.posix("设置临时目录权限")
+            throw KeyOtterError.posix("设置临时目录权限", code: code)
         }
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     /// Walks a directory tree with `lstat` so symlinks are never followed and dotfiles/package internals are never skipped.
-    static func verifyTreeHasOnlyRegularFilesAndDirectories(at rootPath: String) throws {
+    /// An error while listing a directory rejects the tree, because the entries not seen yet could be anything.
+    static func verifyTreeHasOnlyRegularFilesAndDirectories(
+        at rootPath: String,
+        nextEntry: (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? = { readdir($0) }
+    ) throws {
         var rootInfo = stat()
         guard lstat(rootPath, &rootInfo) == 0 else {
             throw SelfUpdateError.unexpectedArchiveLayout("无法读取 \(rootPath)")
@@ -368,16 +381,27 @@ public enum SelfUpdater {
         guard rootInfo.st_mode & S_IFMT == S_IFDIR else {
             throw SelfUpdateError.unsafeBundleEntry(rootPath)
         }
+        guard let nameOffset = MemoryLayout<dirent>.offset(of: \.d_name) else {
+            throw SelfUpdateError.unexpectedArchiveLayout("无法读取目录项")
+        }
         var stack = [rootPath]
         while let current = stack.popLast() {
             guard let dir = opendir(current) else {
                 throw SelfUpdateError.unexpectedArchiveLayout("无法遍历目录 \(current)")
             }
             defer { closedir(dir) }
-            while let entry = readdir(dir) {
-                let name = withUnsafePointer(to: entry.pointee.d_name) {
-                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            while true {
+                errno = 0
+                guard let entry = nextEntry(dir) else {
+                    let code = errno
+                    guard code == 0 else {
+                        throw SelfUpdateError.unexpectedArchiveLayout("遍历目录中断（\(String(cString: strerror(code)))）：\(current)")
+                    }
+                    break
                 }
+                // Read in place up to the NUL: the record is shorter than `dirent`, so copying all of `d_name`
+                // would run past the end of the buffer.
+                let name = String(cString: UnsafeRawPointer(entry).advanced(by: nameOffset).assumingMemoryBound(to: CChar.self))
                 if name == "." || name == ".." { continue }
                 let child = current + "/" + name
                 var info = stat()
@@ -410,15 +434,7 @@ public enum SelfUpdater {
             guard lstat(binary, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
                 throw SelfUpdateError.invalidCodeSignature("缺少可执行文件 \((binary as NSString).lastPathComponent)")
             }
-            let lipoOut = try runToolCapturingCombinedOutput("/usr/bin/lipo", ["-archs", binary], timeout: 10)
-            guard lipoOut.status == 0 else {
-                throw SelfUpdateError.invalidCodeSignature("无法读取架构信息：\((binary as NSString).lastPathComponent)")
-            }
-            let archs = lipoOut.output.split(whereSeparator: \.isWhitespace).map(String.init)
-            guard !archs.isEmpty else {
-                throw SelfUpdateError.invalidCodeSignature("未检测到有效架构：\((binary as NSString).lastPathComponent)")
-            }
-            for arch in archs {
+            for arch in try machOArchitectures(atPath: binary) {
                 let details = try runToolCapturingCombinedOutput(
                     "/usr/bin/codesign", ["-dv", "--entitlements", "-", "-a", arch, binary], timeout: 10
                 )
@@ -432,6 +448,72 @@ public enum SelfUpdater {
                     throw SelfUpdateError.invalidCodeSignature("二进制缺少 hardened runtime 或包含 get-task-allow（\(arch)）")
                 }
             }
+        }
+    }
+
+    /// The architectures of a thin or universal 64-bit Mach-O file, in file order and named as `codesign -a` expects them.
+    /// Read from the headers because `lipo` needs Apple's command line tools: without them the system asks to install them
+    /// and the call fails. Anything unknown, repeated, empty or out of bounds is an error.
+    static func machOArchitectures(atPath path: String) throws -> [String] {
+        let invalid = SelfUpdateError.invalidCodeSignature("无法读取架构信息：\((path as NSString).lastPathComponent)")
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw invalid }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { throw invalid }
+        let fileSize = UInt64(info.st_size)
+        // More than the largest table accepted below. A shorter file simply has fewer bytes.
+        var header = [UInt8](repeating: 0, count: 4096)
+        let count = pread(descriptor, &header, header.count, 0)
+        guard count > 0 else { throw invalid }
+        header.removeSubrange(count...)
+
+        func load<T: FixedWidthInteger>(_ type: T.Type, at offset: Int, swapped: Bool) throws -> T {
+            guard offset + MemoryLayout<T>.size <= header.count else { throw invalid }
+            let value = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
+            return swapped ? value.byteSwapped : value
+        }
+        /// `cputype` and `cpusubtype` are neighbours in all three structures.
+        func architecture(at offset: Int, swapped: Bool) throws -> String {
+            let type = try load(cpu_type_t.self, at: offset, swapped: swapped)
+            let subtype = try load(UInt32.self, at: offset + 4, swapped: swapped) & ~UInt32(CPU_SUBTYPE_MASK)
+            switch (type, cpu_subtype_t(bitPattern: subtype)) {
+            case (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL), (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8): return "arm64"
+            case (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E): return "arm64e"
+            case (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL): return "x86_64"
+            case (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_H): return "x86_64h"
+            default: throw invalid
+            }
+        }
+
+        let magic = try load(UInt32.self, at: 0, swapped: false)
+        switch magic {
+        case MH_MAGIC_64, MH_CIGAM_64:
+            let swapped = magic == MH_CIGAM_64
+            let commands = try load(UInt32.self, at: 20, swapped: swapped)  // mach_header_64.sizeofcmds
+            guard UInt64(MemoryLayout<mach_header_64>.size) + UInt64(commands) <= fileSize else { throw invalid }
+            return [try architecture(at: 4, swapped: swapped)]
+        case FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64:
+            let swapped = magic == FAT_CIGAM || magic == FAT_CIGAM_64
+            let is64 = magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64
+            let slices = try load(UInt32.self, at: 4, swapped: swapped)
+            guard (1...16).contains(slices) else { throw invalid }
+            let entrySize = is64 ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+            let tableEnd = MemoryLayout<fat_header>.size + Int(slices) * entrySize
+            var names: [String] = []
+            for entry in stride(from: MemoryLayout<fat_header>.size, to: tableEnd, by: entrySize) {
+                let name = try architecture(at: entry, swapped: swapped)
+                let offset = is64 ? try load(UInt64.self, at: entry + 8, swapped: swapped)
+                    : UInt64(try load(UInt32.self, at: entry + 8, swapped: swapped))
+                let size = is64 ? try load(UInt64.self, at: entry + 16, swapped: swapped)
+                    : UInt64(try load(UInt32.self, at: entry + 12, swapped: swapped))
+                guard !names.contains(name), size > 0, offset >= UInt64(tableEnd),
+                      offset <= fileSize, size <= fileSize - offset else { throw invalid }
+                names.append(name)
+            }
+            return names
+        default:
+            throw invalid
         }
     }
 
@@ -471,6 +553,12 @@ public enum SelfUpdater {
         open_cmd="${6:-/usr/bin/open}"
         mv_cmd="${7:-/bin/mv}"
 
+        # Fixed texts only, never a path.
+        note() {
+          /usr/bin/logger -t KeyOtter.updater "$1" 2>/dev/null || true
+          printf 'KeyOtter.updater: %s\\n' "$1" >&2
+        }
+
         i=0
         while [ "$i" -lt \(max(1, maxWaitTenths)) ]; do
           if ! /bin/kill -0 "$pid" 2>/dev/null; then
@@ -481,6 +569,7 @@ public enum SelfUpdater {
         done
 
         if /bin/kill -0 "$pid" 2>/dev/null; then
+          note "previous process did not exit in time; update abandoned"
           /bin/rm -rf "$new_app" "$staging" 2>/dev/null || true
           exit 1
         fi
@@ -488,16 +577,22 @@ public enum SelfUpdater {
         /bin/rm -rf "$staging" 2>/dev/null || true
 
         if [ ! -d "$new_app" ]; then
+          note "staged app is missing; reopening the current version"
+          "$open_cmd" -g "$target" 2>/dev/null || true
           exit 1
         fi
 
-        if ! "$mv_cmd" "$target" "$old_app"; then
+        # A leftover backup from a reused PID: mv would put the app inside it instead of taking its name.
+        /bin/rm -rf "$old_app" 2>/dev/null || true
+        if [ -e "$old_app" ] || [ -L "$old_app" ] || ! "$mv_cmd" "$target" "$old_app"; then
+          note "could not back up the current version; reopening it"
           /bin/rm -rf "$new_app" 2>/dev/null || true
           "$open_cmd" -g "$target" 2>/dev/null || true
           exit 1
         fi
 
         if ! "$mv_cmd" "$new_app" "$target"; then
+          note "could not put the new version in place; rolling back"
           "$mv_cmd" "$old_app" "$target" 2>/dev/null || true
           /bin/rm -rf "$new_app" 2>/dev/null || true
           "$open_cmd" -g "$target" 2>/dev/null || true
@@ -519,8 +614,7 @@ public enum SelfUpdater {
           exit 0
         fi
 
-        /usr/bin/logger -t KeyOtter.updater "relaunch failed after 3 attempts; backup retained" 2>/dev/null || true
-        printf 'KeyOtter.updater: relaunch failed after 3 attempts; backup retained\\n' >&2
+        note "relaunch failed after 3 attempts; backup retained"
         exit 1
         """
     }
@@ -633,6 +727,34 @@ public enum SelfUpdater {
             } catch {
                 try? FileManager.default.removeItem(at: target)
             }
+        }
+    }
+
+    static let stagingPrefix = "ko-upd-"
+
+    /// Deletes `ko-upd-XXXXXX` directories that an interrupted update, or a version before 1.2.1, left in the temporary directory.
+    /// Only a real directory of this user with exactly the content an update puts there, untouched for an hour: an update
+    /// needs its directory for a few minutes at most. Deleted rather than moved to the Trash, as it only holds a download.
+    public static func cleanupStaleStagingDirectories(
+        in base: String = NSTemporaryDirectory(),
+        now: Date = Date(),
+        minimumAge: TimeInterval = 3600
+    ) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: base) else { return }
+        for name in entries where name.hasPrefix(stagingPrefix) {
+            let suffix = name.utf8.dropFirst(stagingPrefix.utf8.count)
+            guard suffix.count == 6, suffix.allSatisfy({
+                (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0)
+                    || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0)
+            }) else { continue }
+            let path = (base as NSString).appendingPathComponent(name)
+            var info = stat()
+            // `lstat`, so that a symlink is skipped instead of followed. `removeItem` does not follow any inside either.
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+                  now.timeIntervalSince1970 - TimeInterval(info.st_mtimespec.tv_sec) > minimumAge,
+                  let content = try? FileManager.default.contentsOfDirectory(atPath: path),
+                  Set(content).isSubset(of: ["release.zip", "extracted"]) else { continue }
+            try? FileManager.default.removeItem(atPath: path)
         }
     }
 

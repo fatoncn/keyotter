@@ -66,8 +66,7 @@ final class SopsKeyParserTests: XCTestCase {
                 environment: ["HOME": "/var/empty"], input: SecretBuffer(text: plain)
             ).run()
         }
-        var template = Array("/private/tmp/ko-XXXXXX".utf8CString)
-        let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        let directory = try makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let groups = directory + "/groups.yaml"
         try "creation_rules:\n  - key_groups:\n      - age: ['\(a)']\n      - age: ['\(b)']\n".write(toFile: groups, atomically: true, encoding: .utf8)

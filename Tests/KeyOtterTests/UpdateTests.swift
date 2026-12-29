@@ -356,6 +356,145 @@ final class UpdateReminderTests: XCTestCase {
         XCTAssertTrue(panel.statusLabel.stringValue.contains("App 管理"))
     }
 
+    /// An installer that waits until the test lets it fail or succeed, and a clock that the test moves on.
+    private func waitingInstall(
+        sleep: @escaping (Duration) async throws -> Void = { _ in try await Task.sleep(for: .milliseconds(5)) }
+    ) -> (reminder: UpdateReminder, results: AsyncStream<SelfUpdateError?>.Continuation, installs: Recorder<AvailableUpdate>) {
+        let (stream, results) = AsyncStream<SelfUpdateError?>.makeStream()
+        let installs = Recorder<AvailableUpdate>()
+        var environment = environment(answer(200)) { update in
+            installs.append(update)
+            for await result in stream {
+                if let result { throw result }
+                return
+            }
+        }
+        environment.sleep = sleep
+        return (UpdateReminder(current: SemVer("0.4.2"), environment: environment) { self.isBusy }, results, installs)
+    }
+
+    private func eventually(_ message: String, line: UInt = #line, _ condition: () -> Bool) async throws {
+        for _ in 0..<600 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition(), message, line: line)
+    }
+
+    func testFailureComesBackAfterThePanelWasClosed() async throws {
+        let (reminder, results, installs) = waitingInstall()
+        await reminder.check()
+        let first = try XCTUnwrap(reminder.panel)
+        first.updateButton.performClick(nil)
+        try await eventually("started") { installs.values.count == 1 }
+        first.close()
+        XCTAssertNil(reminder.panel)
+        XCTAssertTrue(reminder.isInstalling)
+
+        results.yield(.downloadFailed("HTTP 503"))
+        try await eventually("shown again") { reminder.panel != nil }
+        let second = try XCTUnwrap(reminder.panel)
+        XCTAssertEqual(presented.count, 2)
+        XCTAssertTrue(presented.last === second)
+        XCTAssertFalse(reminder.isInstalling)
+        XCTAssertFalse(second.statusLabel.isHidden)
+        XCTAssertTrue(second.statusLabel.stringValue.contains("HTTP 503"))
+        XCTAssertTrue(second.laterButton.isEnabled)
+
+        second.updateButton.performClick(nil)
+        try await eventually("retried") { installs.values.count == 2 }
+        XCTAssertFalse(second.updateButton.isEnabled)
+        reminder.stop()
+    }
+
+    func testFailureWaitsForWhateverClosedThePanel() async throws {
+        let (reminder, results, installs) = waitingInstall()
+        await reminder.check()
+        try XCTUnwrap(reminder.panel).updateButton.performClick(nil)
+        try await eventually("started") { installs.values.count == 1 }
+        isBusy = true
+        reminder.dismiss()
+        results.yield(.busy)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(reminder.panel, "not over an approval request")
+        XCTAssertEqual(presented.count, 1)
+
+        isBusy = false
+        try await eventually("shown afterwards") { reminder.panel != nil }
+        XCTAssertTrue(try XCTUnwrap(reminder.panel).statusLabel.stringValue.contains("请先完成后再更新"))
+        XCTAssertTrue(try XCTUnwrap(reminder.panel).updateButton.isEnabled)
+        XCTAssertFalse(reminder.isInstalling)
+    }
+
+    func testManualCheckBringsBackARunningInstallOrItsFailure() async throws {
+        let (reminder, results, installs) = waitingInstall()
+        await reminder.check()
+        try XCTUnwrap(reminder.panel).updateButton.performClick(nil)
+        try await eventually("started") { installs.values.count == 1 }
+        reminder.dismiss()
+        reminder.checkManually()
+        let running = try XCTUnwrap(reminder.panel)
+        XCTAssertEqual(running.updateButton.title, "正在更新…")
+        XCTAssertFalse(running.updateButton.isEnabled)
+        XCTAssertFalse(running.statusLabel.isHidden)
+
+        isBusy = true
+        reminder.dismiss()
+        results.yield(.invalidSignature)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(reminder.panel)
+        reminder.checkManually()
+        let failed = try XCTUnwrap(reminder.panel)
+        XCTAssertTrue(failed.statusLabel.stringValue.contains("签名校验失败"))
+        XCTAssertTrue(failed.updateButton.isEnabled)
+        isBusy = false
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(reminder.panel === failed, "reported once")
+        XCTAssertEqual(presented.count, 3)
+        XCTAssertEqual(installs.values.count, 1)
+    }
+
+    func testPanelRecoversWhenKeyOtterDoesNotQuitAfterTheHandover() async throws {
+        let (clock, tick) = AsyncStream<Void>.makeStream()
+        var delays: [Duration] = []
+        let (reminder, results, installs) = waitingInstall { delay in
+            delays.append(delay)
+            for await _ in clock { return }
+        }
+        await reminder.check()
+        let panel = try XCTUnwrap(reminder.panel)
+        panel.updateButton.performClick(nil)
+        results.yield(nil)
+        try await eventually("handed over") { delays == [.seconds(30)] }
+        XCTAssertFalse(panel.updateButton.isEnabled, "still quitting")
+        XCTAssertTrue(reminder.isInstalling)
+
+        tick.yield()
+        try await eventually("recovered") { panel.updateButton.isEnabled }
+        XCTAssertTrue(panel.laterButton.isEnabled)
+        XCTAssertEqual(panel.updateButton.title, "立即更新并重启")
+        XCTAssertTrue(panel.statusLabel.stringValue.contains("没能退出"))
+        XCTAssertFalse(reminder.isInstalling)
+        panel.updateButton.performClick(nil)
+        try await eventually("retried") { installs.values.count == 2 }
+        reminder.stop()
+    }
+
+    func testQuittingDuringAnInstallShowsNothing() async throws {
+        let (reminder, results, installs) = waitingInstall()
+        await reminder.check()
+        try XCTUnwrap(reminder.panel).updateButton.performClick(nil)
+        try await eventually("started") { installs.values.count == 1 }
+        reminder.stop()
+        results.yield(.invalidSignature)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(reminder.panel)
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertFalse(reminder.isInstalling)
+    }
+
+    func testLogKeepsPathsOut() {
+        XCTAssertEqual(UpdateReminder.logReason(SelfUpdateError.unsafeBundleEntry("/a b/c")), "安装包内包含不安全的符号链接或特殊文件：<path>")
+        XCTAssertEqual(UpdateReminder.logReason(KeyOtterError("设置临时目录权限失败：No such file or directory")), "设置临时目录权限失败：No such file or directory")
+    }
+
     // MARK: Next to the rest of the app
 
     private func perform(_ request: ApprovalRequest, in service: AgentService) async -> Result<String, Error> {

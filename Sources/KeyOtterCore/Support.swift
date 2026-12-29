@@ -12,8 +12,9 @@ public struct KeyOtterError: LocalizedError, Equatable {
     }
     public var errorDescription: String? { message }
 
-    static func posix(_ action: String) -> KeyOtterError {
-        KeyOtterError("\(action)失败：\(String(cString: strerror(errno)))")
+    /// Pass `code` when anything runs between the failed call and this one, because that may change `errno`.
+    static func posix(_ action: String, code: Int32 = errno) -> KeyOtterError {
+        KeyOtterError("\(action)失败：\(String(cString: strerror(code)))")
     }
 }
 
