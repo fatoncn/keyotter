@@ -14,14 +14,14 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let rules = [
             "AI agent 调用规范", "不解密、不弹窗", "keyotter status", "keyotter keys --file", "keyotter list --all", "-v <密钥库>", "一次 run 不能混用两把",
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
-            "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
+            "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
             "普通变量的读取授权最长 7 天", "不能选 host，最长 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | keyotter set -p", "keyotter risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "keyotter log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
         XCTAssertFalse(help.stdout.contains("--scope session"), "agents copy the example, which would override the user's preference")
-        XCTAssertTrue((40...58).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
+        XCTAssertTrue((40...61).contains(help.stdout.split(separator: "\n", omittingEmptySubsequences: false).count - 1))
         for alias in ["-h", "help"] { XCTAssertEqual(try cli(alias).stdout, help.stdout, alias) }
 
         let mistake = try cli("run")
@@ -361,7 +361,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let store = KeyStore(directory: directory)
         for scope in KeyOtterConfig.selectableScopes {
             let output = try cli("config", "--default-scope", scope.rawValue)
-            XCTAssertEqual(output.stdout, "默认预选范围：\(scope.title)，资产类密钥仍预选仅本次\n", output.stderr)
+            XCTAssertEqual(output.stdout, "默认预选范围：\(scope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用\n", output.stderr)
             XCTAssertEqual(try store.loadConfig().defaultScope, scope)
             XCTAssertEqual(try store.loadConfig().preselectedScope, scope)
         }
@@ -425,7 +425,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(combined.stdout, """
         密钥库 default：\(vaults) · 主密钥 default
         默认预选时长：30 分钟，对之后的批准生效，已有授权不变
-        默认预选范围：仅本次，资产类密钥仍预选仅本次
+        默认预选范围：仅本次。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用
 
         """, combined.stderr)
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int

@@ -8,12 +8,27 @@ public enum AgentRequest: Codable, Sendable {
     case set(file: String, key: String, value: String, meta: MetaChange?, risk: RiskLevel?, hints: RequestHints)
     /// Only needed when the master key is: to lower a level, or to move a `config` variable into an existing vault.
     case risk(file: String, change: RiskChange, hints: RequestHints)
+    /// Deletes one variable, or with nil the whole file and all of its settings.
+    case remove(file: String, key: String?, hints: RequestHints)
     /// The CLI wrote these files itself, which leaves committing and pushing them.
     case sync(VaultChange)
+    /// Commits what is left over and pushes, however long that takes. Deletions take `allowsDeletions` and an approval.
+    case push(vault: String, allowsDeletions: Bool, hints: RequestHints)
+    /// A write that must not push. Around the request rather than a field in it: an app that does not know a field ignores it and
+    /// would push all the same, but it cannot decode this and refuses.
+    indirect case noPush(AgentRequest)
     case revoke(id: String?)
     case lock
     /// Answered with a raw frame holding the key, or by closing the connection.
     case sopsKey(nonce: String)
+
+    /// Whether it writes to a vault directory, which is what `noPush` is for.
+    var isWrite: Bool {
+        switch self {
+        case .set, .risk, .remove, .sync: true
+        default: false
+        }
+    }
 }
 
 /// What the caller would like the approval window to say. The user decides; nothing here is trusted.
@@ -42,6 +57,10 @@ public struct RequestHints: Codable, Equatable, Sendable {
 
 public enum AgentResponse: Codable, Sendable {
     case done
+    /// Done as well, with one line that the caller should see.
+    case notice(String)
+    /// How many commits went to the remote.
+    case pushed(Int)
     case failure(String)
     case status(AgentStatus)
     case environment([String: String])

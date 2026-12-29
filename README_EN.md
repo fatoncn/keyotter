@@ -135,6 +135,8 @@ All of them are in the menu bar menu: the vault directories under 「密钥库�
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
+**Writes start at `once`** whatever scope is preferred here, because one approval is usually enough for them. For several writes in a row, choose a wider scope in the window, or let the caller pass `--scope`.
+
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
 While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
@@ -159,7 +161,7 @@ Layer shared and project secrets; for duplicate names the `-p/-e` vault wins:
 keyotter run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
-**Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk` or `meta` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
+**Writes are synced on their own.** When the vault directory is itself the top level of a Git repository, every successful `set`, `risk`, `meta` or `rm` is committed and pushed in the background, to the upstream of the current branch or else to the same branch of `origin`.
 
 - Only the vault file and `.keyotter.json` that were written are committed. Each is committed as a whole, including changes of your own in it that were not committed yet. Staged, modified and untracked files at **other paths** stay as they are.
 - A push also takes along earlier commits of the current branch that were not pushed yet. It is tied to the branch that was checked out when you wrote: switching branches afterwards never publishes another one. After a failed commit, 「重试同步 <name>」 (retry) commits to the branch that is checked out then and pushes it; if the commit fails again, that branch is not pushed.
@@ -170,6 +172,13 @@ keyotter run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 - These commits run no commit hooks and are not signed, so a remote that requires signatures rejects them and leaves the rest to you.
 - Offline, or when a push fails or takes more than 20 seconds, the write and its commit stay. The next write pushes earlier commits of the same branch as well.
 - 「云同步：…」 (cloud sync) in the menu sums up how things stand, such as 「已全部同步」 (everything is synced) or 「work 同步失败」 (work failed). Open it for the state of each vault directory, with 「重试同步 <name>」 after a failure and 「立即推送 <name>」 (push now) for commits that wait. `keyotter status` lists them as well.
+- **For many writes in a row**, add `--no-push` or set `KEYOTTER_NO_PUSH=1` (`true` and `yes` work too) to commit without pushing, then run `keyotter sync` once. The next write without it pushes the earlier commits as well.
+- **Automatic pushes pause when something would be deleted**, so that a mistake does not reach the remote and your other devices. Writes and commits go on as usual. Any of these is enough:
+  - A tracked file is gone from the vault directory, and that is not committed yet.
+  - The commits to push delete a file. Renaming one counts.
+  - The commits to push remove two or more variables in total. A single one is pushed as usual while its file remains.
+
+  The state is then 「待确认推送」 (waiting for confirmation). Once you have checked it, run `keyotter sync --allow-delete` and confirm with Touch ID, or choose 「立即推送 <name>…」 in the menu. With deletions that are not committed, `keyotter sync` refuses: commit them, or bring the files back with `git restore`. A `git push` of your own is not affected.
 - 「已与远端同步」 (synced) means that every commit of the current local branch was pushed. It does not look for new commits at the remote.
 - Known limitation: when the commit itself fails while the app is not running, the CLI says so once on stderr. Starting or restarting the app does not make up for it, and 「云同步」 does not show it: run `git add` and `git commit` in the vault directory yourself.
 - New commits at the remote are never merged for you: run `git pull` yourself.
@@ -212,7 +221,7 @@ KeyOtter manages this project's secrets in the vaults `-p webapp -e <dev|staging
 - Look first: `keyotter status`, `keyotter list` and `keyotter keys -p webapp -e dev` neither decrypt nor prompt.
 - Request only the variables you need, and say why:
   `keyotter run -p webapp -e dev --only API_TOKEN,DB_URL --reason 'integration tests' -- pnpm test`
-- Normally leave out `--scope`, so that the user's preference applies. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
+- Normally leave out `--scope`: reads then start at the user's preference, and writes (`set`) at `once`. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 10 minutes to answer once the window appears, and other requests may come first. With no other request in the queue, allow at least 12 minutes plus the command's own run time. If it may have to queue, for example because you start several commands at once, add the time in the queue: approval takes about 62 minutes at most. If you cannot tell, or your tool cannot wait that long, run the command in the background and wait for it to finish.
@@ -231,7 +240,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 | Reading | No prompt, only logged | Approved, for 7 days at most | Approved, for 2 hours at most |
 | Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
 | Can be opened to `host` | Needs no grant | Yes | No |
-| Preselected | No prompt | Your preferences | `once` |
+| Preselected | No prompt | Your preferences for reading, `once` for writing | `once` |
 
 > [!WARNING]
 > **`config` is not encrypted.** Its values are written to `.keyotter.json` in plain text and synced through Git, so the vault repository must stay **private**. Real credentials (passwords, tokens, private keys, connection strings with a password) must be `standard` or `asset`.
@@ -252,6 +261,7 @@ printf '%s' 'https://api.example.com' | keyotter set -p webapp -e dev --risk con
 - `config` and encrypted variables can share a vault. `run` injects both and asks only for the encrypted ones. If a name exists in both places, KeyOtter stops.
 - Settings live in `.keyotter.json` in the vault directory. Commit it with the vaults: it holds paths, variable names, levels, names, descriptions and the plain values of `config` variables. If it is damaged, KeyOtter stops instead of falling back to `standard`.
 - Set the level, name and description again after renaming or moving a vault file.
+- Delete variables and files with `keyotter rm`, which also removes their levels, names and descriptions. Deleting a file by hand leaves them in `.keyotter.json`: commit the deletion, then clear them with `keyotter rm --all`, which asks for Touch ID when one of them is `asset`.
 - Files outside every bound vault directory cannot have settings. Their level follows from the last directory name and the file name.
 
 ### 5. Giving every secret a readable name
@@ -339,6 +349,8 @@ keyotter keys -p webapp -e dev                   # variable names, without decry
 keyotter meta -p webapp -e dev API_TOKEN         # show name and description; add --name, --desc or --clear-desc to change them
 keyotter risk -p webapp -e dev                   # show levels; add [variable] and config, standard, asset or default to change them
 keyotter set -p webapp -e dev --name 'Test API token' API_TOKEN   # hidden prompt, or read from a pipe
+keyotter rm -p webapp -e dev API_TOKEN           # delete a variable, or the whole file with --all; asks every time, except for config
+keyotter sync                                    # push now and wait; or -v <directory>, --all; --allow-delete for deletions, which asks
 keyotter run -p webapp -e dev -- <command>       # inject and run
 keyotter revoke --all                            # or --id <grant>
 keyotter log                                     # calls logged on this Mac; or --limit <n>, --json
@@ -359,7 +371,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v1.1.0 && git push origin v1.1.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.2.0 && git push origin v1.2.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 
@@ -385,7 +397,7 @@ No telemetry, analytics or crash reporting. Network access is limited to softwar
 
 - **Periodic and manual update checks**: about 10 seconds after launch and every 24 hours from then on, the app anonymously queries the latest release of this repository from GitHub over ephemeral HTTPS (no cookies, no cache, no credentials), sending only its own version number. Automatic checks make no request within 30 days of the last reminder and stay silent on failure; choosing 「检查更新…」 checks immediately.
 - **User-initiated downloads**: only when you click 「立即更新并重启」 does the app download `.zip` and `.zip.sig` over HTTPS from the official GitHub host allowlist (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) and verify the Ed25519 signature before extraction.
-- **Pushing vault directories**: when a vault directory is itself a Git repository with a remote, a write runs `/usr/bin/git` to push it, from the CLI if the app is not running. Your own Git and SSH configuration takes care of signing in, and a credential helper in it may read the login keychain; KeyOtter itself never invokes `/usr/bin/security` or touches it. Apart from that, the `keyotter` CLI never goes online.
+- **Pushing vault directories**: when a vault directory is itself a Git repository with a remote, a write or `keyotter sync` runs `/usr/bin/git` to push it, from the CLI if the app is not running. Your own Git and SSH configuration takes care of signing in, and a credential helper in it may read the login keychain; KeyOtter itself never invokes `/usr/bin/security` or touches it. Apart from that, the `keyotter` CLI never goes online.
 - **System proxy**: all of this uses the proxy from System Settings, except for Git over SSH, which follows your SSH configuration.
 
 Local data lives in `~/Library/Application Support/KeyOtter/`:
@@ -394,7 +406,7 @@ Local data lives in `~/Library/Application Support/KeyOtter/`:
 - `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
 - `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
 
-`audit.log` in the same folder lists every read, write, level change, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
+`audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. A sync that deletes something gets a second line once it is confirmed. When the log cannot be written, `keyotter sync` and pushing from the menu are refused; the automatic push after a write goes on. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
 
 The time of the last update reminder is kept as `KeyOtterLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.keyotter`).
 

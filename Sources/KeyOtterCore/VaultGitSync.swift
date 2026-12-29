@@ -3,7 +3,7 @@ import Foundation
 
 /// The files that one finished write touched. Names only, never a value.
 public struct VaultChange: Codable, Equatable, Sendable {
-    public enum Action: String, Codable, Sendable { case set, meta, risk }
+    public enum Action: String, Codable, Sendable { case set, meta, risk, rm }
     public let action: Action
     /// Canonical, also when the file is gone or was never there.
     public let vault: String
@@ -38,6 +38,67 @@ public struct VaultPush: Equatable, Sendable {
     }
 }
 
+/// What a push would delete at the remote, and what is gone from the directory without a commit. Names only.
+public struct VaultDeletions: Equatable, Sendable {
+    /// Tracked files that are gone, staged or not, while the last commit still has them.
+    public var uncommitted: [String] = []
+    /// Files that the commits delete.
+    public var files: [String] = []
+    /// Variables that the commits delete, as `<file> (<name>)`, encrypted or `config`. One that only moved between the two is not gone.
+    public var keys: [String] = []
+
+    /// Whether a person has to look first. A single variable goes along: deleting it has been confirmed, or it was no secret.
+    public var needsConfirmation: Bool { !uncommitted.isEmpty || !files.isEmpty || keys.count >= 2 }
+
+    /// In a few words. Nil when nobody has to look.
+    public var summary: String? {
+        guard needsConfirmation else { return nil }
+        let committed = files.isEmpty && keys.isEmpty ? nil : "删 \(files.count) 个文件 / \(keys.count) 个键"
+        return [committed, uncommitted.isEmpty ? nil : "工作区有 \(uncommitted.count) 个文件被删但未提交"].compactMap { $0 }.joined(separator: "，")
+    }
+
+    static func list(_ names: [String], atMost limit: Int = 20) -> String {
+        let shown = names.prefix(limit).map { DisplayText.shortened(DisplayText.plain($0), to: 200) }.joined(separator: "、")
+        return names.count > limit ? "\(shown) 等 \(names.count) 个" : shown
+    }
+}
+
+/// A push that deletes something and that nobody has confirmed.
+struct UnconfirmedDeletions: LocalizedError {
+    let deletions: VaultDeletions
+    var errorDescription: String? { "推送失败：待推送的改动含删除（\(deletions.summary ?? "")），需要重新核对并确认" }
+}
+
+/// What there is to push for one vault directory, to be shown before it happens.
+public struct PendingPush: Sendable {
+    public let vaultName: String
+    /// Nil when there is nothing.
+    public let push: VaultPush?
+    public let count: Int
+    public let deletions: VaultDeletions
+
+    /// Line by line, for whoever confirms it.
+    public var facts: [String] {
+        guard let push else { return [] }
+        // An address may stand in place of the name, with a password in it.
+        let remote = push.remote.contains(where: "/:".contains) ? "远端" : DisplayText.plain(push.remote)
+        let branch = push.remoteBranch.hasPrefix("refs/heads/") ? String(push.remoteBranch.dropFirst("refs/heads/".count)) : push.remoteBranch
+        return ["密钥库 \(vaultName) → \(remote) 的 \(DisplayText.plain(branch)) 分支", "待推送 \(count) 个提交"]
+            + (deletions.files.isEmpty ? [] : ["删除 \(deletions.files.count) 个文件：\(VaultDeletions.list(deletions.files))"])
+            + (deletions.keys.isEmpty ? [] : ["净删 \(deletions.keys.count) 个键：\(VaultDeletions.list(deletions.keys))"])
+            + (deletions.uncommitted.isEmpty ? [] : ["工作区另有 \(deletions.uncommitted.count) 个文件被删但未提交，不在这次推送里：\(VaultDeletions.list(deletions.uncommitted))"])
+    }
+
+    /// For `keyotter sync`: refuses whatever the caller has not asked for.
+    public func requireAllowed(deletions isAllowed: Bool) throws {
+        guard deletions.uncommitted.isEmpty else {
+            throw KeyOtterError("工作区有 \(deletions.uncommitted.count) 个已跟踪的文件被删但未提交，没有推送：\(VaultDeletions.list(deletions.uncommitted))。请先在密钥库目录里提交，或用 git restore 恢复")
+        }
+        guard deletions.needsConfirmation, !isAllowed else { return }
+        throw KeyOtterError("待推送的改动含删除，没有推送。\(facts.joined(separator: "；"))。核对后执行 keyotter sync -v \(vaultName) --allow-delete（需要 Touch ID），或在菜单栏「云同步」点「立即推送 \(vaultName)…」")
+    }
+}
+
 /// How a vault directory compares with its remote, as far as known without asking it: new commits there go unnoticed.
 public struct VaultSyncStatus: Codable, Equatable, Sendable {
     public enum Place: String, Codable, Sendable {
@@ -50,20 +111,25 @@ public struct VaultSyncStatus: Codable, Equatable, Sendable {
         case remote
     }
 
-    public enum State: Sendable { case checking, localNotGit, localNoRemote, pushing, failed, pending, synced }
+    public enum State: Sendable { case checking, localNotGit, localNoRemote, pushing, failed, held, pending, synced }
 
     public let vaultName: String
     public let place: Place
     public let unpushed: Int
     public let isPushing: Bool
     public let failure: String?
+    /// Sums up what the commits that wait would delete. Nil when they may go without being looked at.
+    public let deletions: String?
 
-    public init(vaultName: String, place: Place = .remote, unpushed: Int = 0, isPushing: Bool = false, failure: String? = nil) {
+    public init(
+        vaultName: String, place: Place = .remote, unpushed: Int = 0, isPushing: Bool = false, failure: String? = nil, deletions: String? = nil
+    ) {
         self.vaultName = vaultName
         self.place = place
         self.unpushed = unpushed
         self.isPushing = isPushing
         self.failure = failure
+        self.deletions = deletions
     }
 
     /// A failure stays one until it is made up for, also while that is being tried.
@@ -74,7 +140,7 @@ public struct VaultSyncStatus: Codable, Equatable, Sendable {
         case .unknown: return .checking
         case .notGit: return .localNotGit
         case .noRemote: return .localNoRemote
-        case .remote: return unpushed > 0 ? .pending : .synced
+        case .remote: return unpushed == 0 ? .synced : deletions == nil ? .pending : .held
         }
     }
 
@@ -85,6 +151,7 @@ public struct VaultSyncStatus: Codable, Equatable, Sendable {
         case .localNoRemote: "仅本地（未绑定远端仓库）"
         case .pushing: "正在推送…"
         case .failed: (failure ?? "") + (unpushed > 0 ? "（\(unpushed) 个提交待推送）" : "") + (isPushing ? "，正在推送…" : "")
+        case .held: "待确认推送：\(deletions ?? "")，已暂停自动推送（\(unpushed) 个提交待推送）"
         case .pending: "有 \(unpushed) 个提交待推送"
         case .synced: "已与远端同步"
         }
@@ -93,9 +160,12 @@ public struct VaultSyncStatus: Codable, Equatable, Sendable {
     /// All of them in a few words. What needs the user comes first.
     public static func headline(_ all: [VaultSyncStatus]) -> String {
         let with = { (state: State) in all.filter { $0.state == state } }
-        let (failed, pending, synced) = (with(.failed), with(.pending), with(.synced))
+        let (failed, held, pending, synced) = (with(.failed), with(.held), with(.pending), with(.synced))
         if let first = failed.first { return failed.count == 1 ? "\(first.vaultName) 同步失败" : "\(failed.count) 个库同步失败" }
         if !with(.pushing).isEmpty { return "正在推送…" }
+        if let first = held.first {
+            return held.count == 1 ? "\(first.vaultName) 待确认推送（含删除，待推 \(first.unpushed)）" : "\(held.count) 个库待确认推送（含删除）"
+        }
         if let first = pending.first { return pending.count == 1 ? "\(first.vaultName) 待推送（\(first.unpushed)）" : "\(pending.count) 个库待推送" }
         if all.isEmpty || !with(.checking).isEmpty { return "检查中…" }
         if synced.isEmpty { return "未绑定远端仓库" }
@@ -112,7 +182,7 @@ struct GitCommand {
     }
 
     static let path = "/usr/bin/git"
-    private static let maximumOutput = 1 << 20
+    static let maximumOutput = 1 << 20
     let environment: [String: String]
 
     /// - Parameters:
@@ -311,6 +381,24 @@ public struct VaultRepository: Sendable {
         )
     }
 
+    /// While git still has a vault that is gone from the directory, it can come back at any time. Forgetting its settings
+    /// would make its `asset` variables `standard` by then, here or for whoever pulls.
+    public static func requireNotMissing(
+        _ vault: String, _ config: KeyOtterConfig, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        guard let directory = config.vault(containing: vault)?.path, mayExist(in: directory), try !RiskPolicy.isPresent(vault) else { return }
+        let isTracked: Bool
+        do {
+            guard let repository = VaultRepository(directory, environment: environment),
+                  let relative = VaultBinding.relativePath(of: vault, below: repository.root) else { throw KeyOtterError("无法读取 Git 仓库") }
+            isTracked = try repository.isListed(relative, ["ls-files"]) || repository.isCommitted(relative)
+        } catch { throw KeyOtterError("无法确认 Git 里是否还有这个加密文件，没有删除，请稍后重试") }
+        guard isTracked else { return }
+        throw KeyOtterError(
+            "加密文件不在工作区，但 Git 仍跟踪它，没有删除：\(DisplayText.plain(vault))。请先用 git restore 恢复它（已暂存的删除要加 --staged --worktree），或提交它的删除，再执行 keyotter rm"
+        )
+    }
+
     private func isListed(_ path: String, _ command: [String]) throws -> Bool {
         let result = try git(command + ["-z", "--", path])
         guard result.status == 0 else { throw Self.commitFailure(result) }
@@ -397,25 +485,110 @@ public struct VaultRepository: Sendable {
         return VaultPush(commit: commit, branch: branch, remote: remote.name, remoteBranch: remote.branch)
     }
 
-    /// Not when a later push has taken it along, nor when the user has since undone the commit or chosen another upstream.
-    func isPending(_ push: VaultPush) throws -> Bool {
-        guard let remote = try remote(of: push.branch), (remote.name, remote.branch) == (push.remote, push.remoteBranch) else { return false }
+    public enum Standing: Sendable {
+        case pending
+        /// The remote has it, e.g. because a later push has taken it along.
+        case published
+        /// The user has since undone the commit, removed the remote or chosen another upstream.
+        case obsolete
+    }
+
+    func standing(of push: VaultPush) throws -> Standing {
+        guard let remote = try remote(of: push.branch), (remote.name, remote.branch) == (push.remote, push.remoteBranch) else { return .obsolete }
         let isPart = { (reference: String) in try git(["merge-base", "--is-ancestor", push.commit, reference]).status == 0 }
-        return try isPart(push.branch) && (remote.tracking.isEmpty || !isPart(remote.tracking))
+        if try !remote.tracking.isEmpty && isPart(remote.tracking) { return .published }
+        return try isPart(push.branch) ? .pending : .obsolete
     }
 
     /// Pushes that commit and what comes before it, whatever is checked out. Does nothing when it is not pending any more.
-    public func push(_ push: VaultPush, timeout: TimeInterval = pushTimeout) throws {
+    /// - Parameter confirmed: the deletions that a person has agreed to. With any others, nothing is pushed.
+    /// - Returns: how it stood before. Only what was pending has been pushed.
+    @discardableResult
+    public func push(_ push: VaultPush, confirmed: VaultDeletions? = nil, timeout: TimeInterval = pushTimeout) throws -> Standing {
         // One that is still running may take all of its time first.
         try locked(commonDirectory + "/objects", timeout: timeout + 5) {
-            guard try isPending(push) else { return }
+            let standing = try standing(of: push)
+            guard standing == .pending else { return standing }
+            let found = try deletions(of: push)
+            guard !found.needsConfirmation || found == confirmed else { throw UnconfirmedDeletions(deletions: found) }
             let result: GitCommand.Result
             do {
                 result = try git(["push", "--quiet", "--", push.remote, push.commit + ":" + push.remoteBranch], proxy: SystemProxy.environment(), timeout: timeout)
             } catch let error as KeyOtterError { throw KeyOtterError("推送失败：\(error.message)") }
-            guard result.status != 0 else { return }
+            guard result.status != 0 else { return standing }
             throw KeyOtterError("推送失败：" + Self.reason(result))
         }
+    }
+
+    // MARK: Deletions
+
+    /// What pushing would delete, compared with the remote as far as it is known here.
+    /// - Parameter push: nil to look at the directory only.
+    public func deletions(of push: VaultPush?) throws -> VaultDeletions {
+        let gone = ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D"]
+        var result = VaultDeletions()
+        result.uncommitted = Set(try names(gone + ["--"]) + names(gone + ["--cached", "--"])).sorted()
+        guard let push, let remote = try remote(of: push.branch) else { return result }
+        guard let baseline = try baseline(remote) else {
+            // Nothing to compare with, so any deletion on the way here counts. `-m` looks into merges as well.
+            result.files = Set(try names(["log", "-m", "--format=", "--name-only", "-z", "--no-renames", "--diff-filter=D", push.commit, "--"])).sorted()
+            return result
+        }
+        result.files = try names(gone + [baseline, push.commit, "--"]).sorted()
+        let changed = try names(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=MTD", baseline, push.commit, "--"])
+        result.keys = try deletedKeys(in: changed, from: baseline, to: push.commit)
+        return result
+    }
+
+    /// The commit that the remote branch was last seen at.
+    private func baseline(_ remote: Remote) throws -> String? {
+        let usual = remote.branch.hasPrefix("refs/heads/") ? "refs/remotes/\(remote.name)/" + remote.branch.dropFirst("refs/heads/".count) : ""
+        for reference in [remote.tracking, usual] where !reference.isEmpty {
+            if let commit = try answer(["rev-parse", "--quiet", "--verify", reference + "^{commit}"]).first { return commit }
+        }
+        return nil
+    }
+
+    /// Reads names only, without decrypting anything.
+    private func deletedKeys(in changed: [String], from old: String, to new: String) throws -> [String] {
+        let isPolicyChanged = changed.contains(RiskPolicy.fileName)
+        let oldConfigs = isPolicyChanged ? try configKeys(at: old) : [:]
+        let newConfigs = try configKeys(at: new)
+        var gone: [String] = []
+        for file in Set(changed).union(oldConfigs.keys).sorted() where file != RiskPolicy.fileName {
+            guard let format = try? VaultFormat(path: file) else { continue }
+            let encrypted = { (commit: String) in try contents(of: file, at: commit).flatMap { try? SopsKeyParser.keys(in: $0, format: format) } ?? [] }
+            var before = oldConfigs[file] ?? []
+            if changed.contains(file) { try before.formUnion(encrypted(old)) }
+            // One that cannot be read any more has lost all of them.
+            let missing = before.subtracting(newConfigs[file] ?? [])
+            guard !missing.isEmpty else { continue }
+            gone += try missing.subtracting(encrypted(new)).sorted().map { "\(file) (\($0))" }
+        }
+        return gone
+    }
+
+    private func configKeys(at commit: String) throws -> [String: Set<String>] {
+        guard let data = try contents(of: RiskPolicy.fileName, at: commit),
+              let configs = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["configs"] as? [String: [String: Any]] else { return [:] }
+        return configs.mapValues { Set($0.keys) }
+    }
+
+    /// Nil when that commit has no such file. The caller must not repeat what is in it.
+    private func contents(of file: String, at commit: String) throws -> Data? {
+        guard try !names(["ls-tree", "--name-only", "-z", commit, "--", file]).isEmpty else { return nil }
+        let result = try git(["cat-file", "blob", commit + ":" + file])
+        guard result.status == 0 else { throw KeyOtterError("推送失败：无法核对待推送的删除改动，git 退出码 \(result.status)") }
+        return Data(result.output.utf8)
+    }
+
+    /// The file names that git lists. A list that may not be complete is an error, never an empty one.
+    private func names(_ arguments: [String]) throws -> [String] {
+        let result = try git(arguments)
+        guard result.status == 0, result.output.utf8.count < GitCommand.maximumOutput else {
+            throw KeyOtterError("推送失败：无法核对待推送的删除改动，git 退出码 \(result.status)")
+        }
+        return result.output.split(separator: "\0").map(String.init)
     }
 
     private static func reason(_ result: GitCommand.Result) -> String {
@@ -443,6 +616,8 @@ public final class VaultGitSync: @unchecked Sendable {
         var commitFailure: String?
         var unpushed = 0
         var isPushing = false
+        /// Of the branch that is checked out, as in `VaultSyncStatus`.
+        var deletions: String?
         /// The latest of each branch.
         var waiting: [VaultPush] = []
         /// They keep their branch, so that trying again does not publish another one.
@@ -469,8 +644,10 @@ public final class VaultGitSync: @unchecked Sendable {
     private var states: [String: State] = [:]
     /// Held from a commit until its push is in line, so that an older one never replaces a newer one there.
     private let turn = NSLock()
+    /// Held from looking at a repository until that is taken down, so that an older look never replaces a newer one.
+    private let looking = NSLock()
 
-    init(environment: [String: String] = ProcessInfo.processInfo.environment, pushTimeout: TimeInterval = VaultRepository.pushTimeout) {
+    public init(environment: [String: String] = ProcessInfo.processInfo.environment, pushTimeout: TimeInterval = VaultRepository.pushTimeout) {
         self.environment = environment
         self.pushTimeout = pushTimeout
     }
@@ -479,7 +656,9 @@ public final class VaultGitSync: @unchecked Sendable {
         let states = lock.withLock { self.states }
         return config.allVaults.map { vault in
             let state = states[Self.root(of: vault)] ?? State()
-            return VaultSyncStatus(vaultName: vault.name, place: state.place, unpushed: state.unpushed, isPushing: state.isPushing, failure: state.failure)
+            return VaultSyncStatus(
+                vaultName: vault.name, place: state.place, unpushed: state.unpushed, isPushing: state.isPushing, failure: state.failure, deletions: state.deletions
+            )
         }
     }
 
@@ -492,7 +671,8 @@ public final class VaultGitSync: @unchecked Sendable {
         }
         do {
             let count = try repository.unpushedCount()
-            return { ($0.place, $0.unpushed, $0.readFailure) = (count == nil ? .noRemote : .remote, count ?? 0, nil) }
+            let deletions = try (count ?? 0) > 0 ? repository.currentPush().flatMap { try repository.deletions(of: $0).summary } : nil
+            return { ($0.place, $0.unpushed, $0.deletions, $0.readFailure) = (count == nil ? .noRemote : .remote, count ?? 0, deletions, nil) }
         } catch {
             let reason = error.localizedDescription
             return { $0.readFailure = reason }
@@ -516,12 +696,86 @@ public final class VaultGitSync: @unchecked Sendable {
         try VaultRepository.requireMovable(vault, config, environment: environment)
     }
 
+    func requireNotMissing(_ vault: String, _ config: KeyOtterConfig) throws {
+        try VaultRepository.requireNotMissing(vault, config, environment: environment)
+    }
+
     /// Commits a finished write before returning, and leaves pushing it to the background.
-    func record(_ change: VaultChange, _ config: KeyOtterConfig) {
-        guard let vault = config.vault(containing: change.vault) else { return }
+    /// - Parameter pushes: false to only commit. A later push takes the commit along.
+    /// - Returns: what to tell the caller when the push has to wait for a person.
+    @discardableResult
+    func record(_ change: VaultChange, _ config: KeyOtterConfig, pushes: Bool = true) -> String? {
+        guard let vault = config.vault(containing: change.vault) else { return nil }
         let root = Self.root(of: vault)
-        guard let repository = VaultRepository(root, environment: environment) else { return }
-        turn.withLock { push([commit([change], in: repository, root)].compactMap { $0 }, repository, root) }
+        guard let repository = VaultRepository(root, environment: environment) else { return nil }
+        return turn.withLock {
+            guard let push = commit([change], in: repository, root), pushes else { return nil }
+            let state = lock.withLock { states[root] ?? State() }
+            // One that still runs may settle it, so then the push gets in line and is looked at when its turn comes.
+            if let deletions = state.deletions, !state.isPushing { return Self.notice(deletions, vault.name) }
+            self.push([push], repository, root)
+            return nil
+        }
+    }
+
+    public static func notice(_ deletions: String, _ vaultName: String) -> String {
+        "已在本地提交，自动推送已暂停（\(deletions)）。核对后执行 keyotter sync -v \(vaultName)，或在菜单栏「云同步」点「立即推送 \(vaultName)…」"
+    }
+
+    /// Commits earlier writes that failed, and tells what is left to push of the branch that is checked out.
+    public func pending(_ vault: VaultBinding) throws -> PendingPush {
+        let (repository, root) = try repository(of: vault)
+        try turn.withLock {
+            _ = commit([], in: repository, root)
+            if let failure = lock.withLock({ states[root]?.commitFailure }) { throw KeyOtterError(failure) }
+        }
+        let latest = try repository.currentPush()
+        let standing = try latest.map(repository.standing)
+        // Having nowhere to go must not pass for having nothing to push.
+        guard let count = try repository.unpushedCount(), standing != .obsolete else { throw Self.obsolete }
+        let push = standing == .pending ? latest : nil
+        return PendingPush(vaultName: vault.name, push: push, count: push == nil ? 0 : count, deletions: try repository.deletions(of: push))
+    }
+
+    private static let obsolete = KeyOtterError("推送失败：远端缺失、没有上游，或分支已有变动，没有推送。请核对后重新执行 keyotter sync")
+
+    /// Pushes before returning.
+    /// - Parameter isConfirmed: whether a person has agreed to exactly the deletions in `pending`.
+    /// - Returns: how many commits went. None when the remote has them already; when they have nowhere to go, this throws.
+    public func push(_ pending: PendingPush, of vault: VaultBinding, isConfirmed: Bool) throws -> Int {
+        guard let push = pending.push else { return 0 }
+        let (repository, root) = try repository(of: vault)
+        let result = Result { try repository.push(push, confirmed: isConfirmed ? pending.deletions : nil, timeout: pushTimeout) }
+        settle(push, result, repository, root)
+        switch try result.get() {
+        case .pending: return pending.count
+        case .published: return 0
+        case .obsolete: throw Self.obsolete
+        }
+    }
+
+    private func repository(of vault: VaultBinding) throws -> (VaultRepository, String) {
+        let root = Self.root(of: vault)
+        guard let repository = VaultRepository(root, environment: environment) else {
+            throw KeyOtterError(VaultRepository.mayExist(in: root) ? "无法读取 Git 仓库" : "仅本地（未初始化 Git）")
+        }
+        return (repository, root)
+    }
+
+    /// Takes down how a push went.
+    private func settle(_ push: VaultPush, _ result: Result<VaultRepository.Standing, Error>, _ repository: VaultRepository, _ root: String) {
+        var failure: String?
+        if case .failure(let error) = result { failure = error.localizedDescription }
+        // Waiting for a person is no failure. But the state only tells of the branch that is checked out.
+        if case .failure(is UnconfirmedDeletions) = result, (try? repository.currentPush())?.branch == push.branch { failure = nil }
+        looking.withLock {
+            let look = Self.look(at: repository, root)
+            update(root) {
+                look(&$0)
+                $0.failed.removeAll { $0.push.hasSameTarget(as: push) }
+                if let failure { $0.failed.append(FailedPush(push: push, reason: failure)) }
+            }
+        }
     }
 
     /// Commits earlier writes that failed as well.
@@ -540,11 +794,13 @@ public final class VaultGitSync: @unchecked Sendable {
                 failure = error.localizedDescription
             }
         }
-        let look = Self.look(at: repository, root)
-        update(root) {
-            $0.uncommitted += failed
-            $0.commitFailure = failure
-            look(&$0)
+        looking.withLock {
+            let look = Self.look(at: repository, root)
+            update(root) {
+                $0.uncommitted += failed
+                $0.commitFailure = failure
+                look(&$0)
+            }
         }
         return push
     }
@@ -559,14 +815,7 @@ public final class VaultGitSync: @unchecked Sendable {
         guard !isRunning else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
             while let push = nextPush(root) {
-                var failure: String?
-                do { try repository.push(push, timeout: pushTimeout) } catch { failure = error.localizedDescription }
-                let look = Self.look(at: repository, root)
-                update(root) {
-                    look(&$0)
-                    $0.failed.removeAll { $0.push.hasSameTarget(as: push) }
-                    if let failure { $0.failed.append(FailedPush(push: push, reason: failure)) }
-                }
+                settle(push, Result { try repository.push(push, timeout: pushTimeout) }, repository, root)
             }
         }
     }
@@ -586,7 +835,9 @@ public final class VaultGitSync: @unchecked Sendable {
         guard let vault = config.allVaults.first(where: { $0.name == vaultName }) else { return }
         let root = Self.root(of: vault)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            guard let repository = VaultRepository(root, environment: environment) else { return update(root, Self.look(at: nil, root)) }
+            guard let repository = VaultRepository(root, environment: environment) else {
+                return looking.withLock { update(root, Self.look(at: nil, root)) }
+            }
             turn.withLock {
                 let committed = commit([], in: repository, root)
                 var (pushes, isComplete) = lock.withLock { (states[root]?.failed.map(\.push) ?? [], states[root]?.uncommitted.isEmpty != false) }
@@ -604,16 +855,19 @@ public final class VaultGitSync: @unchecked Sendable {
     func refresh(_ config: KeyOtterConfig) {
         for vault in config.allVaults {
             let root = Self.root(of: vault)
-            let before = lock.withLock { states[root] ?? State() }
-            let repository = VaultRepository(root, environment: environment)
-            let look = Self.look(at: repository, root)
-            let settled = before.failed.filter { (try? repository?.isPending($0.push)) == false }
-            update(root) {
-                // A commit or a push came in between and has looked by itself, later than this.
-                guard $0 == before else { return }
-                $0.failed.removeAll(where: settled.contains)
-                if $0.uncommitted.isEmpty { $0.commitFailure = nil }
-                look(&$0)
+            looking.withLock {
+                let before = lock.withLock { states[root] ?? State() }
+                let repository = VaultRepository(root, environment: environment)
+                let look = Self.look(at: repository, root)
+                let settled = before.failed.filter { (try? repository?.standing(of: $0.push)).map { $0 != .pending } == true }
+                update(root) {
+                    look(&$0)
+                    // When a commit or a push came in between, what failed is for that one to tell.
+                    guard ($0.failed, $0.uncommitted, $0.commitFailure, $0.waiting, $0.isPushing)
+                        == (before.failed, before.uncommitted, before.commitFailure, before.waiting, before.isPushing) else { return }
+                    $0.failed.removeAll(where: settled.contains)
+                    if $0.uncommitted.isEmpty { $0.commitFailure = nil }
+                }
             }
         }
     }

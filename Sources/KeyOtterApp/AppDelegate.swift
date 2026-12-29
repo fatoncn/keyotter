@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
         self?.isBusy ?? true
     }
+    /// Replaceable so that tests show nothing.
+    lazy var confirmPush: @MainActor (PendingPush) -> Bool = { [weak self] in self?.askToPush($0) ?? false }
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -209,8 +211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func addSync(_ syncs: [VaultSyncStatus], to menu: NSMenu) {
         for sync in syncs {
             addNote("\(sync.vaultName)：\(sync.note)", to: menu)
-            guard sync.state == .failed || sync.state == .pending else { continue }
-            let item = add((sync.state == .failed ? "重试同步 " : "立即推送 ") + sync.vaultName, #selector(retrySync), to: menu)
+            guard [.failed, .held, .pending].contains(sync.state) else { continue }
+            let title = (sync.state == .failed ? "重试同步 " : "立即推送 ") + sync.vaultName + (sync.state == .held ? "…" : "")
+            let item = add(title, #selector(retrySync), to: menu)
             item.representedObject = sync.vaultName
             item.isEnabled = !sync.isPushing
         }
@@ -277,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = scope == config.preselectedScope ? .on : .off
         }
         scopes.addItem(.separator())
+        addNote("普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次", to: scopes)
         addNote("资产类密钥始终预选仅本次，且不可选整个应用", to: scopes)
 
         menu.addItem(.separator())
@@ -339,7 +343,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func retrySync(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
-        service.retrySync(vaultName: name)
+        // Whatever the menu says: something may have been deleted since it was filled.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, service = service!] in
+            let report = { @Sendable (error: Error) in
+                let reason = error.localizedDescription
+                DispatchQueue.main.async { self?.showError("没有推送密钥库 \(name)", reason) }
+            }
+            do {
+                guard let pending = try service.pushToConfirm(vaultName: name) else { return service.retrySync(vaultName: name) }
+                DispatchQueue.main.async {
+                    guard self?.confirmPush(pending) == true else { return }
+                    DispatchQueue.global(qos: .userInitiated).async { do { try service.push(pending) } catch { report(error) } }
+                }
+            } catch { report(error) }
+        }
+    }
+
+    private func askToPush(_ pending: PendingPush) -> Bool {
+        updateReminder.dismiss()
+        NSApp.activate(ignoringOtherApps: true)
+        return Self.pushAlert(pending).runModal() == .alertSecondButtonReturn
+    }
+
+    /// Return cancels: whoever confirms this has to mean it.
+    static func pushAlert(_ pending: PendingPush) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认推送含删除的改动？"
+        alert.informativeText = pending.facts.joined(separator: "\n") + "\n\n推送后，其他设备拉取时也会删掉这些内容。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "确认推送")
+        return alert
     }
 
     @objc private func refreshSync() { service.refreshSync() }

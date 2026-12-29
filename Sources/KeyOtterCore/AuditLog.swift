@@ -8,13 +8,15 @@ public enum AuditSource: String, Codable, Sendable {
 }
 
 public enum AuditAction: String, Codable, Sendable {
-    case read, write, risk, quickFill = "quick_fill", lock, revoke
+    case read, write, risk, remove = "rm", sync, quickFill = "quick_fill", lock, revoke
 
     var title: String {
         switch self {
         case .read: "读取"
         case .write: "写入"
         case .risk: "改等级"
+        case .remove: "删除"
+        case .sync: "同步推送"
         case .quickFill: "快速填密"
         case .lock: "锁定"
         case .revoke: "撤销授权"
@@ -123,12 +125,14 @@ public struct AuditLog: Sendable {
     public var path: String { store.directory + "/audit.log" }
     var previousPath: String { path + ".1" }
 
-    public func append(_ event: AuditEvent, now: Date = Date()) throws {
+    /// - Parameter proceed: runs once it is this one's turn. When it throws, nothing is written.
+    public func append(_ event: AuditEvent, now: Date = Date(), proceed: () throws -> Void = {}) throws {
         try store.prepareDirectory()
         var event = event.cleaned()
         event.ts = now.formatted(.iso8601)
         let line = try Self.encode(event) + Data("\n".utf8)
         try withLock {
+            try proceed()
             var file = try Self.open(path, O_WRONLY | O_APPEND | O_CREAT)
             var size = try file.seekToEnd()
             if size > 0, Int(size) + line.count > Self.maximumSize {
@@ -210,22 +214,37 @@ public final class AuditRecord: @unchecked Sendable {
     }
 
     /// Call before `config` values are handed out or changed: the log is all that watches over them, so without it
-    /// nothing happens.
-    public func require() throws { try demand { try log.append(event) } }
+    /// nothing happens. Also before anything is deleted, and before a push that somebody asked for.
+    /// - Parameter proceed: whether to go on after waiting for the log. When it throws, that is not on record as allowed.
+    public func require(_ proceed: () throws -> Void = {}) throws {
+        try demand {
+            try log.append(event) { do { try proceed() } catch { throw Stopped(reason: error) } }
+        }
+    }
+
+    /// Nothing is wrong with the log itself.
+    private struct Stopped: Error { let reason: Error }
 
     /// Spares the user an approval that `require` would turn down afterwards. Logs nothing.
     func verify() throws { try demand(log.verify) }
 
     private func demand(_ access: () throws -> Void) throws {
-        do { try access() } catch {
+        do { try access() } catch let stopped as Stopped { throw stopped.reason } catch {
             isBroken = true
-            throw KeyOtterError("无法写入调用日志，已拒绝免授权的配置操作：\(error.localizedDescription)")
+            let refused = switch event.action {
+            case .remove: "删除"
+            case .sync: "同步"
+            default: "免授权的配置操作"
+            }
+            throw KeyOtterError("无法写入调用日志，已拒绝\(refused)：\(error.localizedDescription)")
         }
     }
 
-    public func requireConfigAccess() throws {
+    public func requireConfigAccess() throws { try requireConfigAccess {} }
+
+    func requireConfigAccess(_ proceed: () throws -> Void) throws {
         event.auth = .configFree
-        try require()
+        try require(proceed)
     }
 
     /// For what was approved, or happens in the open: a log that cannot be written is no reason to refuse it.

@@ -19,6 +19,22 @@ public struct Vault: Sendable {
         throw KeyOtterError("「\(DisplayText.plain(key))」还没有名称，请用 --name '<可读名称>' 填写，让人一眼看懂它是什么")
     }
 
+    /// The variables that go when `key` is deleted, or with nil the whole vault. Throws when there is nothing to delete.
+    public func keysToRemove(_ key: String?) throws -> [String] {
+        guard let key else {
+            guard file != nil || levels.hasSettings(of: nil) else { throw KeyOtterError("找不到保险库：\(DisplayText.plain(path))") }
+            return keys
+        }
+        guard keys.contains(key) else { throw KeyOtterError("保险库里没有「\(DisplayText.plain(key))」") }
+        return [key]
+    }
+
+    /// Whether deleting `key`, or with nil everything, takes away something encrypted.
+    func isEncrypted(_ key: String?) -> Bool { file.map { file in key.map(file.keys.contains) ?? true } ?? false }
+
+    /// Whether deleting `key`, or with nil everything, takes an approval: also for the `asset` levels of a file that is not there.
+    public func takesApproval(toRemove key: String?) -> Bool { isEncrypted(key) || (key == nil && !levels.assetSettings.isEmpty) }
+
     /// - Parameter isNew: whether it may turn out to hold nothing yet.
     public init(path requested: String, config: KeyOtterConfig, isNew: Bool = false) throws {
         if RiskPolicy.exists(requested) {

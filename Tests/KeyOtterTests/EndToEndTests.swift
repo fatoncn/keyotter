@@ -296,6 +296,24 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try preselected(["--file", prod, "--scope", "session"]), .once)
     }
 
+    func testWritesDoNotFollowThePreferredScope() throws {
+        try startService(deciding: .once)
+        let path = try vault("dev.env", ["ONE": "v"])
+        XCTAssertEqual(try cli("config", "--default-scope", "host").status, 0)
+        let preselected = { (arguments: [String]) in
+            let count = self.presented.values.count
+            XCTAssertEqual(try self.start(Self.cliPath, arguments, input: "v")().stderr, "")
+            XCTAssertEqual(self.presented.values.count, count + 1)
+            return try XCTUnwrap(self.presented.values.last)
+        }
+        let write = try preselected(["set", "--file", path, "--name", "x", "ONE"])
+        XCTAssertEqual(write.operation, .write)
+        XCTAssertEqual(write.initialScope, .once)
+        XCTAssertTrue(write.allows(.project) && write.allows(.host))
+        XCTAssertEqual(try preselected(["set", "--file", path, "--scope", "project", "--name", "x", "ONE"]).initialScope, .project)
+        XCTAssertEqual(try preselected(["run", "--file", path, "--", "/usr/bin/true"]).initialScope, .host)
+    }
+
     func testProjectAndHostScopesReachOtherSessions() throws {
         try startService(deciding: .allow(.project))
         let path = try vault("a.env", ["ONE": "v"])

@@ -187,6 +187,20 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(lone.initialScope, .once)
     }
 
+    /// The preference is about reading. A write usually happens once.
+    func testWritesStartAtOnceUnlessTheCallerAsks() {
+        for preferred in GrantScope.allCases {
+            let write = request(operation: .write, defaultScope: preferred)
+            XCTAssertEqual(write.initialScope, .once)
+            XCTAssertTrue(GrantScope.allCases.allSatisfy(write.allows), "the user may still choose any")
+            XCTAssertEqual(request(defaultScope: preferred).initialScope, preferred)
+            for asked in GrantScope.allCases {
+                XCTAssertEqual(request(operation: .write, hints: RequestHints(scope: asked), defaultScope: preferred).initialScope, asked)
+                XCTAssertEqual(request(operation: .write, tier: .prod, hints: RequestHints(scope: asked), defaultScope: preferred).initialScope, .once)
+            }
+        }
+    }
+
     func testPreselectedScope() {
         let initial = { (scope: GrantScope?, tier: EnvironmentTier, cwd: String, hasHost: Bool) in
             self.request(tier: tier, cwd: cwd, hasHost: hasHost, hints: RequestHints(scope: scope)).initialScope

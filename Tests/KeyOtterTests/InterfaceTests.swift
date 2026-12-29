@@ -311,15 +311,16 @@ final class MenuTests: XCTestCase {
             (.init(vaultName: "e", unpushed: 2, failure: "推送失败：无法连接远端"), "推送失败：无法连接远端（2 个提交待推送）", "重试同步 e"),
             (.init(vaultName: "f", isPushing: true, failure: "提交失败：x"), "提交失败：x，正在推送…", "重试同步 f"),
             (.init(vaultName: "g", unpushed: 3), "有 3 个提交待推送", "立即推送 g"),
-            (.init(vaultName: "h"), "已与远端同步", nil)
+            (.init(vaultName: "h"), "已与远端同步", nil),
+            (.init(vaultName: "i", unpushed: 4, deletions: "删 1 个文件 / 2 个键"), "待确认推送：删 1 个文件 / 2 个键，已暂停自动推送（4 个提交待推送）", "立即推送 i…")
         ]
         fill(config: demoConfig, syncs: everyState.map(\.sync))
         var menu = try submenu("云同步")
         XCTAssertEqual(titles(menu), everyState.flatMap { ["\($0.sync.vaultName)：\($0.note)", $0.retry].compactMap { $0 } } + ["刷新同步状态"])
         for item in menu.items where item.title.contains("：") { XCTAssertFalse(item.isEnabled, item.title) }
         let retries = menu.items.filter { $0.representedObject != nil }
-        XCTAssertEqual(retries.map(\.isEnabled), [true, false, true])
-        XCTAssertEqual(retries.map { $0.representedObject as? String }, ["e", "f", "g"])
+        XCTAssertEqual(retries.map(\.isEnabled), [true, false, true, true])
+        XCTAssertEqual(retries.map { $0.representedObject as? String }, ["e", "f", "g", "i"])
         XCTAssertTrue(try item("刷新同步状态", in: menu).isEnabled)
         assertIsTidy(self.menu)
         let order = titles(self.menu)
@@ -331,7 +332,7 @@ final class MenuTests: XCTestCase {
             return try item("云同步").title
         }
         for (names, headline) in [
-            ("abcdegh", "e 同步失败"), ("defgh", "2 个库同步失败"), ("abcdgh", "正在推送…"), ("abcgh", "g 待推送（3）"),
+            ("abcdegh", "e 同步失败"), ("defgh", "2 个库同步失败"), ("abcdgh", "正在推送…"), ("abcgh", "g 待推送（3）"), ("abcghi", "i 待确认推送（含删除，待推 4）"), ("di", "正在推送…"), ("ei", "e 同步失败"),
             ("abch", "检查中…"), ("bc", "未绑定远端仓库"), ("bch", "1/3 已同步（2 个仅本地）"), ("h", "已全部同步"), ("", "检查中…")
         ] { XCTAssertEqual(try title(names), "云同步：" + headline, names) }
         fill(config: demoConfig, syncs: ["x", "y"].map { .init(vaultName: $0, unpushed: 1) })
@@ -353,7 +354,7 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(checked(durations), ["7 天（默认）"])
         XCTAssertFalse(try item("资产类", in: durations).isEnabled)
         var scopes = try submenu("默认预选范围", in: preferences())
-        XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "资产类密钥始终预选仅本次，且不可选整个应用"])
+        XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次", "资产类密钥始终预选仅本次，且不可选整个应用"])
         XCTAssertEqual(checked(scopes), ["当前项目（默认）"])
         XCTAssertFalse(try item("资产类", in: scopes).isEnabled)
         XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）"])
