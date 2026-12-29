@@ -1,0 +1,775 @@
+import Darwin
+import Foundation
+import KeyOtterCore
+
+let usage = """
+keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
+
+  keyotter status
+  keyotter init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
+  keyotter recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
+  keyotter config [--default-vault <密钥库>] [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
+  keyotter config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
+  keyotter list [-v <密钥库> | --all]
+  keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
+  keyotter set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <config|standard|asset>]
+                --name <名称> [--desc <描述>] [--scope <范围>] [--reason <用途>] <键名>
+  keyotter meta [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) <键名> [--name <名称>] [--desc <描述> | --clear-desc]
+  keyotter risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
+  keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
+                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
+  keyotter revoke (--all | --id <授权编号>)
+  keyotter lock                          收回全部授权并清除内存中的主密钥
+  keyotter log [--limit <条数>] [--json]  查看本机调用日志，默认最近 50 条
+
+-p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
+--file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
+密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
+否则用默认密钥库（keyotter status 标「（默认）」，用 config --default-vault 切换）。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
+多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
+名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
+已有名称的键改值时可省略 --name，旧键缺名称时用 keyotter meta 补上，不弹窗。
+危险等级分普通 standard 和资产类 asset，存在密钥库的 .keyotter.json 里；没有设置时，路径含 prod 或 production 的是资产类。risk 不写 <键名>、直接写 standard|asset|default，即设置整个文件的等级。
+配置 config 用于非密钥的值：明文存在 .keyotter.json 里并随 Git 同步，读写都不弹窗，只记调用日志。只能逐个键设置，仓库必须私有；
+凭据一律用 standard 或 asset。已加密的键改为 config 要用户确认；改回加密后，旧明文仍留在 Git 历史里。
+
+AI agent 调用规范（你组装请求，人只把关）：
+1. 先自查。以下三条不解密、不弹窗：
+     keyotter status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 KeyOtter.app
+     keyotter list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
+     keyotter keys -p myapp -e dev        可用的变量名（或 keyotter keys --file <保险库>），资产类标 [asset]，配置标 [config]；加 --desc 附上名称和描述
+2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
+     keyotter run -p myapp -e dev --only API_TOKEN,DB_URL --reason '运行集成测试' -- pnpm test
+   多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
+3. 平时不写 --scope：弹窗按用户的默认偏好预选（出厂为 project，普通变量的读取为 7 天），由人决定；写了会盖掉用户的偏好。
+   只在明确只需单次（--scope once）或确需更窄范围时才写。各范围只免弹已批准的变量，读写分开授权：
+     once     只放行这一次命令
+     session  只限本会话
+     project  同一应用里，在同一项目目录下的会话；当前目录不能当作项目时，自动收窄为 session
+     host     整个应用的所有会话；不要主动要求，除非用户明说
+   默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长 7 天，锁屏后仍有效。
+   资产类总是预选 once，不能选 host，最长 2 小时，锁屏即失效；写入同样最长 2 小时、锁屏即失效。
+   不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
+   --reason 最长 120 字符，不要写入秘密。
+4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
+5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，等用户用 Touch ID 确认，最长 120 秒；
+   调用超时至少留 130 秒，另加命令自身的耗时。
+6. 被拒就停。退出码 1 且 stderr 以「keyotter: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
+   严禁自动重试、反复弹窗。
+7. 写入秘密走管道，不放进命令行参数：printf '%s' "$VAL" | keyotter set -p myapp -e dev --name '测试接口令牌' --desc '只读' <键名>
+   多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认密钥库也要写明；不确定写到哪个库就先问用户。
+
+退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
+        127 找不到命令。run 开始执行后，透传目标命令自己的退出码。
+"""
+
+struct UsageError: Error { let message: String }
+
+/// The command could not be started. Uses the shell's conventions: 127 not found, 126 not executable.
+struct LaunchError: Error {
+    let message: String
+    let status: Int32
+}
+
+/// Options are consumed as they are read; whatever is left over is a mistake.
+struct Options {
+    private var arguments: [String]
+    init(_ arguments: [String]) { self.arguments = arguments }
+
+    mutating func values(_ names: String...) throws -> [String] {
+        var result: [String] = []
+        while let index = arguments.firstIndex(where: names.contains) {
+            guard index + 1 < arguments.count else { throw UsageError(message: "\(arguments[index]) 缺少取值") }
+            result.append(arguments[index + 1])
+            arguments.removeSubrange(index...(index + 1))
+        }
+        return result
+    }
+
+    mutating func value(_ name: String, short: String? = nil) throws -> String? {
+        let all = try values(name, short ?? name)
+        guard all.count <= 1 else { throw UsageError(message: "\(name) 只能出现一次") }
+        return all.first
+    }
+
+    /// The vault directory to look in: `-v`, else the one around the working directory, else the one the user prefers.
+    mutating func directory() throws -> (vault: VaultBinding?, isExplicit: Bool) {
+        let name = try value("--vault", short: "-v")
+        return (try KeyStore.standard.selectedVault(name), name != nil)
+    }
+
+    /// `-p <project> -e <environment>`, if given.
+    mutating func project() throws -> (name: String, environment: String)? {
+        switch (try value("--project", short: "-p"), try value("--env", short: "-e")) {
+        case (nil, nil): return nil
+        case (let project?, let environment?): return (project, environment)
+        default: throw UsageError(message: "-p <项目> 和 -e <环境> 需要同时给出")
+        }
+    }
+
+    /// Exactly one vault: `--file`, or project and environment. Only reads the arguments; `resolve` looks it up.
+    mutating func vault() throws -> VaultArgument {
+        let vault = try VaultArgument(vaultName: value("--vault", short: "-v"), file: value("--file"), project: project())
+        guard (vault.file == nil) != (vault.project == nil) else { throw UsageError(message: "请用 --file 或 -p/-e 指定一个保险库，二选一") }
+        return vault
+    }
+
+    /// Resolves `--file`. A full path needs no `-v`, but must not contradict it.
+    static func path(for file: String, in directory: (vault: VaultBinding?, isExplicit: Bool)) throws -> String {
+        let path = try KeyStore.standard.vaultPath(for: file, in: directory.vault)
+        guard !directory.isExplicit || directory.vault?.contains(path) == true else {
+            throw KeyOtterError("--file 不在 -v 指定的密钥库里：\(DisplayText.plain(path))。使用完整路径时不需要 -v")
+        }
+        return path
+    }
+
+    mutating func hints() throws -> RequestHints {
+        let scope = try value("--scope").map { name in
+            guard let scope = GrantScope(rawValue: name) else {
+                throw UsageError(message: "--scope 只能是 once、session、project 或 host")
+            }
+            return scope
+        }
+        return RequestHints(scope: scope, reason: try reason())
+    }
+
+    mutating func reason() throws -> String? {
+        let reason = try value("--reason")
+        guard (reason ?? "").count <= RequestHints.maximumReasonLength else {
+            throw UsageError(message: "--reason 最长 \(RequestHints.maximumReasonLength) 字符")
+        }
+        return reason
+    }
+
+    /// `--name` and `--desc`, also as `--name=<text>`. An empty one is a mistake, not a way to delete it.
+    mutating func meta() throws -> KeyMeta {
+        let (name, description) = (try text("--name"), try text("--desc"))
+        do { return try KeyMeta(name: name, description: description) } catch { throw UsageError(message: error.localizedDescription) }
+    }
+
+    private mutating func text(_ option: String) throws -> String? {
+        var found: [String] = []
+        while let index = arguments.firstIndex(where: { $0 == option || $0.hasPrefix(option + "=") }) {
+            let argument = arguments.remove(at: index)
+            if argument != option {
+                found.append(String(argument.dropFirst(option.count + 1)))
+            } else if index < arguments.count, !arguments[index].hasPrefix("--") {
+                found.append(arguments.remove(at: index))
+            } else { throw UsageError(message: "\(option) 缺少取值") }
+        }
+        guard found.count <= 1 else { throw UsageError(message: "\(option) 只能出现一次") }
+        guard found.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true else { throw UsageError(message: "\(option) 不能为空") }
+        return found.first
+    }
+
+    mutating func flag(_ name: String) -> Bool {
+        guard let index = arguments.firstIndex(of: name) else { return false }
+        arguments.remove(at: index)
+        return true
+    }
+
+    mutating func positional(_ label: String) throws -> String {
+        guard let first = arguments.first, !first.hasPrefix("-") else { throw UsageError(message: "缺少\(label)") }
+        return arguments.removeFirst()
+    }
+
+    /// Everything left over, when only names can be.
+    mutating func positionals(atMost limit: Int) throws -> [String] {
+        guard arguments.count <= limit, !arguments.contains(where: { $0.hasPrefix("-") }) else { return [] }
+        defer { arguments = [] }
+        return arguments
+    }
+
+    /// Does not echo the leftovers: one of them could be a secret typed by mistake.
+    func finish() throws {
+        guard arguments.isEmpty else { throw UsageError(message: "有多余或无法识别的参数（秘密不能通过命令行参数传入）") }
+    }
+}
+
+/// A vault as named on the command line, with either `file` or `project`. Resolve it after `Options.finish()`, so that a mistake in the arguments,
+/// such as a secret typed among them, is reported as one, whatever the state of the vault directories.
+struct VaultArgument {
+    let vaultName: String?
+    let file: String?
+    let project: (name: String, environment: String)?
+
+    /// Reading may fall back to the vault directory around the working directory or the default one; writing may
+    /// not, as soon as there is more than one place to write to.
+    func resolve(forWriting command: String? = nil) throws -> (path: String, isProject: Bool) {
+        let store = try KeyStore.standard
+        if let command, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination(for: command) }
+        let vault = try store.selectedVault(vaultName)
+        if let project { return (try store.vaultPath(project: project.name, environment: project.environment, in: vault), true) }
+        return (try Options.path(for: file ?? "", in: (vault, vaultName != nil)), false)
+    }
+}
+
+func client() throws -> AgentClient {
+    let store = try KeyStore.standard
+    #if DEBUG
+    if getenv("KEYOTTER_DATA_DIR") != nil { return AgentClient(socketPath: store.socketPath) { _ in true } }
+    #endif
+    let agent = try CodeIdentity(binary: InstallLayout.agentPath())
+    return AgentClient(socketPath: store.socketPath, trust: agent.matches)
+}
+
+func ask(_ request: AgentRequest) throws -> AgentResponse {
+    let response = try client().send(request)
+    if case .failure(let message) = response { throw KeyOtterError(message) }
+    return response
+}
+
+/// Reads one secret from a no-echo prompt, or from stdin when it is not a terminal.
+func readSecret(prompt: String) throws -> Data {
+    guard isatty(STDIN_FILENO) != 0 else {
+        var data = Data()
+        while let chunk = try FileHandle.standardInput.read(upToCount: 65536), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= 1 << 20 else { throw KeyOtterError("输入过大") }
+        }
+        if data.last == 0x0A { data.removeLast() }
+        if data.last == 0x0D { data.removeLast() }
+        return data
+    }
+    var buffer = [CChar](repeating: 0, count: 4096)
+    defer { memset_s(&buffer, buffer.count, 0, buffer.count) }
+    guard readpassphrase(prompt, &buffer, buffer.count, RPP_REQUIRE_TTY) != nil else { throw KeyOtterError("读取输入失败") }
+    let length = strlen(buffer)
+    // The terminal driver silently cuts lines at 1024 bytes.
+    guard length < 1023 else { throw KeyOtterError("终端单行输入最长 1022 字节，请改用管道从标准输入传入") }
+    return buffer.withUnsafeBytes { Data($0.prefix(length)) }
+}
+
+/// The options of `init` and `import`. `--key` is the earlier spelling of `-v`: the two share one name.
+func newVault(_ options: inout Options, _ command: String) throws -> (name: String, directory: String) {
+    let (vault, key) = (try options.value("--vault", short: "-v"), try options.value("--key"))
+    let directory = try options.value("--vault-dir")
+    // An option in the place of a value means that the value was forgotten.
+    guard ![vault, key].contains(where: { $0?.hasPrefix("-") == true }) else { throw UsageError(message: "-v 缺少取值") }
+    guard directory?.hasPrefix("-") != true else { throw UsageError(message: "--vault-dir 缺少取值；目录名以 - 开头时，请写成 ./-…") }
+    try options.finish()
+    guard vault == nil || key == nil || vault == key else { throw UsageError(message: "-v 和 --key 指定了不同的名称，请只用 -v <密钥库>") }
+    guard let name = vault ?? key, !name.isEmpty, let directory, !directory.isEmpty else {
+        throw UsageError(message: "\(command) 需要同时给出密钥库名称和目录：keyotter \(command) -v <密钥库> --vault-dir <目录>")
+    }
+    return (name, directory)
+}
+
+func describeBinding(of name: String) throws {
+    guard let vault = try KeyStore.standard.loadConfig().allVaults.first(where: { $0.name == name }) else { return }
+    print("密钥库 \(vault.name)：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
+}
+
+func initialize(_ options: inout Options) throws {
+    let (name, directory) = try newVault(&options, "init")
+    guard isatty(STDOUT_FILENO) != 0 else {
+        throw KeyOtterError("当前不是交互终端，不会输出恢复码。请从 KeyOtter 菜单栏图标里选择「新建密钥库…」")
+    }
+    let (sealed, secret) = try KeyStore.standard.createVault(
+        name: name, directory: directory, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
+    )
+    // The recovery code comes first: nothing that could fail may stand in its way.
+    print("主密钥 \(name) 已由安全隔区封存。公钥：\(sealed.recipient)\n")
+    print("恢复码只显示这一次，只对应密钥库 \(name)，请离线抄存；换机或重置后只能靠它解密：\n")
+    fflush(stdout)
+    try secret.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
+    print("\n")
+    try describeBinding(of: name)
+}
+
+func importKey(_ options: inout Options) throws {
+    let (name, directory) = try newVault(&options, "import")
+    var input = try readSecret(prompt: "恢复码（不回显）：")
+    defer { input.wipe() }
+    let secret = try SopsAdapter.masterKey(in: input)
+    let sealed = try KeyStore.standard.attachVault(
+        secret: secret, name: name, directory: directory, sealer: SecureEnclaveKeySealer(requireUserPresence: true), sops: SopsAdapter()
+    )
+    print("主密钥 \(name) 已导入并由安全隔区封存。公钥：\(sealed.recipient)")
+    try describeBinding(of: name)
+}
+
+/// Public, so neither the agent nor an approval is involved.
+func showRecipient(_ options: inout Options) throws {
+    let (key, vault) = (try options.value("--key"), try options.value("--vault", short: "-v"))
+    try options.finish()
+    guard key == nil || vault == nil else { throw UsageError(message: "--key 和 -v 不能同时使用") }
+    let name = try key ?? KeyStore.standard.selectedVault(vault)?.key ?? KeyStore.defaultName
+    print(try KeyStore.standard.key(named: name).recipient)
+}
+
+func setValue(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let hints = try options.hints()
+    let requested = try options.value("--key")
+    let risk = try options.value("--risk").map { name in
+        guard let level = RiskLevel(rawValue: name) else { throw UsageError(message: "--risk 只能是 config、standard 或 asset") }
+        return level
+    }
+    let meta = MetaChange(try options.meta())
+    let key = try options.positional("键名")
+    try options.finish()
+    let (file, isProject) = try argument.resolve(forWriting: "set")
+    let directory = (file as NSString).deletingLastPathComponent
+    let store = try KeyStore.standard
+    let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
+    try vault.requireName(of: key, with: meta)
+    if let risk, risk == .config ? vault.file?.keys.contains(key) == true : vault.configs[key] != nil {
+        try VaultRepository.requireMovable(vault.path, store.loadConfig())
+    }
+    // What is `config` stays so unless `--risk` says otherwise.
+    if risk == .config || (risk == nil && vault.configs[key] != nil) {
+        guard requested == nil else { throw KeyOtterError("配置不加密，不能用 --key") }
+        try vault.levels.requireConfigurable()
+        return try setConfig(key, meta, in: vault, file: file, risk: risk, hints: hints)
+    }
+    // One that holds nothing but `config` variables needs no directory until now.
+    if !isProject, vault.configs.isEmpty, access(directory, F_OK) != 0 {
+        throw KeyOtterError("目录不存在：\(DisplayText.plain(directory))，请先创建目录或改用 -p/-e")
+    }
+    // Decided before asking for the value: a refusal must not cost the user a secret typed for nothing.
+    let exists = vault.file != nil
+    let masterKey = exists
+        ? try requested.map { _ in try store.key(toOpen: VaultFile(path: file), config: store.loadConfig()).key }
+        : try store.key(toCreate: file, requested: requested)
+    if let requested, let masterKey, masterKey.name != requested {
+        throw KeyOtterError("这个保险库属于主密钥「\(masterKey.name)」，不能用 --key \(DisplayText.plain(requested))")
+    }
+    let change = RiskChange(key: key, level: risk)
+    if risk != nil {
+        try vault.levels.requireConfigurable()
+        // Lowering needs the user's approval, which only the app can ask for.
+        if !exists, vault.levels.lowered(by: change, keys: []) != nil { _ = try ask(.status) }
+    }
+    let value = try readValue(of: key)
+    if exists {
+        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
+    } else if let masterKey {
+        var riskFailure: Error?
+        let wasConfig = vault.configs[key] != nil
+        // Again: the rules may have changed while the value was typed.
+        if wasConfig { try VaultRepository.requireMovable(vault.path, store.loadConfig()) }
+        try recorded(.write, [key], in: vault, risk ?? vault.levels.level(of: key)) { _ in
+            if wasConfig {
+                try vault.encryptIntoNewFile(value, change, meta: meta, recipient: masterKey.recipient, sops: SopsAdapter())
+            } else {
+                try vault.create(key, value, meta: meta, recipient: masterKey.recipient, sops: SopsAdapter())
+            }
+        }
+        // Only now does the file have a canonical path to save the level under.
+        if risk != nil, !wasConfig {
+            do { try setRisk(of: file, change, reason: hints.reason, syncs: false) } catch { riskFailure = error }
+        }
+        let touchesSettings = wasConfig || risk != nil || !meta.isEmpty
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: true, touchesSettings: touchesSettings))
+        if let riskFailure {
+            throw KeyOtterError("已加密写入 \(key)，但危险等级没有改动：\(riskFailure.localizedDescription)")
+        }
+    }
+    if vault.configs[key] != nil { warnAboutHistory(key) }
+    print("已加密写入 \(key)" + (vault.levels.isConfigurable || meta.isEmpty ? "" : "。这个文件不在已绑定的密钥库里，名称和描述没有保存"))
+}
+
+func readValue(of key: String) throws -> String {
+    var input = try readSecret(prompt: "\(key) 的值（不回显）：")
+    defer { input.wipe() }
+    guard let value = String(data: input, encoding: .utf8) else { throw KeyOtterError("密钥值必须是 UTF-8 文本") }
+    try SopsAdapter.validate(key: key, value: value)
+    return value
+}
+
+/// Stores a value in plain text, through the app if it runs. Only replacing an encrypted value depends on it.
+func setConfig(_ key: String, _ meta: MetaChange, in vault: Vault, file: String, risk: RiskLevel?, hints: RequestHints) throws {
+    let isEncrypted = vault.file?.keys.contains(key) == true
+    if isEncrypted { _ = try ask(.status) }
+    let value = try readValue(of: key)
+    do {
+        _ = try ask(.set(file: file, key: key, value: value, meta: meta, risk: risk, hints: hints))
+    } catch let error as KeyOtterError where error == AgentClient.notRunning && !isEncrypted {
+        try recorded(.write, [key], in: vault, .config, isConfigAccess: true) {
+            try vault.levels.saveConfig(key, value, meta: meta, log: $0.requireConfigAccess)
+        }
+        syncGit(VaultChange(.set, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
+    }
+    print("已明文写入配置 \(key)")
+}
+
+func warnAboutHistory(_ key: String) {
+    fputs("keyotter: \(key) 已改为加密存储，但旧明文仍留在 Git 历史中，如系误存真密钥请轮换并清理历史\n", stderr)
+}
+
+/// Commits and pushes what this process wrote, through the app if it runs, because that remembers what went wrong.
+/// The write itself is done and stays done.
+func syncGit(_ change: VaultChange) {
+    guard let vault = (try? KeyStore.standard.loadConfig())?.vault(containing: change.vault),
+          VaultRepository.mayExist(in: vault.path), (try? ask(.sync(change))) == nil, let repository = VaultRepository(vault.path)
+    else { return }
+    do {
+        if let push = try repository.commit(change).push { try pushInBackground(push, vault) }
+    } catch { fputs("keyotter: 已写入，但 Git 同步没有完成：\(error.localizedDescription)\n", stderr) }
+}
+
+/// Starts this program again without a terminal, so that neither the caller waits nor closing the window ends the push.
+func pushInBackground(_ push: VaultPush, _ vault: VaultBinding) throws {
+    var (attributes, actions) = (posix_spawnattr_t(nil as OpaquePointer?), posix_spawn_file_actions_t(nil as OpaquePointer?))
+    posix_spawnattr_init(&attributes)
+    posix_spawn_file_actions_init(&actions)
+    defer {
+        posix_spawnattr_destroy(&attributes)
+        posix_spawn_file_actions_destroy(&actions)
+    }
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+    for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] { posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0) }
+    let words: [String] = ["keyotter", "--internal-git-push", vault.name, push.commit, push.branch, push.remote, push.remoteBranch]
+    var arguments: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) }
+    arguments.append(nil)
+    defer { arguments.forEach { free($0) } }
+    var pid: pid_t = 0
+    let status = posix_spawn(&pid, try InstallLayout.ownPath(), &actions, &attributes, &arguments, environ)
+    guard status == 0 else { throw KeyOtterError("无法在后台推送：\(String(cString: strerror(status)))") }
+}
+
+/// Logs what this process does without the app. With `isConfigAccess`, `body` has to log it before it takes effect.
+func recorded(
+    _ action: AuditAction, _ keys: [String] = [], in vault: Vault? = nil, _ risk: RiskLevel? = nil, isConfigAccess: Bool = false,
+    _ body: (AuditRecord) throws -> Void
+) throws {
+    let record = try AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
+    (record.event.keys, record.event.risk) = (keys, risk)
+    do {
+        if let vault { record.event.vault = try KeyStore.standard.loadConfig().label(ofVault: vault.path) }
+        try body(record)
+    } catch {
+        record.fail(error)
+        throw error
+    }
+    if !isConfigAccess { record.save() }
+}
+
+/// Saves a level here, or through the app when that takes the master key.
+func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool = true) throws {
+    let store = try KeyStore.standard
+    let vault = try Vault(path: file, config: store.loadConfig())
+    let value = change.key.flatMap { vault.configs[$0] }
+    if change.level == .config, value != nil { return }
+    if change.level == .config || value != nil { try VaultRepository.requireMovable(vault.path, store.loadConfig()) }
+    let isLocal = value == nil ? vault.levels.lowered(by: change, keys: vault.file?.keys ?? []) == nil : vault.file == nil
+    if !isLocal {
+        _ = try ask(.risk(file: file, change: change, hints: RequestHints(reason: reason)))
+    } else {
+        try recorded(.risk, [change.key].compactMap { $0 }, in: vault, vault.levels.level(after: change)) { _ in
+            guard let value else { return try vault.levels.apply(change) }
+            let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
+            try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
+        }
+        if syncs { syncGit(VaultChange(.risk, vault: vault.path, key: change.key, touchesFile: value != nil, touchesSettings: true)) }
+    }
+    if let key = change.key, value != nil { warnAboutHistory(key) }
+}
+
+func showOrSetRisk(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let reason = try options.reason()
+    var names = try options.positionals(atMost: 2)
+    try options.finish()
+    let levelNames = RiskLevel.allCases.map(\.rawValue) + ["default"]
+    guard names.count < 2 || levelNames.contains(names[1]) else { throw UsageError(message: "危险等级只能是 config、standard、asset 或 default") }
+    let level = names.last.flatMap { levelNames.contains($0) ? names.removeLast() : nil }
+    let key = names.first
+    // Secrets added to the file later would silently end up in plain text.
+    if key == nil, level == RiskLevel.config.rawValue { throw UsageError(message: "不能把整个文件设为 config，请写明键名") }
+
+    let file = try argument.resolve(forWriting: level == nil ? nil : "risk").path
+    let vault = try Vault(path: file, config: KeyStore.standard.loadConfig())
+    var levels = vault.levels
+    try levels.requireConfigurable()
+    // A setting may be left from a variable that is gone, and must be removable.
+    if let key, !vault.keys.contains(key), level != "default" || levels.resolve(key).source != .key {
+        throw KeyOtterError("保险库里没有「\(DisplayText.plain(key))」")
+    }
+    if let level {
+        try setRisk(of: file, RiskChange(key: key, level: RiskLevel(rawValue: level)), reason: reason)
+        levels = try Vault(path: file, config: KeyStore.standard.loadConfig(), isNew: true).levels
+    }
+    let describe = { (name: String, key: String?) in
+        let (level, source) = levels.resolve(key)
+        print("\(DisplayText.plain(name))：\(level.rawValue) \(level.title)（\(source.title)）")
+    }
+    if let key { return describe(key, key) }
+    describe(vault.path, nil)
+    vault.keys.forEach { describe("  " + $0, $0) }
+}
+
+/// Neither changes a vault nor needs a key, so neither the agent nor an approval is involved.
+func showOrSetMeta(_ options: inout Options) throws {
+    let argument = try options.vault()
+    let clearsDescription = options.flag("--clear-desc")
+    let change = MetaChange(try options.meta(), clearsDescription: clearsDescription)
+    let key = try options.positional("键名")
+    try options.finish()
+    guard !clearsDescription || change.given.description == nil else { throw UsageError(message: "--desc 和 --clear-desc 不能同时使用") }
+
+    let file = try argument.resolve(forWriting: change.isEmpty ? nil : "meta").path
+    let load = { try Vault(path: file, config: KeyStore.standard.loadConfig()) }
+    var vault = try load()
+    guard vault.keys.contains(key) else { throw KeyOtterError("保险库里没有「\(DisplayText.plain(key))」") }
+    if !change.isEmpty {
+        try vault.requireName(of: key, with: change)
+        try vault.levels.saveMeta(change, of: key)
+        syncGit(VaultChange(.meta, vault: vault.path, key: key, touchesFile: false, touchesSettings: true))
+        vault = try load()
+    }
+    let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
+    let describe = { (title: String, text: String?, saved: String?) in
+        print("\(title)：" + (text.map { "\(DisplayText.plain($0))（\(saved == nil ? "文件注释" : ".keyotter.json")）" } ?? "未填写"))
+    }
+    describe("名称", meta.name, saved.name)
+    describe("描述", meta.description, saved.description)
+    if clearsDescription, meta.description != nil { fputs("keyotter: 已清除 .keyotter.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
+}
+
+func run(_ options: inout Options, command: [String]?) throws {
+    let directory = try options.directory()
+    let files = try options.values("--file").map { try Options.path(for: $0, in: directory) }
+        + [options.project()].compactMap { $0 }
+        .map { try KeyStore.standard.vaultPath(project: $0.name, environment: $0.environment, in: directory.vault) }
+    let hints = try options.hints()
+    let only = try options.value("--only")?.split(separator: ",").map(String.init)
+    let pristine = options.flag("--pristine")
+    try options.finish()
+    guard !files.isEmpty else { throw UsageError(message: "缺少 --file 或 -p/-e") }
+    if let only, only.isEmpty { throw UsageError(message: "--only 缺少键名") }
+    guard let command, let program = command.first else { throw UsageError(message: "缺少「-- <命令>」") }
+
+    // Resolved before asking: the program shown in the approval window is the program that runs.
+    guard !program.isEmpty else { throw UsageError(message: "命令名不能为空") }
+    let searchPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+    guard let executable = ExecutableResolver.resolve(program, searchPath: searchPath) else {
+        throw LaunchError(message: "找不到可执行的命令：\(DisplayText.plain(program))", status: 127)
+    }
+
+    let request = AgentRequest.run(files: files, only: only, executable: executable, pristine: pristine, hints: hints)
+    let values: [String: String]
+    do {
+        guard case .environment(let answer) = try ask(request) else { throw KeyOtterError("响应异常") }
+        values = answer
+    } catch let error as KeyOtterError where error == AgentClient.notRunning {
+        values = try readConfigs(files, only: only, executable: executable)
+    }
+    SanitizedEnvironment.apply(pristine: pristine)
+    for (name, value) in values { setenv(name, value, 1) }
+    // argv[0] stays as typed: virtual environments and multi-call programs depend on it.
+    var arguments: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) }
+    arguments.append(nil)
+    // Waiting for approval can take minutes, long enough for someone to point the link elsewhere.
+    guard executable.isCurrent else {
+        throw LaunchError(message: "\(DisplayText.plain(executable.launchPath)) 在等待确认期间发生变化，已拒绝执行", status: 126)
+    }
+    execv(executable.launchPath, &arguments)
+    let reason = String(cString: strerror(errno))
+    throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
+}
+
+/// The variables of a `run` while the app is not running, which takes that all of them are `config`.
+func readConfigs(_ files: [String], only: [String]?, executable: ResolvedExecutable) throws -> [String: String] {
+    let store = try KeyStore.standard
+    let record = AuditRecord(.cli, .read, chain: ProcessInspector.chain(from: getpid()), log: store.auditLog)
+    record.event.target = (executable.launchPath as NSString).lastPathComponent
+    record.event.vault = files.joined(separator: ", ")
+    do {
+        let config = try store.loadConfig()
+        let selection = try VaultSelection(files: files, only: only, config: config)
+        selection.describe(in: &record.event, config: config)
+        guard selection.isConfigOnly else { throw AgentClient.notRunning }
+        try record.requireConfigAccess()
+        return selection.values()
+    } catch {
+        record.fail(error)
+        throw error
+    }
+}
+
+func showLog(_ options: inout Options) throws {
+    let limit = try options.value("--limit").map { text in
+        guard let limit = Int(text), (1...1000).contains(limit) else { throw UsageError(message: "--limit 只能是 1 到 1000") }
+        return limit
+    }
+    let isJSON = options.flag("--json")
+    try options.finish()
+    let (events, damaged) = try KeyStore.standard.auditLog.entries(limit: limit ?? 50)
+    for event in events { print(isJSON ? String(decoding: try AuditLog.encode(event), as: UTF8.self) : event.summary) }
+    if damaged > 0 { fputs("有 \(damaged) 行无法识别，已跳过\n", stderr) }
+    if events.isEmpty { fputs("还没有调用日志\n", stderr) }
+}
+
+/// Says so when some grants are shorter than the preference.
+func limitNote(_ config: KeyOtterConfig) -> String {
+    config.grantDuration.isAllowed(for: .asset, .read) ? "" : "；资产类密钥和写入最长 \(GrantDuration.strictLimit.title)"
+}
+
+func configure(_ options: inout Options) throws {
+    let directory = try options.value("--vault-dir")
+    let duration = try options.value("--grant-ttl").map { name in
+        guard let duration = GrantDuration(shortName: name) else {
+            throw UsageError(message: "--grant-ttl 只能是 \(GrantDuration.allCases.map(\.shortName).joined(separator: "、"))")
+        }
+        return duration
+    }
+    let scope = try options.value("--default-scope").map { name in
+        guard let scope = GrantScope(rawValue: name) else {
+            throw UsageError(message: "--default-scope 只能是 \(KeyOtterConfig.selectableScopes.map(\.rawValue).joined(separator: "、"))")
+        }
+        return scope
+    }
+    let clearsDirectory = options.flag("--clear-vault-dir")
+    let preferred = try options.value("--default-vault")
+    let (bound, key, unbound) = (
+        try options.value("--bind-vault"), try options.value("--key"), try options.value("--unbind-vault")
+    )
+    try options.finish()
+    guard bound == nil || (directory != nil && unbound == nil) else {
+        throw UsageError(message: "--bind-vault 需要 --vault-dir <目录>，且不能与 --unbind-vault 同时使用")
+    }
+    guard key == nil || bound != nil else { throw UsageError(message: "--key 只能与 --bind-vault 一起使用") }
+    guard directory == nil || !clearsDirectory else {
+        throw UsageError(message: "--vault-dir 和 --clear-vault-dir 不能同时使用")
+    }
+    guard directory != nil || clearsDirectory || duration != nil || scope != nil || unbound != nil || preferred != nil else {
+        throw UsageError(message: "config 至少需要一个设置项")
+    }
+    let saved = try KeyStore.standard.updateConfig {
+        if let bound, let directory {
+            try $0.bind(KeyStore.standard.binding(name: bound, directory: directory, key: key ?? bound))
+        } else if let directory {
+            $0.defaultVaultDir = try KeyStore.existingVaultDirectory(directory)
+        }
+        if let unbound { try $0.unbind(unbound) }
+        if clearsDirectory { $0.defaultVaultDir = nil }
+        if let preferred { try $0.chooseDefaultVault(preferred) }
+        if let duration { $0.grantDurationSeconds = duration.rawValue }
+        if let scope { $0.defaultScope = scope }
+    }
+    if let bound { try describeBinding(of: bound) }
+    if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
+    if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("default 密钥库目录：\(DisplayText.plain(path))") }
+    if clearsDirectory { print("已清除 default 密钥库目录") }
+    if preferred != nil, let vault = saved.effectiveDefaultVault {
+        print("默认密钥库：\(vault.name)（\(DisplayText.plain(vault.path))），读取和运行不写 -v 时使用")
+    }
+    if duration != nil { print("默认预选时长：\(saved.grantDuration.title)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
+    if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，资产类密钥仍预选仅本次") }
+}
+
+func showStatus() throws {
+    guard case .status(let status) = try ask(.status) else { throw KeyOtterError("响应异常") }
+    let config = try KeyStore.standard.loadConfig()
+    print("状态：\(status.headline)")
+    for key in status.keys { print("主密钥 \(key.name)：\(DisplayText.recipient(key.recipient)) · \(key.isUnlocked ? "已在内存解锁" : "未解锁")") }
+    let preferred = config.effectiveDefaultVault?.name
+    for vault in config.allVaults {
+        print("密钥库 \(vault.name)\(vault.name == preferred ? "（默认）" : "")：\(DisplayText.plain(vault.path)) · 主密钥 \(vault.key)")
+    }
+    for sync in status.syncs { print("云同步 \(sync.vaultName)：\(sync.note)") }
+    print("默认预选时长：\(config.grantDuration.title)\(config.grantDuration == .standard ? "（默认）" : "")\(limitNote(config))")
+    print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == KeyOtterConfig.standardScope ? "（默认）" : "")")
+    for grant in status.grants {
+        let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · PID \(grant.ownerPID)")
+    }
+}
+
+func listVaults(_ options: inout Options) throws {
+    let (name, listsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
+    try options.finish()
+    guard name == nil || !listsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
+    let store = try KeyStore.standard
+    let directories: [VaultBinding?] = try listsAll ? store.loadConfig().allVaults : [store.selectedVault(name)]
+    var (isEmpty, failures) = (true, 0)
+    for directory in directories {
+        let (vaults, configVaults): ([String], [String])
+        do {
+            (vaults, configVaults) = (try store.listVaults(in: directory), try store.listConfigVaults(in: directory))
+        } catch where listsAll {
+            // One directory that is gone or damaged must not hide the others, but the list is not complete either.
+            fputs("keyotter: 没有列出密钥库 \(directory?.name ?? "")：\(error.localizedDescription)\n", stderr)
+            failures += 1
+            continue
+        }
+        let prefix = listsAll ? (directory?.name ?? "") + ":" : ""
+        vaults.forEach { print(prefix + DisplayText.plain($0)) }
+        if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
+        configVaults.forEach { print(prefix + DisplayText.plain($0) + " [config]") }
+        if !vaults.isEmpty || !configVaults.isEmpty { isEmpty = false }
+    }
+    guard failures == 0 else { throw KeyOtterError("有 \(failures) 个密钥库没有列出，结果不完整") }
+    if isEmpty { fputs("没有找到保险库文件\n", stderr) }
+}
+
+func main(_ arguments: [String]) throws {
+    let split = CommandSplit(arguments)
+    var options = Options(Array(split.options.dropFirst()))
+    let command = split.options.first
+    guard command == "run" || split.command == nil else { throw UsageError(message: "只有 run 支持「--」") }
+    switch command {
+    case "status":
+        try options.finish()
+        try showStatus()
+    case "init": try initialize(&options)
+    case "import": try importKey(&options)
+    case "recipient": try showRecipient(&options)
+    case "config": try configure(&options)
+    case "list": try listVaults(&options)
+    case "keys":
+        let argument = try options.vault()
+        let showsMeta = options.flag("--desc")
+        try options.finish()
+        let vault = try Vault(path: argument.resolve().path, config: KeyStore.standard.loadConfig())
+        for key in vault.keys {
+            let level = vault.levels.level(of: key)
+            let meta = showsMeta ? vault.meta(of: key) : nil
+            let columns = meta.map { [$0.name, $0.description].map { "\t" + DisplayText.plain($0 ?? "") }.joined() } ?? ""
+            print(DisplayText.plain(key) + (level == .standard ? "" : " [\(level.rawValue)]") + columns)
+        }
+    case "set": try setValue(&options)
+    case "meta": try showOrSetMeta(&options)
+    case "risk": try showOrSetRisk(&options)
+    case "run": try run(&options, command: split.command)
+    case "revoke":
+        let id = try options.value("--id")
+        guard options.flag("--all") != (id != nil) else { throw UsageError(message: "revoke 需要 --all 或 --id 之一") }
+        try options.finish()
+        _ = try ask(.revoke(id: id))
+        print("已撤销")
+    case "lock":
+        try options.finish()
+        _ = try ask(.lock)
+        print("已收回全部免弹授权，并清除内存中的全部主密钥")
+    case "log": try showLog(&options)
+    case "--internal-sops-key":
+        let key = try client().fetchSopsKey(nonce: options.positional("编号"))
+        try key.withBytes { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
+    case "--internal-git-push":
+        let name = try options.positional("密钥库")
+        let push = VaultPush(
+            commit: try options.positional("提交"), branch: try options.positional("分支"),
+            remote: try options.positional("远端"), remoteBranch: try options.positional("远端分支")
+        )
+        try options.finish()
+        try VaultRepository(KeyStore.standard.loadConfig().vault(named: name).path)?.push(push)
+    case "help", "--help", "-h": print(usage)
+    default: throw UsageError(message: "未知命令")
+    }
+}
+
+do {
+    try main(Array(CommandLine.arguments.dropFirst()))
+} catch let error as UsageError {
+    fputs("keyotter: \(error.message)\n\n\(usage)\n", stderr)
+    exit(2)
+} catch let error as LaunchError {
+    fputs("keyotter: \(error.message)\n", stderr)
+    exit(error.status)
+} catch {
+    fputs("keyotter: \(error.localizedDescription)\n", stderr)
+    exit(1)
+}

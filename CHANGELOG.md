@@ -4,6 +4,32 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [1.0.0] - 2026-12-29
+
+**NanoKey 更名为 KeyOtter。** 主密钥、恢复码、已加密的保险库和偏好设置都原样可用，不需要重新封存或重新加密。旧版不能在应用内直接更新到这一版，请按下面的步骤手动安装一次，之后恢复一键更新：
+
+1. 退出旧版 NanoKey。
+2. 在每个密钥库目录里，把 `.nanokey.json` 重命名为 `.keyotter.json`。Git 密钥库执行 `git mv .nanokey.json .keyotter.json`，单独提交并推送。没有这个文件的密钥库不用处理；`.gitignore` 里写过旧文件名的要一起改。
+3. 从 Releases 下载并安装 `KeyOtter-v1.0.0-macos-universal.pkg`，然后删除 `/Applications/NanoKey.app`，避免它在登录时再次启动。
+
+安装后，把脚本、`AGENTS.md` 等处的 `nanokey` 命令改为 `keyotter`，不保留旧命令名。需要时在「偏好设置」里重新打开「登录时自动启动」，并重新允许辅助功能权限。同一个密钥库的其他设备请同时升级：旧版不认识新文件名，会把资产类变量当成普通处理。
+
+### 新增
+
+- **数据目录自动迁移**：首次启动 App 或运行命令行工具时，把 `~/Library/Application Support/NanoKey` 整个改名为 `KeyOtter`，不读写其中的任何文件。旧版仍在运行时不迁移，并提示先退出；`KeyOtter` 目录已存在时直接使用它，不覆盖也不合并。
+- **旧设置文件保护**：密钥库里还有旧的 `.nanokey.json` 时，不论有没有 `.keyotter.json`，都会停止操作并提示处理办法，避免资产类变量被降为普通。改名还没有提交到 Git 时，不会自动提交，以免远端同时留下两个文件。新建和接入密钥库前也会先检查。
+
+### 变更
+
+- **全新图标**：应用图标换成叼着钥匙的海獭。菜单栏图标随授权状态变化：没有免弹授权时闭着嘴，有免弹授权时叼着钥匙，锁屏后仍保留普通变量的读取授权时也是如此。
+- 应用改为 `KeyOtter.app`（`com.fatoncn.keyotter`），命令行工具改为 `keyotter`，密钥库的设置文件改为 `.keyotter.json`，自动提交的说明以 `keyotter:` 开头。
+- 安装包创建 `~/.local/bin/keyotter`，并移除旧版安装包创建的 `~/.local/bin/nanokey` 软链接。同名的普通文件和指向别处的软链接不受影响。
+- 密钥库的设置文件有问题时，`keyotter list` 返回退出码 1，不再只给提示。`list --all` 仍会列出其他密钥库。
+
+### 移除
+
+- `nanokey` 命令名。
+
 ## [0.10.0] - 2026-12-29
 
 升级时请同时替换 App 和命令行工具，并重启 App。已有的主密钥、密钥库和偏好设置原样可用，不需要迁移。**`nanokey init` 和 `nanokey import` 现在必须同时给出密钥库名称和目录**，不带参数或只带其中一项的旧脚本需要修改。
@@ -287,17 +313,18 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
-[0.10.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.10.0
-[0.9.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.9.0
-[0.8.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.1
-[0.8.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.8.0
-[0.7.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.7.0
-[0.6.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.1
-[0.6.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.6.0
-[0.5.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.5.0
-[0.4.2]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.2
-[0.4.1]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.1
-[0.4.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.4.0
-[0.3.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.3.0
-[0.2.0]: https://github.com/fatoncn/nanokey/releases/tag/v0.2.0
-[0.1.0]: https://github.com/fatoncn/nanokey/commit/ce80e8f
+[1.0.0]: https://github.com/fatoncn/keyotter/releases/tag/v1.0.0
+[0.10.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.10.0
+[0.9.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.9.0
+[0.8.1]: https://github.com/fatoncn/keyotter/releases/tag/v0.8.1
+[0.8.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.8.0
+[0.7.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.7.0
+[0.6.1]: https://github.com/fatoncn/keyotter/releases/tag/v0.6.1
+[0.6.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.6.0
+[0.5.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.5.0
+[0.4.2]: https://github.com/fatoncn/keyotter/releases/tag/v0.4.2
+[0.4.1]: https://github.com/fatoncn/keyotter/releases/tag/v0.4.1
+[0.4.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.4.0
+[0.3.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.3.0
+[0.2.0]: https://github.com/fatoncn/keyotter/releases/tag/v0.2.0
+[0.1.0]: https://github.com/fatoncn/keyotter/commit/ce80e8f

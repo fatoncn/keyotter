@@ -1,14 +1,14 @@
 <div align="center">
-  <img src="docs/images/nanokey-logo.png" width="96" alt="NanoKey">
+  <img src="docs/images/keyotter-logo.png" width="96" alt="KeyOtter">
 
-  # NanoKey
+  # KeyOtter
 
   **轻量的原生 macOS 密钥管家：AI agent 和脚本要用密钥时，先弹窗让你看清，再用 Touch ID 放行**
 
-  文件加密交给标准的 <a href="https://github.com/getsops/sops">sops</a> / <a href="https://github.com/FiloSottile/age">age</a>，NanoKey 只负责保管主密钥、核实是谁在用。
+  文件加密交给标准的 <a href="https://github.com/getsops/sops">sops</a> / <a href="https://github.com/FiloSottile/age">age</a>，KeyOtter 只负责保管主密钥、核实是谁在用。
 
   <p>
-    <a href="https://github.com/fatoncn/nanokey/releases/latest"><img src="https://img.shields.io/github/v/release/fatoncn/nanokey?label=Release&color=4F5BD5" alt="GitHub Release"></a>
+    <a href="https://github.com/fatoncn/keyotter/releases/latest"><img src="https://img.shields.io/github/v/release/fatoncn/keyotter?label=Release&color=4F5BD5" alt="GitHub Release"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20(Universal)-111827" alt="macOS 14+ Universal">
     <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138" alt="Swift 5.10+">
     <img src="https://img.shields.io/badge/SOPS%20%2B%20age-%E6%A0%87%E5%87%86%E6%A0%BC%E5%BC%8F-10B981" alt="SOPS + age 标准格式">
@@ -28,13 +28,13 @@
 
 ---
 
-## 为什么做 NanoKey
+## 为什么做 KeyOtter
 
-1. **不再把明文密钥放在 agent 手边。** 项目里的 `.env` 谁都能读，AI agent 随手 `cat` 一下，密钥就进了模型上下文。NanoKey 只把变量注入你批准的那条命令，自己不会把密钥值打印到终端。
-2. **登录钥匙串挡不住同一用户的进程。** 用 `/usr/bin/security` 存进去的条目默认信任这个工具本身，任何以你的身份运行的程序都能调用它静默读取。NanoKey 的主密钥由安全隔区封存，每次解封都要通过 Touch ID 或登录密码。
-3. **没有后端，也不锁定你。** 保险库就是标准的 SOPS 文件，放进私有 Git 仓库即可同步。有恢复码就能脱离 NanoKey，在任何平台用原生 `sops` 解密。
+1. **不再把明文密钥放在 agent 手边。** 项目里的 `.env` 谁都能读，AI agent 随手 `cat` 一下，密钥就进了模型上下文。KeyOtter 只把变量注入你批准的那条命令，自己不会把密钥值打印到终端。
+2. **登录钥匙串挡不住同一用户的进程。** 用 `/usr/bin/security` 存进去的条目默认信任这个工具本身，任何以你的身份运行的程序都能调用它静默读取。KeyOtter 的主密钥由安全隔区封存，每次解封都要通过 Touch ID 或登录密码。
+3. **没有后端，也不锁定你。** 保险库就是标准的 SOPS 文件，放进私有 Git 仓库即可同步。有恢复码就能脱离 KeyOtter，在任何平台用原生 `sops` 解密。
 
-**工作方式**：进程执行 `nanokey run` → 弹窗说清用哪些密钥（名称、用途和变量名）、执行什么命令、从哪里来 → 你选择放行范围并验证 Touch ID → `sops` 解密，变量注入弹窗里展示的那个程序。点「查看完整路径与进程链」可以核对[全部细节](docs/images/approval-details.png)；要执行的程序不在常规位置时，会给出警示并自动展开。
+**工作方式**：进程执行 `keyotter run` → 弹窗说清用哪些密钥（名称、用途和变量名）、执行什么命令、从哪里来 → 你选择放行范围并验证 Touch ID → `sops` 解密，变量注入弹窗里展示的那个程序。点「查看完整路径与进程链」可以核对[全部细节](docs/images/approval-details.png)；要执行的程序不在常规位置时，会给出警示并自动展开。
 
 ## 安装与快速开始
 
@@ -48,22 +48,22 @@
    brew install sops age
    ```
 
-2. 从 [GitHub Releases](https://github.com/fatoncn/nanokey/releases/latest) 下载 `NanoKey-v*-macos-universal.pkg`。
+2. 从 [GitHub Releases](https://github.com/fatoncn/keyotter/releases/latest) 下载 `KeyOtter-v*-macos-universal.pkg`。
 3. **首次打开未公证安装包**：安装包没有经过 Apple 公证，macOS 会先拦下它。
    - **macOS 15（Sequoia）及更高版本**：先双击打开一次 `.pkg`（看到提示后点「完成」/ 关闭），再到「系统设置 → 隐私与安全性」底部找到该安装包，点「仍要打开」并输入登录密码放行。
    - **macOS 14（Sonoma）**：也可按上述步骤到「系统设置 → 隐私与安全性」点「仍要打开」，或右键（Control-点按）选择「打开」。
-   - 终端替代方式（核对来源无误后）：`xattr -d com.apple.quarantine NanoKey-v*-macos-universal.pkg && open NanoKey-v*-macos-universal.pkg`。
+   - 终端替代方式（核对来源无误后）：`xattr -d com.apple.quarantine KeyOtter-v*-macos-universal.pkg && open KeyOtter-v*-macos-universal.pkg`。
 4. 按安装向导完成安装（写入 `/Applications` 需输入一次管理员密码）。安装器会自动：
-   - 将 `NanoKey.app` 安装到 `/Applications/NanoKey.app` 并把属主设为当前桌面用户（后续应用内一键自更新无需再弹管理员授权）；
-   - 以当前用户身份创建 `~/.local/bin/nanokey -> /Applications/NanoKey.app/Contents/Helpers/nanokey` 软链接（若 `~/.local/bin/nanokey` 已指向其他程序或为普通文件，会原样保留不覆盖）；
-   - 在后台静默启动 NanoKey（不抢键盘焦点）。
+   - 将 `KeyOtter.app` 安装到 `/Applications/KeyOtter.app` 并把属主设为当前桌面用户（后续应用内一键自更新无需再弹管理员授权）；
+   - 以当前用户身份创建 `~/.local/bin/keyotter -> /Applications/KeyOtter.app/Contents/Helpers/keyotter` 软链接（若 `~/.local/bin/keyotter` 已指向其他程序或为普通文件，会原样保留不覆盖）；
+   - 在后台静默启动 KeyOtter（不抢键盘焦点）。
 
-   找不到 `nanokey` 命令时，确认 `~/.local/bin` 在 `PATH` 里。**切勿单独复制 `nanokey` 二进制**：App 与命令行会互相核对签名，必须通过软链接调用包内 `Helpers/nanokey`。
+   找不到 `keyotter` 命令时，确认 `~/.local/bin` 在 `PATH` 里。**切勿单独复制 `keyotter` 二进制**：App 与命令行会互相核对签名，必须通过软链接调用包内 `Helpers/keyotter`。
 
-如需手动校验归档再安装，Releases 也提供 `NanoKey-v*-macos-universal.zip`、`.zip.sha256` 与 `.zip.sig`（Ed25519 签名）：
+如需手动校验归档再安装，Releases 也提供 `KeyOtter-v*-macos-universal.zip`、`.zip.sha256` 与 `.zip.sig`（Ed25519 签名）：
 
 ```sh
-shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
+shasum -a 256 -c KeyOtter-v*-macos-universal.zip.sha256
 ```
 
 ### 方式二：从源码构建
@@ -72,38 +72,40 @@ shasum -a 256 -c NanoKey-v*-macos-universal.zip.sha256
 
 ```sh
 brew install sops age
-git clone https://github.com/fatoncn/nanokey.git
-cd nanokey
+git clone https://github.com/fatoncn/keyotter.git
+cd keyotter
 swift test
 ./scripts/build-app.sh
-ditto dist/NanoKey.app /Applications/NanoKey.app
+ditto dist/KeyOtter.app /Applications/KeyOtter.app
 mkdir -p ~/.local/bin
-ln -sf /Applications/NanoKey.app/Contents/Helpers/nanokey ~/.local/bin/nanokey
-open /Applications/NanoKey.app
+ln -sf /Applications/KeyOtter.app/Contents/Helpers/keyotter ~/.local/bin/keyotter
+open /Applications/KeyOtter.app
 ```
 
 ### 应用内一键自更新
 
-- **自动提醒与手动检查**：有新的正式版时，NanoKey 会在屏幕右上角以不抢焦点的面板提醒（每 30 天最多一次）；也可以随时在菜单栏点「检查更新…」立即检查（绕过 30 天冷却）。
-- **Ed25519 验签一键替换**：点击「立即更新并重启」后，NanoKey 会先下载 `.zip` 与 `.zip.sig`，在**解压前**用内置公钥校验 `.zip` 原始字节的 Ed25519 签名，再核验目录结构、零软链、全架构 hardened runtime 代码签名与版本号，最后先在同目录暂存并通过复核才退出替换并后台重启。若目标目录无写权限或被「系统设置 → 隐私与安全性 → App 管理」拦截，NanoKey 会保留当前运行进程与内存授权，并提示前往下载页安装 `.pkg` 或放行后重试。
+- **自动提醒与手动检查**：有新的正式版时，KeyOtter 会在屏幕右上角以不抢焦点的面板提醒（每 30 天最多一次）；也可以随时在菜单栏点「检查更新…」立即检查（绕过 30 天冷却）。
+- **Ed25519 验签一键替换**：点击「立即更新并重启」后，KeyOtter 会先下载 `.zip` 与 `.zip.sig`，在**解压前**用内置公钥校验 `.zip` 原始字节的 Ed25519 签名，再核验目录结构、零软链、全架构 hardened runtime 代码签名与版本号，最后先在同目录暂存并通过复核才退出替换并后台重启。若目标目录无写权限或被「系统设置 → 隐私与安全性 → App 管理」拦截，KeyOtter 会保留当前运行进程与内存授权，并提示前往下载页安装 `.pkg` 或放行后重试。
 - **更新重启的影响**：重启会清空当前内存中的免弹授权（包括 7 天授权），**主密钥与密钥库配置不受影响**；由于安装包无开发者签名，快速填密的自动粘贴可能需要到「系统设置 → 隐私与安全性 → 辅助功能」重新允许一次。正在进行审批、快速填密或新建、接入密钥库时不会中断当前窗口。
+
+> 从 v0.10.0 或更早版本升级，需要手动安装一次，并给密钥库里的设置文件改名，步骤见[更新日志](./CHANGELOG.md#100---2026-12-29)。
 
 ### 首次使用
 
 一个密钥库就是一个目录加一把专属主密钥，两者同名。
 
-1. 点菜单栏的钥匙图标，选「新建密钥库…」，选择或新建一个专用目录，例如 `~/vaults`，再确认名称。名称会按目录名预填，可以改成 `personal`、`work` 等。
+1. 点菜单栏的海獭图标，选「新建密钥库…」，选择或新建一个专用目录，例如 `~/vaults`，再确认名称。名称会按目录名预填，可以改成 `personal`、`work` 等。
 2. 点「创建并生成主密钥」，把**只显示一次的恢复码离线抄存**。它是换机或重置后唯一的解密手段。
 3. 存一个密钥，用起来：
 
    ```sh
-   nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
-   nanokey run -p webapp -e dev --reason '跑集成测试' -- pnpm test:integration
+   keyotter set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
+   keyotter run -p webapp -e dev --reason '跑集成测试' -- pnpm test:integration
    ```
 
 已有密钥库和恢复码时，改选「接入已有密钥库…」，见[多台设备与其他平台](#7-多台设备与其他平台)。
 
-在终端里也可以完成：`nanokey init -v personal --vault-dir ~/vaults` 新建，`nanokey import -v personal --vault-dir ~/vaults` 接入，名称和目录都必填。`init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。第一个密钥库自动成为默认密钥库。
+在终端里也可以完成：`keyotter init -v personal --vault-dir ~/vaults` 新建，`keyotter import -v personal --vault-dir ~/vaults` 接入，名称和目录都必填。`init` 只在交互终端里显示恢复码，不要让 AI agent 代为执行。第一个密钥库自动成为默认密钥库。
 
 ### 快速填密
 
@@ -113,7 +115,7 @@ open /Applications/NanoKey.app
 2. 搜索框为空时列出最近使用的 5 条；输入名称、变量名、描述或项目名可跨保险库搜索，例如 `webapp token`。
 3. 用 `↑` `↓` 选择，按 `↵` 填入，按 `⌥↵` 仅复制，按 `Esc` 关闭。每次都要验证 Touch ID，标为「配置」的变量除外。
 
-自动填入需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许 NanoKey；安装包没有开发者签名，升级后需要重新允许一次。没有授权也能用：密钥会复制到剪贴板，由你按 `⌘V` 粘贴，30 秒后自动清空。面板搜索所有密钥库，有多个时会标出每一条属于哪个。
+自动填入需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许 KeyOtter；安装包没有开发者签名，升级后需要重新允许一次。没有授权也能用：密钥会复制到剪贴板，由你按 `⌘V` 粘贴，30 秒后自动清空。面板搜索所有密钥库，有多个时会标出每一条属于哪个。
 
 复制的内容带有防历史标记，遵守 [nspasteboard.org](http://nspasteboard.org) 约定的剪贴板管理器不会记录，也不会同步到其他设备。
 
@@ -123,10 +125,10 @@ open /Applications/NanoKey.app
 
 | 设置 | 可选值 | 命令行 |
 | --- | --- | --- |
-| 默认密钥库 | 任意一个已绑定的密钥库 | `nanokey config --default-vault <密钥库>` |
-| 名为 `default` 的密钥库的目录 | 设置、清除，仅命令行 | `nanokey config --vault-dir <目录>`、`--clear-vault-dir` |
-| 默认预选时长 | 30 分钟、2 小时、8 小时、24 小时、7 天（默认） | `nanokey config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
-| 默认预选范围 | 仅本次、当前会话、当前项目（默认）、整个应用 | `nanokey config --default-scope <once\|session\|project\|host>` |
+| 默认密钥库 | 任意一个已绑定的密钥库 | `keyotter config --default-vault <密钥库>` |
+| 名为 `default` 的密钥库的目录 | 设置、清除，仅命令行 | `keyotter config --vault-dir <目录>`、`--clear-vault-dir` |
+| 默认预选时长 | 30 分钟、2 小时、8 小时、24 小时、7 天（默认） | `keyotter config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
+| 默认预选范围 | 仅本次、当前会话、当前项目（默认）、整个应用 | `keyotter config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键（⌥⌘K） | 开（默认）、关 | — |
 | 登录时自动启动 | 开、关 | — |
 
@@ -134,9 +136,9 @@ open /Applications/NanoKey.app
 
 「其他 → 查看调用日志…」打开调用日志。
 
-「密钥库」里还可以新建或接入其他密钥库、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。早期版本留下的、还没有目录的主密钥显示为「未绑定主密钥 <名称>」，可以用 `nanokey config --vault-dir <目录>`（名为 `default` 时）或 `nanokey config --bind-vault <名称> --vault-dir <目录>` 给它绑定目录。
+「密钥库」里还可以新建或接入其他密钥库、在访达中打开各个密钥库，以及复制公钥，用于在其他设备上加密文件。公钥不是秘密，复制它不需要 Touch ID。早期版本留下的、还没有目录的主密钥显示为「未绑定主密钥 <名称>」，可以用 `keyotter config --vault-dir <目录>`（名为 `default` 时）或 `keyotter config --bind-vault <名称> --vault-dir <目录>` 给它绑定目录。
 
-有免弹授权时，菜单直接列出前 2 条，点按即可撤销，鼠标停留可看完整的变量名和路径。「收回全部免弹授权（清内存）」在「授权管理与收回」里；超过 2 条时，它显示为「更多授权与收回（另 N 条）」，并列出其余的授权。
+有免弹授权时，菜单栏的海獭会叼着钥匙，没有时闭着嘴。菜单直接列出前 2 条，点按即可撤销，鼠标停留可看完整的变量名和路径。「收回全部免弹授权（清内存）」在「授权管理与收回」里；超过 2 条时，它显示为「更多授权与收回（另 N 条）」，并列出其余的授权。
 
 ## 最佳实践
 
@@ -150,7 +152,7 @@ vaults/
 ├── shared/
 │   └── llm.yaml          # 多个项目共用
 ├── webapp/
-│   ├── dev.yaml          # nanokey run -p webapp -e dev
+│   ├── dev.yaml          # keyotter run -p webapp -e dev
 │   ├── staging.yaml
 │   └── prod.yaml
 └── worker/
@@ -171,20 +173,20 @@ keys.txt
 公共变量和项目变量可以叠加，同名键以 `-p/-e` 指定的项目保险库为准：
 
 ```sh
-nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
+keyotter run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 ```
 
 **写入后自动同步**：密钥库目录本身就是 Git 仓库的顶层时，`set`、`risk`、`meta` 写入成功后会自动提交，并在后台推送到当前分支的上游，没有上游时推送到 `origin` 的同名分支。
 
-- 只提交这次写入的保险库文件和 `.nanokey.json`，两者都按文件整体提交，其中你自己还没提交的改动也会一起带上。**其他路径**上已暂存、已修改或未跟踪的文件不受影响。
+- 只提交这次写入的保险库文件和 `.keyotter.json`，两者都按文件整体提交，其中你自己还没提交的改动也会一起带上。**其他路径**上已暂存、已修改或未跟踪的文件不受影响。
 - 推送时，当前分支上已有的未推送提交也会一并推到远端。推送的是写入时所在的分支，之后切换分支不会推走别的分支。提交失败后点「重试同步 <库名>」时，会补交到当时所在的分支并推送它；仍然补交不了时，不会推送当前分支。
 - 当前分支跟踪的是另一个本地分支时，以及不在任何分支上时，只提交不推送。
 - 不会强行添加被 `.gitignore` 排除的文件。被排除的那个会跳过，这次写入的其余改动照常提交。
 - 在「配置」和加密等级之间切换会同时改动这两个文件。只有其中一个被 `.gitignore` 排除时，`risk` 和 `set --risk` 会直接拒绝切换，不改动任何文件，避免远端丢失这个变量。请先调整 `.gitignore`。
-- 提交说明形如 `nanokey: set webapp/dev.yaml (API_TOKEN)`，不含任何值，也不含 `--reason`。
+- 提交说明形如 `keyotter: set webapp/dev.yaml (API_TOKEN)`，不含任何值，也不含 `--reason`。
 - 自动提交不运行提交钩子，也不签名。远端要求签名提交时，推送会失败，需要你自己处理。
 - 离线或推送失败时，本地的写入和提交都保留，一次推送最长 20 秒后放弃。下一次写入也会把同一分支之前的提交一起推送。
-- 菜单的「云同步：…」直接显示汇总状态，例如「已全部同步」或「work 同步失败」。展开可看每个密钥库的状态，失败时点「重试同步 <库名>」，有提交没推送时点「立即推送 <库名>」。`nanokey status` 也逐个列出。
+- 菜单的「云同步：…」直接显示汇总状态，例如「已全部同步」或「work 同步失败」。展开可看每个密钥库的状态，失败时点「重试同步 <库名>」，有提交没推送时点「立即推送 <库名>」。`keyotter status` 也逐个列出。
 - 「已与远端同步」表示本机当前分支的提交都已推送，不检查远端有没有新提交。
 - 已知限制：App 没有运行时，如果提交本身失败，命令行工具只在 stderr 提示一次，之后启动或重启 App 不会自动补交，「云同步」里也看不到它，请自己在密钥库目录里 `git add` 并提交。
 - 远端有新提交时不会自动合并，请自己 `git pull`。
@@ -198,25 +200,25 @@ nanokey run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
 
 ```sh
 # 新建名为 work 的密钥库：目录是 ~/work-secrets，主密钥同名
-nanokey init -v work --vault-dir ~/work-secrets
+keyotter init -v work --vault-dir ~/work-secrets
 # 或者用恢复码接入已有的密钥库
-nanokey import -v work --vault-dir ~/work-secrets
+keyotter import -v work --vault-dir ~/work-secrets
 ```
 
 菜单「密钥库」里的「新建密钥库…」和「接入已有密钥库…」作用相同。恢复码同样只显示一次，请与个人的分开保存。原来的密钥库不受影响。
 
 ```sh
-nanokey set -v work -p api -e dev --name '接口令牌' API_TOKEN
-nanokey run -v work -p api -e dev -- pnpm dev
-nanokey list --all                 # personal:webapp/dev.yaml、work:api/dev.yaml …
-nanokey recipient --key work       # 公钥，发给同事用来加密文件
+keyotter set -v work -p api -e dev --name '接口令牌' API_TOKEN
+keyotter run -v work -p api -e dev -- pnpm dev
+keyotter list --all                 # personal:webapp/dev.yaml、work:api/dev.yaml …
+keyotter recipient --key work       # 公钥，发给同事用来加密文件
 ```
 
 - **写入必须说明写到哪里**：有多个密钥库或多把主密钥时，`set` 必须带 `-v <密钥库>`，存进默认密钥库也要写明；或者用 `/`、`~/`、`./`、`../` 开头的 `--file` 路径。漏写会报错并列出可选的密钥库，不会写入任何文件。
-- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。默认密钥库可以是任意一个：在菜单「密钥库 → 默认密钥库」里勾选，或执行 `nanokey config --default-vault work`。
+- 读取和运行可以省略 `-v`：在 `~/work-secrets` 里使用 `work`，在其他目录使用默认密钥库。默认密钥库可以是任意一个：在菜单「密钥库 → 默认密钥库」里勾选，或执行 `keyotter config --default-vault work`。
 - 每个密钥库只用自己的主密钥：在 `~/work-secrets` 里新建的文件一定加密给 `work`，混进来的个人文件会被拒绝。
 - 一次 `run` 只能用一把主密钥。批准一边的授权，不会放行另一边。
-- 主密钥已在本机、只差目录时，用 `nanokey config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
+- 主密钥已在本机、只差目录时，用 `keyotter config --bind-vault work --vault-dir ~/work-secrets` 绑定。两个密钥库的目录不能互相包含，也不能是家目录、下载或桌面。
 
 ### 3. 给 AI agent 的接入规则
 
@@ -225,17 +227,17 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 ```markdown
 ## 密钥
 
-本项目的密钥由 NanoKey 管理，保险库是 `-p webapp -e <dev|staging|prod>`。完整规范见 `nanokey --help`。
+本项目的密钥由 KeyOtter 管理，保险库是 `-p webapp -e <dev|staging|prod>`。完整规范见 `keyotter --help`。
 
-- 先自查：`nanokey status`、`nanokey list`、`nanokey keys -p webapp -e dev` 不解密、不弹窗。
+- 先自查：`keyotter status`、`keyotter list`、`keyotter keys -p webapp -e dev` 不解密、不弹窗。
 - 只取需要的变量，并说明用途：
-  `nanokey run -p webapp -e dev --only API_TOKEN,DB_URL --reason '跑集成测试' -- pnpm test`
-- 平时不写 `--scope`，由用户的默认偏好决定；明确只需一次时用 `--scope once`，确需更窄范围时才写其他值。资产类变量（`nanokey keys` 标了 `[asset]`）总是预选 `once`。
+  `keyotter run -p webapp -e dev --only API_TOKEN,DB_URL --reason '跑集成测试' -- pnpm test`
+- 平时不写 `--scope`，由用户的默认偏好决定；明确只需一次时用 `--scope once`，确需更窄范围时才写其他值。资产类变量（`keyotter keys` 标了 `[asset]`）总是预选 `once`。
 - 不要为了少弹窗降低等级；确需降级时先问用户。`--risk config` 是明文存储，只用于接口地址、区域、开关这类非秘密，拿不准就不要用。
 - 不输出密钥：不用 `env`、`printenv`、`echo` 查看，不写入文件、日志或回复。
 - 弹窗最长等 120 秒，命令超时至少留 130 秒，另加命令自身的耗时。
-- 退出码 1 且 stderr 以 `nanokey: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
-- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN`；新密钥必须带 `--name`，写人能看懂的名称；有多个密钥库或多把主密钥时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
+- 退出码 1 且 stderr 以 `keyotter: ` 开头，表示被拒绝、超时或出错：立即停下，告诉用户原因，不要重试。
+- 写入密钥走管道，不放进参数：`printf '%s' "$VALUE" | keyotter set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN`；新密钥必须带 `--name`，写人能看懂的名称；有多个密钥库或多把主密钥时必须加 `-v <密钥库>`，不确定写到哪个库就先问用户
 ```
 
 ### 4. 用危险等级区分配置、普通和资产类
@@ -245,30 +247,30 @@ nanokey recipient --key work       # 公钥，发给同事用来加密文件
 | | 配置 `config` | 普通 `standard` | 资产类 `asset` |
 | --- | --- | --- | --- |
 | 默认 | 从不，只能逐个变量指定 | 其余文件 | 密钥库里任一级目录或文件名含 `prod`、`production` |
-| 存储 | **明文**，在 `.nanokey.json` 里 | SOPS 加密 | SOPS 加密 |
+| 存储 | **明文**，在 `.keyotter.json` 里 | SOPS 加密 | SOPS 加密 |
 | 读取 | 不弹窗，只记日志 | 弹窗授权，最长 7 天 | 弹窗授权，最长 2 小时 |
 | 锁屏、休眠、切换用户 | 不受影响 | 继续有效 | 立即收回 |
 | 放行给整个应用 | 不需要授权 | 可以 | 不可以 |
 | 弹窗预选 | 不弹窗 | 你设置的范围和时长 | 仅本次 |
 
 > [!WARNING]
-> **「配置」不加密。** 它的值以明文写在 `.nanokey.json` 里，随 Git 同步，所以密钥库仓库必须保持**私有（Private）**。真正的凭证（密码、令牌、私钥、带密码的连接串）请用普通或资产类。
+> **「配置」不加密。** 它的值以明文写在 `.keyotter.json` 里，随 Git 同步，所以密钥库仓库必须保持**私有（Private）**。真正的凭证（密码、令牌、私钥、带密码的连接串）请用普通或资产类。
 > 误存了真密钥时，调回普通或资产类**不会抹掉 Git 历史里的旧明文**：请立即轮换这个密钥，并清理历史。
 
 加密变量的写入授权不分等级，都是最长 2 小时、锁屏即收回。一次请求里只要有一个资产类变量，整个请求都按资产类处理，所以请用 `--only` 只取需要的变量。
 
 ```sh
-nanokey risk -p webapp -e dev                          # 查看每个变量的等级和来源，不弹窗
-nanokey risk --file shared/billing.yaml asset          # 整个文件
-nanokey risk -p webapp -e dev STRIPE_API_KEY asset     # 单个变量，优先于文件的设置
-nanokey risk -p webapp -e dev STRIPE_API_KEY default   # 取消单独设置
-nanokey set -p webapp -e dev --risk asset --name '支付密钥' STRIPE_API_KEY
-printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk config --name '接口地址' API_BASE_URL
+keyotter risk -p webapp -e dev                          # 查看每个变量的等级和来源，不弹窗
+keyotter risk --file shared/billing.yaml asset          # 整个文件
+keyotter risk -p webapp -e dev STRIPE_API_KEY asset     # 单个变量，优先于文件的设置
+keyotter risk -p webapp -e dev STRIPE_API_KEY default   # 取消单独设置
+keyotter set -p webapp -e dev --risk asset --name '支付密钥' STRIPE_API_KEY
+printf '%s' 'https://api.example.com' | keyotter set -p webapp -e dev --risk config --name '接口地址' API_BASE_URL
 ```
 
 - 从资产类降为普通，或把已加密的变量降为配置时，要在弹窗里用 Touch ID 确认，且只能单次放行。普通调为资产类不用确认；配置调回普通或资产类要写入保险库，需要一次写入授权。
-- 配置和加密变量可以混在同一个保险库里，`run` 会合并注入，只为加密的部分弹窗。同一个变量名不能两边都有，否则 NanoKey 会停止操作。
-- 设置存在密钥库目录的 `.nanokey.json` 里，请和保险库一起提交到 Git。它含路径、变量名、等级、名称和描述，以及配置变量的明文值。文件损坏时 NanoKey 会停止操作，不会当成普通处理。
+- 配置和加密变量可以混在同一个保险库里，`run` 会合并注入，只为加密的部分弹窗。同一个变量名不能两边都有，否则 KeyOtter 会停止操作。
+- 设置存在密钥库目录的 `.keyotter.json` 里，请和保险库一起提交到 Git。它含路径、变量名、等级、名称和描述，以及配置变量的明文值。文件损坏时 KeyOtter 会停止操作，不会当成普通处理。
 - 给保险库文件改名或移动后，要重新设置等级、名称和描述。
 - 不在任何密钥库里的文件不能设置等级，只按最后一级目录名和文件名判断。
 
@@ -277,15 +279,15 @@ printf '%s' 'https://api.example.com' | nanokey set -p webapp -e dev --risk conf
 弹窗和快速填密先显示名称和描述，再显示变量名，这样不用猜 `API_TOKEN` 是哪一个。
 
 ```sh
-nanokey set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
-nanokey meta -p webapp -e dev API_TOKEN                        # 查看名称、描述和来源
-nanokey meta -p webapp -e dev API_TOKEN --name '新名称'         # 修改；描述用 --desc 或 --clear-desc
-nanokey keys -p webapp -e dev --desc                           # 变量名、名称、描述，以制表符分隔
+keyotter set -p webapp -e dev --name '测试环境接口令牌' --desc '仅只读权限' API_TOKEN
+keyotter meta -p webapp -e dev API_TOKEN                        # 查看名称、描述和来源
+keyotter meta -p webapp -e dev API_TOKEN --name '新名称'         # 修改；描述用 --desc 或 --clear-desc
+keyotter keys -p webapp -e dev --desc                           # 变量名、名称、描述，以制表符分隔
 ```
 
 - **名称必填**：用 `set` 新建变量，或修改还没有名称的旧变量时，必须带 `--name`，否则报错。已有名称的变量改值时可以省略，名称不变。描述选填。读取和运行不受影响，没有名称的旧变量在弹窗里标「未填名称」。
 - 名称最长 60 字符，描述最长 200 字符，都是一行**明文**，随 Git 同步，不要写入秘密。
-- 它们存在 `.nanokey.json` 的 `meta` 里。用 `nanokey meta` 修改不弹窗，不改动保险库文件，已有授权继续有效：
+- 它们存在 `.keyotter.json` 的 `meta` 里。用 `keyotter meta` 修改不弹窗，不改动保险库文件，已有授权继续有效：
 
   ```json
   { "version": 1, "meta": { "webapp/dev.yaml": { "API_TOKEN": { "name": "测试环境接口令牌", "description": "仅只读权限" } } } }
@@ -299,7 +301,7 @@ nanokey keys -p webapp -e dev --desc                           # 变量名、名
   API_TOKEN: ENC[…]
   ```
 
-  名称可写作「名称」「名字」「Name」，描述可写作「用途」「描述」「说明」「Purpose」「Description」，中英文冒号都可以。SOPS 默认会加密注释，加密后就读不到了；想保留明文注释，文件要用 `--encrypted-regex` 之类的规则加密。NanoKey 新建的文件请用 `--name` 和 `--desc`。
+  名称可写作「名称」「名字」「Name」，描述可写作「用途」「描述」「说明」「Purpose」「Description」，中英文冒号都可以。SOPS 默认会加密注释，加密后就读不到了；想保留明文注释，文件要用 `--encrypted-regex` 之类的规则加密。KeyOtter 新建的文件请用 `--name` 和 `--desc`。
 - 不在任何密钥库里的文件没有地方保存名称：`set` 仍要求 `--name` 并显示在弹窗里，但不会保存。
 - 多台设备同步时，请先全部升级到 v0.7.0：更早的版本遇到 `meta` 会停止读写这个密钥库。
 
@@ -316,22 +318,22 @@ nanokey keys -p webapp -e dev --desc                           # 变量名、名
 - 有效期在弹窗里选：30 分钟、2 小时、8 小时、24 小时或 7 天，每个变量按自己获批时的时长计时。再次批准同一个变量时取较长的，不会缩短。
 - **资产类密钥**总是预选「仅本次」，且不能放行给整个应用。「当前会话」和「当前项目」仍可手动选择，建议保持「仅本次」。
 - 锁屏、休眠或切换用户时，立即清除内存中的主密钥，并收回资产类和写入授权；普通变量的读取授权继续有效。
-- 保险库文件有任何改动，包括 `git pull` 和 `nanokey set`，它的读取授权都会失效，下次使用时重新弹窗。
-- 要立即收回**全部**授权，打开菜单按 `⌘L`（即「授权管理与收回 → 收回全部免弹授权（清内存）」），或执行 `nanokey lock`。
+- 保险库文件有任何改动，包括 `git pull` 和 `keyotter set`，它的读取授权都会失效，下次使用时重新弹窗。
+- 要立即收回**全部**授权，打开菜单按 `⌘L`（即「授权管理与收回 → 收回全部免弹授权（清内存）」），或执行 `keyotter lock`。
 - 没有 Touch ID 或指纹识别失败时，系统会改用登录密码。
 
 ### 7. 多台设备与其他平台
 
-**第二台 Mac**：安装 NanoKey，克隆私有仓库并收紧目录权限，再选「接入已有密钥库…」，选择这个目录并填写恢复码。每个密钥库各接入一次。两台机器用同一把主密钥，各自由本机的安全隔区封存。
+**第二台 Mac**：安装 KeyOtter，克隆私有仓库并收紧目录权限，再选「接入已有密钥库…」，选择这个目录并填写恢复码。每个密钥库各接入一次。两台机器用同一把主密钥，各自由本机的安全隔区封存。
 
 ```sh
 git clone <私有仓库> ~/vaults
-chmod 700 ~/vaults       # 目录对其他用户开放时，NanoKey 会拒绝接入
+chmod 700 ~/vaults       # 目录对其他用户开放时，KeyOtter 会拒绝接入
 ```
 
 接入前会核对目录里已有加密文件的 SOPS 元数据结构与公钥收件人：恢复码与其中任何一个文件不符、元数据不完整，或有内容读不了时，不会导入。这一步不解密，密文本身是否完整要到使用时才能验证。反过来，「新建密钥库…」会拒绝已有加密文件的目录，因为新主密钥打不开它们。核对范围是目录下 8 层以内的前 500 个 `.yaml`、`.yml`、`.json`、`.env` 文件，不含隐藏文件。
 
-**Linux 服务器和 GitHub Actions**：不需要 NanoKey，配置 `SOPS_AGE_KEY` 后用原生 `sops` 解密同一批文件：
+**Linux 服务器和 GitHub Actions**：不需要 KeyOtter，配置 `SOPS_AGE_KEY` 后用原生 `sops` 解密同一批文件：
 
 ```yaml
 # 前置步骤：检出保险库仓库，并安装 sops
@@ -350,28 +352,28 @@ sops rotate -i --add-age 'age1…CI 的公钥' webapp/staging.yaml
 unset SOPS_AGE_KEY
 ```
 
-之后用 `nanokey set` 更新这个文件，CI 的密钥依然有效。
+之后用 `keyotter set` 更新这个文件，CI 的密钥依然有效。
 
 ## 常用命令速查
 
 | 命令 | 作用 | 弹窗 |
 | --- | --- | :---: |
-| `nanokey status` | 运行状态、主密钥、密钥库、各库的云同步状态、现有授权 | 否 |
-| `nanokey list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
-| `nanokey recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
-| `nanokey keys -p webapp -e dev` | 列出变量名，不解密；资产类标 `[asset]`，配置标 `[config]`；加 `--desc` 附上名称和描述 | 否 |
-| `nanokey meta -p webapp -e dev API_TOKEN`，后面可加 `--name <名称>`、`--desc <描述>` 或 `--clear-desc` | 查看或修改名称和描述。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 否 |
-| `nanokey risk -p webapp -e dev`，后面可加 `[变量名] [config\|standard\|asset\|default]` | 查看或修改危险等级。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 降低等级，或把配置改为加密时 |
-| `nanokey set -p webapp -e dev --name <名称> [--desc <描述>] API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。已有名称时可省略 `--name`。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时，配置除外 |
-| `nanokey run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时，配置除外 |
-| `nanokey log`，可加 `--limit <条数>`、`--json` | 查看本机的调用日志，默认最近 50 条，最多 1000 条 | 否 |
-| `nanokey revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
-| `nanokey lock` | 收回全部授权并清除内存中的主密钥 | 否 |
-| `nanokey config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除名为 `default` 的密钥库的目录 | 否 |
-| `nanokey config --default-vault <密钥库>` | 选择不写 `-v` 时读取和运行使用的密钥库 | 否 |
-| `nanokey init -v work --vault-dir <目录>`，或 `import` | 新建密钥库并生成主密钥，或用恢复码接入已有密钥库 | 否 |
-| `nanokey config --bind-vault <名称> --vault-dir <目录> [--key <主密钥>]` | 把目录绑定到已有的主密钥，`--key` 缺省与密钥库同名；用 `--unbind-vault <名称>` 解除 | 否 |
-| `nanokey config --grant-ttl 30m --default-scope once` | 设置默认预选的时长和范围，可与上一条合用 | 否 |
+| `keyotter status` | 运行状态、主密钥、密钥库、各库的云同步状态、现有授权 | 否 |
+| `keyotter list`，或 `-v <密钥库>`、`--all` | 列出一个或所有密钥库里的保险库 | 否 |
+| `keyotter recipient`，或 `--key <主密钥>`、`-v <密钥库>` | 输出公钥 | 否 |
+| `keyotter keys -p webapp -e dev` | 列出变量名，不解密；资产类标 `[asset]`，配置标 `[config]`；加 `--desc` 附上名称和描述 | 否 |
+| `keyotter meta -p webapp -e dev API_TOKEN`，后面可加 `--name <名称>`、`--desc <描述>` 或 `--clear-desc` | 查看或修改名称和描述。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 否 |
+| `keyotter risk -p webapp -e dev`，后面可加 `[变量名] [config\|standard\|asset\|default]` | 查看或修改危险等级。修改时，多个密钥库或多把主密钥要加 `-v <密钥库>` | 降低等级，或把配置改为加密时 |
+| `keyotter set -p webapp -e dev --name <名称> [--desc <描述>] API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。已有名称时可省略 `--name`。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时，配置除外 |
+| `keyotter run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时，配置除外 |
+| `keyotter log`，可加 `--limit <条数>`、`--json` | 查看本机的调用日志，默认最近 50 条，最多 1000 条 | 否 |
+| `keyotter revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
+| `keyotter lock` | 收回全部授权并清除内存中的主密钥 | 否 |
+| `keyotter config --vault-dir <目录>`，或 `--clear-vault-dir` | 设置或清除名为 `default` 的密钥库的目录 | 否 |
+| `keyotter config --default-vault <密钥库>` | 选择不写 `-v` 时读取和运行使用的密钥库 | 否 |
+| `keyotter init -v work --vault-dir <目录>`，或 `import` | 新建密钥库并生成主密钥，或用恢复码接入已有密钥库 | 否 |
+| `keyotter config --bind-vault <名称> --vault-dir <目录> [--key <主密钥>]` | 把目录绑定到已有的主密钥，`--key` 缺省与密钥库同名；用 `--unbind-vault <名称>` 解除 | 否 |
+| `keyotter config --grant-ttl 30m --default-scope once` | 设置默认预选的时长和范围，可与上一条合用 | 否 |
 
 `run` 的常用选项：
 
@@ -387,29 +389,29 @@ unset SOPS_AGE_KEY
 
 - **退出码**：`0` 成功；`1` 被拒绝或运行错误；`2` 参数错误；`126` 无法执行，或等待确认期间命令的符号链接被改动；`127` 找不到命令。`run` 开始执行后，透传目标命令自己的退出码。
 - **环境变量**：默认继承当前环境，但去掉 `BASH_ENV`、`PYTHONPATH`、`NODE_OPTIONS`、`GIT_SSH`、`DYLD_*` 等常见的代码注入变量。需要它们时，把它们存进保险库。
-- **Python 虚拟环境**：`-- .venv/bin/python app.py` 可以直接用。命令是符号链接时，弹窗的详情里会写明它指向的文件；等待确认期间链接若被改指别处，`nanokey` 会拒绝执行。
+- **Python 虚拟环境**：`-- .venv/bin/python app.py` 可以直接用。命令是符号链接时，弹窗的详情里会写明它指向的文件；等待确认期间链接若被改指别处，`keyotter` 会拒绝执行。
 - **较长的值**：终端隐藏输入单行最长 1022 字节，更长的请用管道传入。
 - **文件格式**：支持 `.yaml`、`.yml`、`.json`、`.env` 的顶层键值。
 
 ## 架构、版本发版与目录结构
 
-纯 SwiftPM 项目，使用 `AppKit/SwiftUI`、`CryptoKit`、`Security` 和 `Darwin`，没有第三方 Swift 依赖。`NanoKey.app` 是常驻菜单栏的守护端，`nanokey` 是它的命令行客户端，两者通过只有当前用户能访问的本地套接字通信。
+纯 SwiftPM 项目，使用 `AppKit/SwiftUI`、`CryptoKit`、`Security` 和 `Darwin`，没有第三方 Swift 依赖。`KeyOtter.app` 是常驻菜单栏的守护端，`keyotter` 是它的命令行客户端，两者通过只有当前用户能访问的本地套接字通信。
 
 ```text
-nanokey/
+keyotter/
 ├── VERSION                        # 唯一的版本号来源
 ├── CHANGELOG.md                   # 更新日志，发版时自动取用
 ├── Package.swift
 ├── Sources/
 │   ├── CBSM/                      # 审计令牌相关的系统接口
-│   ├── NanoKeyCore/               # 主密钥封存、授权、进程核验、sops 对接
-│   ├── NanoKeyApp/                # 菜单栏、审批弹窗、快速填密、新建与接入密钥库窗口、调用日志、新版本提醒
-│   └── nanokey/                   # 命令行客户端
-├── Tests/NanoKeyTests/            # 单元测试与真实 sops/age 端到端测试
+│   ├── KeyOtterCore/              # 主密钥封存、授权、进程核验、sops 对接
+│   ├── KeyOtterApp/               # 菜单栏、审批弹窗、快速填密、新建与接入密钥库窗口、调用日志、新版本提醒
+│   └── keyotter/                  # 命令行客户端
+├── Tests/KeyOtterTests/           # 单元测试与真实 sops/age 端到端测试
 ├── scripts/
 │   ├── build-app.sh               # 构建并签名，--universal 产出 .zip/.sha256/.pkg
 │   ├── sign-release.swift         # 离线 Ed25519 签名与验签（仅从 stdin 读私钥）
-│   └── generate-icon.swift        # 绘制应用图标
+│   └── generate-icon.swift        # 绘制应用图标和 README 徽标
 ├── docs/images/
 └── .github/workflows/release.yml  # 推送版本标签后验签并自动发布 .zip/.sha256/.sig/.pkg
 ```
@@ -429,30 +431,30 @@ nanokey/
 
 ## 安全边界
 
-NanoKey 防的是：密钥明文落盘、进入命令行参数或模型上下文，以及某个进程在你不知情时取用密钥。它防不住：
+KeyOtter 防的是：密钥明文落盘、进入命令行参数或模型上下文，以及某个进程在你不知情时取用密钥。它防不住：
 
 - **已放行的命令本身。** 放行后，命令可以读取并输出它拿到的变量，同一用户的其他进程也可能看到它的环境变量。放行前请看清命令；选择「仅本次」以外的范围，意味着范围内的进程可以用任意命令读取已批准的变量。
 - **较大的范围。** 「当前项目」依据的是调用方的工作目录，而同一应用里的任何进程都可以切换到该目录；「整个应用」则不区分会话。只在信任其中所有会话时使用。
 - **命令再去调用的程序。** 弹窗核实的是直接执行的那个程序。脚本内部调用的其他命令仍按继承来的 `PATH` 查找，去掉注入变量的名单也无法穷尽所有工具。对来源不可信的调用方，请要求 `--pristine`。
-- **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `NanoKey.app` 会拿到密钥；被替换的 `keystore.json`、`keys/` 或 `config.json` 会让新建的保险库加密给别人。
-- **直接改动等级设置。** `.nanokey.json` 是明文，同一用户的程序或一次 `git pull` 都能把资产类改成普通，不会弹窗；只有通过 `nanokey` 降级才需要确认。合并别人的改动前请看清这个文件。
-- **改动名称和描述。** `.nanokey.json` 的 `meta` 和保险库里的注释都是没有签名的仓库内容，SOPS 也不校验注释。同一用户的程序或一次 `git pull` 都能把它们改成误导人的文字，所以弹窗始终同时显示变量名和文件；放行前请一并核对。
-- **读取配置变量。** 标为配置的变量是明文，同一用户的任何程序都能直接读写 `.nanokey.json`，既不弹窗，也不会留下日志。
-- **改动调用日志。** 日志用来事后回看，不是防篡改的证据：同一用户的程序可以修改或删除它，绕过 NanoKey 直接用 `sops` 解密也不会被记录。
+- **能改写你的程序的恶意软件。** 同一用户权限下，被替换的 `sops`、`age-keygen` 或 `KeyOtter.app` 会拿到密钥；被替换的 `keystore.json`、`keys/` 或 `config.json` 会让新建的保险库加密给别人。
+- **直接改动等级设置。** `.keyotter.json` 是明文，同一用户的程序或一次 `git pull` 都能把资产类改成普通，不会弹窗；只有通过 `keyotter` 降级才需要确认。合并别人的改动前请看清这个文件。
+- **改动名称和描述。** `.keyotter.json` 的 `meta` 和保险库里的注释都是没有签名的仓库内容，SOPS 也不校验注释。同一用户的程序或一次 `git pull` 都能把它们改成误导人的文字，所以弹窗始终同时显示变量名和文件；放行前请一并核对。
+- **读取配置变量。** 标为配置的变量是明文，同一用户的任何程序都能直接读写 `.keyotter.json`，既不弹窗，也不会留下日志。
+- **改动调用日志。** 日志用来事后回看，不是防篡改的证据：同一用户的程序可以修改或删除它，绕过 KeyOtter 直接用 `sops` 解密也不会被记录。
 - **剪贴板。** 快速填密会短暂经过剪贴板：自动填入 2 秒，仅复制 30 秒。这段时间里，同一用户的其他程序可以读到它；不遵守防历史标记的剪贴板管理器也可能记录下来。
-- **内存中的普通变量。** 普通变量的读取授权在有效期内（最长 7 天），把已批准的值保存在 `NanoKey.app` 的进程内存里，不写入文件，锁屏期间也保留，授权到期、收回或所属会话退出后清零。锁屏时照常清除主密钥和资产类授权。系统仍可能把内存换出到加密的交换文件或休眠镜像。
+- **内存中的普通变量。** 普通变量的读取授权在有效期内（最长 7 天），把已批准的值保存在 `KeyOtter.app` 的进程内存里，不写入文件，锁屏期间也保留，授权到期、收回或所属会话退出后清零。锁屏时照常清除主密钥和资产类授权。系统仍可能把内存换出到加密的交换文件或休眠镜像。
 - **内存残留。** 主密钥和变量值的缓冲会主动清零，但解密过程和系统框架内部的副本无法保证。
 
 ## 隐私承诺、本地数据与彻底卸载
 
-NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新，以及把密钥库推送到你自己配置的 Git 远端：
+KeyOtter 没有遥测、统计或崩溃上报。网络访问仅用于版本更新，以及把密钥库推送到你自己配置的 Git 远端：
 
-- **定期与手动检查更新**：App 启动约 10 秒后和此后每 24 小时，匿名通过无 Cookie / 无缓存的 HTTPS 读取一次 GitHub 上本仓库的最新 Release，只附带 NanoKey 的版本号（距上次自动提醒不满 30 天时不请求；离线、限流或请求失败时静默无提示）。点击菜单「检查更新…」时会立即检查。
+- **定期与手动检查更新**：App 启动约 10 秒后和此后每 24 小时，匿名通过无 Cookie / 无缓存的 HTTPS 读取一次 GitHub 上本仓库的最新 Release，只附带 KeyOtter 的版本号（距上次自动提醒不满 30 天时不请求；离线、限流或请求失败时静默无提示）。点击菜单「检查更新…」时会立即检查。
 - **用户主动触发下载**：仅在你点击「立即更新并重启」后，才通过 HTTPS 从官方 GitHub 域名白名单（`github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）下载 `.zip` 与 `.zip.sig`，并在解压前以内置公钥校验 Ed25519 签名。
-- **推送密钥库**：密钥库目录本身是 Git 仓库且配置了远端时，写入后调用 `/usr/bin/git` 推送，App 没有运行时由命令行工具推送。身份验证完全由你的 Git 和 SSH 配置完成，其中的凭据助手可能读取登录钥匙串；NanoKey 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。除此之外，命令行工具 `nanokey` 不联网。
+- **推送密钥库**：密钥库目录本身是 Git 仓库且配置了远端时，写入后调用 `/usr/bin/git` 推送，App 没有运行时由命令行工具推送。身份验证完全由你的 Git 和 SSH 配置完成，其中的凭据助手可能读取登录钥匙串；KeyOtter 自身绝不调用 `/usr/bin/security` 或读写登录钥匙串。除此之外，命令行工具 `keyotter` 不联网。
 - **系统代理**：以上访问都遵循「系统设置」里的代理；Git 经 SSH 推送时除外，由你的 SSH 配置决定。
 
-本地数据都在 `~/Library/Application Support/NanoKey/`：
+本地数据都在 `~/Library/Application Support/KeyOtter/`：
 
 - `keystore.json`：由本机安全隔区封存的主密钥，拷到别的机器上无法解开。
 - `keys/<名称>.json`：其他主密钥，封存方式相同。
@@ -463,15 +465,15 @@ NanoKey 没有遥测、统计或崩溃上报。网络访问仅用于版本更新
 - `.audit.lock`：防止同时写入日志的空文件。
 - `agent.sock`：App 与命令行通信的套接字。
 
-此外，App 的系统偏好（`UserDefaults`，域 `com.fatoncn.nanokey`）里有一项 `NanoKeyLastUpdatePromptAt`，是上次提醒新版本的时间戳。
+此外，App 的系统偏好（`UserDefaults`，域 `com.fatoncn.keyotter`）里有一项 `KeyOtterLastUpdatePromptAt`，是上次提醒新版本的时间戳。
 
-**卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单的「偏好设置」里关闭它。然后退出 NanoKey，再执行：
+**卸载前，先确认每把主密钥的恢复码都已离线备份。** 删除 `keystore.json` 和 `keys/` 后，没有恢复码就再也解不开任何保险库。如果开启过「登录时自动启动」，先在菜单的「偏好设置」里关闭它。然后退出 KeyOtter，再执行：
 
 ```sh
-rm -rf /Applications/NanoKey.app
-rm -f ~/.local/bin/nanokey
-rm -rf ~/Library/Application\ Support/NanoKey
-defaults delete com.fatoncn.nanokey 2>/dev/null || true
+rm -rf /Applications/KeyOtter.app
+rm -f ~/.local/bin/keyotter
+rm -rf ~/Library/Application\ Support/KeyOtter
+defaults delete com.fatoncn.keyotter 2>/dev/null || true
 ```
 
 保险库文件不受影响，仍可用恢复码和 `sops` 解密。

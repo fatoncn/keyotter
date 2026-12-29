@@ -1,27 +1,27 @@
 # AGENTS.md
 
-Repository engineering constraints for **NanoKey**.
+Repository engineering constraints for **KeyOtter**.
 
 ## Architecture & Tech Stack
 
 - Pure native **SwiftPM** project (`Swift + AppKit/SwiftUI + CryptoKit + Security + Darwin`), macOS 14+.
 - **Zero third-party Swift packages.** File encryption is delegated to the external `sops` / `age` tools; do not reimplement their formats.
-- `NanoKey.app` is an `LSUIElement` menu-bar agent; `nanokey` is its command-line client.
+- `KeyOtter.app` is an `LSUIElement` menu-bar agent; `keyotter` is its command-line client.
 
 ## Security Hard Rules
 
 - Never invoke `/usr/bin/security` and never read or write the login keychain. Update checks and in-app downloads use anonymous HTTPS through an ephemeral `URLSession` only, without credentials or helper tools. The only other network access is `git push` for a vault directory, where the user's own Git configuration decides about credentials.
-- Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. The only exception is a variable the user has marked `config`: it is declared not to be a secret and is stored in plain text in `.nanokey.json`. Decrypted values may land in three places only: the environment of the command the user approved; for a quick fill confirmed with Touch ID, the clipboard through `SecureClipboard`; and, for an approved read of `standard` variables, `SecretBuffer`s in the agent's memory that are wiped when the grant ends.
+- Never put a private key or a business secret into a regular file, `argv`, an environment variable of a helper process, stdout, stderr or a log. The only exception is a variable the user has marked `config`: it is declared not to be a secret and is stored in plain text in `.keyotter.json`. Decrypted values may land in three places only: the environment of the command the user approved; for a quick fill confirmed with Touch ID, the clipboard through `SecureClipboard`; and, for an approved read of `standard` variables, `SecretBuffer`s in the agent's memory that are wiped when the grant ends.
 - Every identity decision uses kernel-provided facts (`LOCAL_PEERTOKEN`, `libproc`, `sysctl`), never values claimed by the client.
-- The master key follows from the vault directory and the file's recipients. Never try keys out, and never fall back to the default key. With more than one vault directory or master key, `set` must name its destination (`-v` or an explicit path).
+- The master key follows from the vault directory and the file's recipients. The HKDF info string in `KeySealer.swift`, `NanoKey master key v1`, is part of the sealed format and frozen forever, whatever the product is called: changing it makes every existing master key impossible to open. So are the field names of the files in the data directory. Never try keys out, and never fall back to the default key. With more than one vault directory or master key, `set` must name its destination (`-v` or an explicit path).
 - A session grant must never extend to a multi-session host (terminal emulator, multiplexer, IDE, agent orchestrator). Only the `project` and `host` scopes may cross sessions, only when the user confirms them in the approval window (enforced by the agent), and `host` never for `asset` variables.
 - A request is `asset` as soon as one of its variables is. Grants for `asset` variables and for writes last 2 hours at most and end when the screen locks; only `standard` reads may last up to 7 days and outlive a lock. The agent enforces this, not just the window.
 - `config` variables need no approval and no master key, but every such read and write must be in the audit log before it takes effect; if the log cannot be written, refuse. Never make `config` a default or a whole-file level. Moving an encrypted variable to `config` always needs a one-time approval with Touch ID. A name found both encrypted and in `config` is an error.
 - `audit.log` never records a secret or `config` value, `argv`, the arguments of `run` or the text of `--reason`; processes appear by name and PID only.
-- Git runs only through `GitCommand` (fixed path, no shell, minimal environment) and only when the vault directory is itself the top level of a repository. Commit exactly the files that the write touched, never `git add -A`, and leave out what `.gitignore` excludes. Refuse to move a variable between `.nanokey.json` and its vault, before anything is written, when git would take along only one of the two. Push a fixed commit to the branch it was made on, never whatever `HEAD` is by then. Commit messages hold file and variable names only. Never show or log what git printed, because it can quote a remote address with a password. A Git failure never undoes or fails a finished write.
+- Git runs only through `GitCommand` (fixed path, no shell, minimal environment) and only when the vault directory is itself the top level of a repository. Commit exactly the files that the write touched, never `git add -A`, and leave out what `.gitignore` excludes. Refuse to move a variable between `.keyotter.json` and its vault, before anything is written, when git would take along only one of the two. Push a fixed commit to the branch it was made on, never whatever `HEAD` is by then. Commit messages hold file and variable names only. Never show or log what git printed, because it can quote a remote address with a password. A Git failure never undoes or fails a finished write.
 - Every screen lock wipes every master key. A cached value is served only while the vault's SHA-256 is unchanged and the variable's current level is not above the approved one.
-- `set` must refuse a variable without a name (`--name`, `.nanokey.json` or a comment); the agent enforces this too. Reading never depends on one. Names and descriptions are unsigned text from the repository: always show them through `DisplayText.plain`, next to the variable name, and save them only after the value is stored.
-- Damaged `.nanokey.json` settings are an error, never the default level. Taking a variable from `asset` to `standard` always needs a one-time approval with Touch ID.
+- `set` must refuse a variable without a name (`--name`, `.keyotter.json` or a comment); the agent enforces this too. Reading never depends on one. Names and descriptions are unsigned text from the repository: always show them through `DisplayText.plain`, next to the variable name, and save them only after the value is stored.
+- Damaged `.keyotter.json` settings are an error, never the default level. So is a leftover `.nanokey.json`, the name before v1.0.0, even next to a `.keyotter.json`. While git still tracks it, nothing is committed automatically. Taking a variable from `asset` to `standard` always needs a one-time approval with Touch ID.
 
 ## Public Repository Zero-Privacy Hard Rule
 

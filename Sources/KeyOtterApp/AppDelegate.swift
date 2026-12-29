@@ -1,0 +1,396 @@
+import AppKit
+import KeyOtterCore
+import ServiceManagement
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var service: AgentService!
+    /// The only one: `AgentService.onLock` has room for a single listener.
+    private let clipboard: SecureClipboard
+    private let pasteboard: NSPasteboard
+    private let hotKey: HotKeyManager
+    private var terminationSignal: TerminationSignalHandler?
+    lazy var approvalWindow = ApprovalWindow(queue: service.approvals) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var setupWindow = SetupWindow(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var quickFill = QuickFillController(service: service, clipboard: clipboard) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var auditLogWindow = AuditLogWindow(log: service.auditLog) { [weak self] in self?.updateReminder.dismiss() }
+    lazy var updateReminder = UpdateReminder(current: UpdateChecker.currentVersion(Bundle.main.infoDictionary)) { [weak self] in
+        self?.isBusy ?? true
+    }
+    /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
+    private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+
+    /// Tests pass their own service, pasteboard and key combination; the app creates its service after launch.
+    init(service: AgentService? = nil, pasteboard: NSPasteboard = .general, hotKey: HotKeyManager? = nil) {
+        self.service = service
+        self.pasteboard = pasteboard
+        self.hotKey = hotKey ?? HotKeyManager()
+        clipboard = SecureClipboard(pasteboard: pasteboard)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            try startService()
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "KeyOtter 无法启动"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        NSApp.mainMenu = Self.editMenu()
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+        refreshIcon()
+        observeLockEvents()
+        hotKey.onPress = { [weak self] in self?.quickFill.toggle() }
+        applyHotKeyPreference()
+        terminationSignal = TerminationSignalHandler(queue: .main) {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier == SelfUpdater.expectedBundleIdentifier {
+            DispatchQueue.global(qos: .utility).async {
+                SelfUpdater.cleanupStaleArtifacts(beside: bundleURL)
+            }
+        }
+        updateReminder.start()
+    }
+
+    /// Whether an approval request, quick fill, a setup window, the call log or another dialog is waiting for the user.
+    var isBusy: Bool {
+        !service.approvals.isEmpty || quickFill.isActive || setupWindow.isOpen || auditLogWindow.isOpen
+            || NSApplication.shared.modalWindow != nil
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        terminationSignal?.stop()
+        terminationSignal = nil
+        hotKey.setEnabled(false)
+        guard service != nil else { return }
+        updateReminder.stop()
+        quickFill.close()
+        service.stop()  // locks, which also clears the clipboard
+    }
+
+    private func startService() throws {
+        let store = try KeyStore.standard
+        let cliPath = try InstallLayout.cliPath()
+        let cli = try CodeIdentity(binary: cliPath)
+        var helperEnvironment: [String: String] = [:]
+        #if DEBUG
+        helperEnvironment["KEYOTTER_DATA_DIR"] = store.directory
+        #endif
+        service = AgentService(
+            store: store, sealer: SecureEnclaveKeySealer(requireUserPresence: true),
+            sops: SopsAdapter(helperPath: cliPath, helperEnvironment: helperEnvironment), trust: { cli.matches($0) }
+        )
+        _ = approvalWindow  // created now, because it has to be listening before the first request
+        service.onChange = { [weak self] in
+            Task { @MainActor in self?.refreshIcon() }
+        }
+        clipboard.clearOnLock(of: service)
+        try service.start()
+    }
+
+    func observeLockEvents() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ] {
+            workspace.addObserver(self, selector: #selector(lockForScreenSleep), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(lockForScreenSleep), name: Notification.Name("com.apple.screenIsLocked"), object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+    }
+
+    private func applyHotKeyPreference() { hotKey.setEnabled(service.config.usesQuickFillHotKey) }
+
+    private func refreshIcon() { showIcon(for: service.status) }
+
+    private func showIcon(for status: AgentStatus) {
+        let label = "KeyOtter：\(status.headline)"
+        statusItem.button?.image = OtterIconRenderer.image(for: Self.iconState(for: status), accessibilityDescription: label)
+        statusItem.button?.toolTip = label
+    }
+
+    /// Goes by the grants, not by whether a master key is in memory: `standard` reads stay approved while the screen is locked.
+    static func iconState(for status: AgentStatus) -> OtterIconRenderer.State {
+        status.state != .uninitialized && !status.grants.isEmpty ? .active : .locked
+    }
+
+    // MARK: Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let status = service.status
+        showIcon(for: status)
+        // For the next time: running git would hold up the menu.
+        service.refreshSync()
+        // Tries again if another app held the combination before.
+        applyHotKeyPreference()
+        fill(
+            menu, for: status, config: service.config, hotKey: hotKey.state, startsAtLogin: SMAppService.mainApp.status == .enabled,
+            version: Self.versionTitle(Bundle.main.infoDictionary)
+        )
+    }
+
+    /// Builds the menu from its arguments alone, so that tests need neither a login item nor a bundle.
+    func fill(
+        _ menu: NSMenu, for status: AgentStatus, config: KeyOtterConfig, hotKey: HotKeyManager.State, startsAtLogin: Bool,
+        version: String
+    ) {
+        menu.removeAllItems()
+        let isInitialized = status.state != .uninitialized
+        addNote(isInitialized ? status.headline : "KeyOtter：\(status.headline)", to: menu)
+        menu.addItem(.separator())
+
+        // `config` variables need no master key.
+        if isInitialized || !config.allVaults.isEmpty {
+            addQuickFill(hotKey, to: menu)
+            menu.addItem(.separator())
+        }
+
+        if !status.grants.isEmpty {
+            addGrants(status.grants, in: config.allVaults, to: menu)
+            menu.addItem(.separator())
+        }
+        let isBlank = !isInitialized && config.allVaults.isEmpty
+        if isBlank { addSetup(to: menu) }
+        if !config.allVaults.isEmpty { addSync(status.syncs, to: addSubmenu("云同步：" + VaultSyncStatus.headline(status.syncs), to: menu)) }
+        if !isBlank { addVaults(status, config, to: addSubmenu("密钥库", to: menu)) }
+        addPreferences(config, startsAtLogin: startsAtLogin, to: addSubmenu("偏好设置", to: menu))
+        add("查看调用日志…", #selector(showAuditLog), to: addSubmenu("其他", to: menu))
+        menu.addItem(.separator())
+        addNote(version, to: menu)
+        add("检查更新…", #selector(checkForUpdates), to: menu)
+        menu.addItem(withTitle: "退出 KeyOtter", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    /// The first two grants at hand, and only the others one level down. What the titles cut is in the tool tips.
+    private func addGrants(_ grants: [AgentStatus.Grant], in vaults: [VaultBinding], to menu: NSMenu) {
+        for grant in grants.prefix(2) { addGrant(grant, in: vaults, to: menu) }
+        let remainingGrants = Array(grants.dropFirst(2))
+        let more = addSubmenu(remainingGrants.isEmpty ? "授权管理与收回" : "更多授权与收回（另 \(remainingGrants.count) 条）", to: menu)
+        if !remainingGrants.isEmpty {
+            for grant in remainingGrants { addGrant(grant, in: vaults, to: more) }
+            more.addItem(.separator())
+        }
+        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: more)
+    }
+
+    private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
+        let item = add(grant.compactSummary(in: vaults), #selector(revokeGrant), to: menu)
+        item.representedObject = grant.id
+        let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
+        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
+    }
+
+    private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
+        let note = switch hotKey {
+        case .off, .active: ""
+        case .conflict: "（快捷键被占用）"
+        case .failed(let status): "（快捷键注册失败：\(status)）"
+        }
+        let item = add("快速填密…" + note, #selector(showQuickFill), to: menu)
+        if hotKey == .active {
+            item.keyEquivalent = "k"
+            item.keyEquivalentModifierMask = [.option, .command]
+        }
+    }
+
+    /// On the first level, so that nobody takes a vault for pushed that is not.
+    private func addSync(_ syncs: [VaultSyncStatus], to menu: NSMenu) {
+        for sync in syncs {
+            addNote("\(sync.vaultName)：\(sync.note)", to: menu)
+            guard sync.state == .failed || sync.state == .pending else { continue }
+            let item = add((sync.state == .failed ? "重试同步 " : "立即推送 ") + sync.vaultName, #selector(retrySync), to: menu)
+            item.representedObject = sync.vaultName
+            item.isEnabled = !sync.isPushing
+        }
+        if !syncs.isEmpty { menu.addItem(.separator()) }
+        add("刷新同步状态", #selector(refreshSync), to: menu)
+    }
+
+    private func addSetup(to menu: NSMenu) {
+        add("新建密钥库…", #selector(showCreateVault), to: menu)
+        add("接入已有密钥库…", #selector(showAttachVault), to: menu)
+    }
+
+    private func addVaults(_ status: AgentStatus, _ config: KeyOtterConfig, to menu: NSMenu) {
+        for vault in config.allVaults {
+            // By the key it is bound to, which need not have its name. Another key's would encrypt to the wrong one.
+            guard let key = status.keys.first(where: { $0.name == vault.key }) else {
+                addNote("复制公钥：\(vault.name)（未导入主密钥）", to: menu)
+                continue
+            }
+            let item = add("复制公钥：\(vault.name)（age1…）", #selector(copyRecipient), to: menu)
+            item.representedObject = key.recipient
+            item.toolTip = "主密钥 \(key.name)"
+        }
+        for key in status.keys where !config.allVaults.contains(where: { $0.key == key.name }) {
+            let item = add("未绑定主密钥 \(key.name)（复制公钥）", #selector(copyRecipient), to: menu)
+            item.representedObject = key.recipient
+            item.toolTip = "它还没有密钥库目录，可在终端绑定：\(KeyStore.bindingCommand(forKey: key.name))"
+        }
+        menu.addItem(.separator())
+        if let current = config.effectiveDefaultVault {
+            let choices = addSubmenu("默认密钥库：\(current.name)", to: menu)
+            for vault in config.allVaults {
+                let item = add("\(vault.name)：\(DisplayText.path(vault.path))", #selector(chooseDefaultVault), to: choices)
+                item.representedObject = vault.name
+                item.state = vault.name == current.name ? .on : .off
+            }
+            choices.addItem(.separator())
+            addNote("不写 -v 时，读取和运行用它；多个密钥库时写入仍要指明", to: choices)
+        }
+        for vault in config.allVaults {
+            let item = add("在访达中打开 \(vault.name)：\(DisplayText.path(vault.path))", #selector(revealVaultDirectory), to: menu)
+            item.representedObject = vault.path
+            item.toolTip = "主密钥 \(vault.key)"
+        }
+        if !config.allVaults.isEmpty { menu.addItem(.separator()) }
+        addSetup(to: menu)
+    }
+
+    private func addPreferences(_ config: KeyOtterConfig, startsAtLogin: Bool, to menu: NSMenu) {
+        let durations = addSubmenu("默认预选时长：\(config.grantDuration.title)", to: menu)
+        for duration in GrantDuration.allCases {
+            let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
+            item.tag = duration.rawValue
+            item.state = duration == config.grantDuration ? .on : .off
+        }
+        durations.addItem(.separator())
+        addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
+
+        let scopes = addSubmenu("默认预选范围：\(config.preselectedScope.title)", to: menu)
+        for scope in KeyOtterConfig.selectableScopes {
+            let isStandard = scope == KeyOtterConfig.standardScope
+            let item = add(scope.title + (isStandard ? "（默认）" : ""), #selector(setDefaultScope), to: scopes)
+            item.representedObject = scope
+            item.state = scope == config.preselectedScope ? .on : .off
+        }
+        scopes.addItem(.separator())
+        addNote("资产类密钥始终预选仅本次，且不可选整个应用", to: scopes)
+
+        menu.addItem(.separator())
+        add("启用全局快捷键（⌥⌘K）", #selector(toggleHotKey), to: menu).state = config.usesQuickFillHotKey ? .on : .off
+        add("登录时自动启动", #selector(toggleLoginItem), to: menu).state = startsAtLogin ? .on : .off
+    }
+
+    static func versionTitle(_ info: [String: Any]?) -> String {
+        let version = ["KeyOtterDisplayVersion", "CFBundleShortVersionString"].lazy.compactMap { info?[$0] as? String }.first
+        return version.map { "KeyOtter v\($0)" } ?? "KeyOtter 开发版"
+    }
+
+    @discardableResult
+    private func add(_ title: String, _ action: Selector, key: String = "", to menu: NSMenu) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    private func addNote(_ title: String, to menu: NSMenu) {
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+    }
+
+    private func addSubmenu(_ title: String, to menu: NSMenu) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+        return submenu
+    }
+
+    // MARK: Actions
+
+    @objc private func showQuickFill() { quickFill.show() }
+    @objc private func showAuditLog() { auditLogWindow.show() }
+    @objc private func showCreateVault() { setupWindow.show(.create) }
+    @objc private func showAttachVault() { setupWindow.show(.attach) }
+    @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
+    @objc private func lockNow() { service.lockNow() }
+    @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
+    @objc private func checkForUpdates() { updateReminder.checkManually() }
+
+    /// The public half of a master key: anyone may see it, and it can only encrypt.
+    @objc private func copyRecipient(_ sender: NSMenuItem) {
+        guard let recipient = sender.representedObject as? String else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(recipient, forType: .string)
+    }
+
+    @objc private func revealVaultDirectory(_ sender: NSMenuItem) {
+        guard let directory = sender.representedObject as? String else { return }
+        if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directory) {
+            showError("无法打开密钥库目录", "请确认目录仍然存在：\(DisplayText.path(directory))")
+        }
+    }
+
+    @objc private func chooseDefaultVault(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        updateConfig { try $0.chooseDefaultVault(name) }
+    }
+
+    @objc private func retrySync(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        service.retrySync(vaultName: name)
+    }
+
+    @objc private func refreshSync() { service.refreshSync() }
+
+    @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }
+
+    @objc private func setDefaultScope(_ sender: NSMenuItem) {
+        updateConfig { $0.defaultScope = sender.representedObject as? GrantScope }
+    }
+
+    @objc private func toggleHotKey() {
+        updateConfig { $0.quickFillHotKeyEnabled = !$0.usesQuickFillHotKey }
+        applyHotKeyPreference()
+    }
+
+    private func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) {
+        do { try service.updateConfig(change) } catch { showError("无法保存设置", error.localizedDescription) }
+    }
+
+    @objc private func toggleLoginItem() {
+        let item = SMAppService.mainApp
+        do {
+            if item.status == .enabled { return try item.unregister() }
+            if item.status != .requiresApproval { try item.register() }
+            // The user turned it off in System Settings before, and only they can turn it on again there.
+            if item.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            showError("无法更改登录时自动启动", "\(error.localizedDescription)\n\n也可以在「系统设置 → 通用 → 登录项」里手动设置。")
+        }
+    }
+
+    private func showError(_ title: String, _ text: String) {
+        updateReminder.dismiss()
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
+    /// Never visible for a menu-bar app, but without it ⌘V does nothing in text fields.
+    private static func editMenu() -> NSMenu {
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll), keyEquivalent: "a")
+        let main = NSMenu()
+        main.addItem(withTitle: "KeyOtter", action: nil, keyEquivalent: "").submenu = NSMenu()
+        main.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
+        return main
+    }
+}
