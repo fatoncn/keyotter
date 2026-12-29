@@ -104,9 +104,24 @@ final class VaultSetupTests: MultiKeyTestCase {
         try assertNothingWasAdded()
 
         try write("# 说明\n", to: personal + "/README.md")
-        try write("{}", to: personal + "/.keyotter.json")
+        try write(#"{"version": 1}"#, to: personal + "/.keyotter.json")
         try write("services: {}\n", to: personal + "/compose.yaml")
         XCTAssertNoThrow(try create("personal", personal))
+    }
+
+    /// Bound, such a directory would make every list and search fail.
+    func testUnusableSettingsAreRefusedBeforeAnythingIsSealed() throws {
+        let secret = try SopsAdapter().generateMasterKey()
+        for (index, (name, text, part)) in [
+            (".nanokey.json", #"{"version": 1}"#, "检测到旧版策略文件 .nanokey.json"), (".keyotter.json", "{", "危险等级设置损坏")
+        ].enumerated() {
+            let path = directory + "/settings\(index)"
+            try write(text, to: path + "/" + name)
+            XCTAssertEqual(chmod(path, 0o755), 0)
+            try assertBothRefuse(path, part, secret)
+            XCTAssertEqual(try mode(path), 0o755, "left as it was")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: path), [name])
+        }
     }
 
     func testAttachingChecksTheRecipientsOfEveryFile() throws {
@@ -237,7 +252,7 @@ final class VaultSetupTests: MultiKeyTestCase {
     /// Nothing but `config` variables, as on a machine that never had a key.
     func testAVaultWithoutItsKeyCanBeAttached() throws {
         for path in [personal, work] { try makeDirectory(path) }
-        try write(#"{"configs":{}}"#, to: personal + "/.keyotter.json")
+        try write(#"{"version": 1, "configs": {}}"#, to: personal + "/.keyotter.json")
         try store.updateConfig { $0.defaultVaultDir = self.personal }
         let secret = try SopsAdapter().generateMasterKey()
         assertThrows("「default」已绑定到") { try self.attach("default", self.work, secret) }

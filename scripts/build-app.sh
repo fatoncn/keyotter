@@ -180,7 +180,9 @@ case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
 /usr/bin/sudo -u "$user" -H /bin/sh -c '
     target=$1; link=$2/.local/bin/keyotter; old=$2/.local/bin/nanokey
     # The link that NanoKey, the name before v1.0.0, installed. Anything else of that name stays.
-    if [ -L "$old" ] && [ "$(/usr/bin/readlink "$old")" = /Applications/NanoKey.app/Contents/Helpers/nanokey ]; then
+    # The x keeps line breaks at the end, which $() would drop, so that only that very target counts.
+    raw=$(/usr/bin/readlink -n "$old" 2>/dev/null && printf x) || raw=
+    if [ -L "$old" ] && [ "$raw" = /Applications/NanoKey.app/Contents/Helpers/nanokeyx ]; then
         /bin/rm -f "$old" && echo "removed the old link $old"
     fi
     /bin/mkdir -p "$2/.local/bin" || exit 0

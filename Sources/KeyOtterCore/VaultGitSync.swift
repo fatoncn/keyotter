@@ -239,6 +239,7 @@ public struct VaultRepository: Sendable {
         guard let relative = VaultBinding.relativePath(of: change.vault, below: root), !relative.isEmpty else { return (false, nil) }
         let touched = (change.touchesFile ? [relative] : []) + (change.touchesSettings ? [RiskPolicy.fileName] : [])
         return try locked(commonDirectory, timeout: Self.localTimeout) {
+            try requireRenamedSettings()
             let paths = try committable(touched)
             guard !paths.isEmpty else { return (false, nil) }
             let unfinished = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
@@ -283,6 +284,14 @@ public struct VaultRepository: Sendable {
         try git(["rev-parse", "--quiet", "--verify", "HEAD"]).status == 0 && isListed(path, ["ls-tree", "--name-only", "HEAD"])
     }
 
+    /// The settings file had another name before v1.0.0. While git still has that one, in the index or in the last commit, a
+    /// commit of single files would publish the new one next to it. Renaming it is the user's own commit to make.
+    private func requireRenamedSettings() throws {
+        let legacy = RiskPolicy.legacyFileName
+        guard try isListed(legacy, ["ls-files"]) || isCommitted(legacy) else { return }
+        throw KeyOtterError("检测到旧版 \(legacy) 改名尚未提交，请先执行 git commit 完成迁移（没有用 git mv 改名时，先执行 git add -A -- \(legacy) \(RiskPolicy.fileName)）")
+    }
+
     /// Moving a variable between `.keyotter.json` and its vault changes both files. If git passed over one of them, everyone
     /// who pulls would lose the variable or get it twice. Call this before anything is written.
     public static func requireMovable(
@@ -290,6 +299,7 @@ public struct VaultRepository: Sendable {
     ) throws {
         guard let directory = config.vault(containing: vault)?.path, let repository = VaultRepository(directory, environment: environment),
               let relative = VaultBinding.relativePath(of: vault, below: repository.root), !relative.isEmpty else { return }
+        try repository.requireRenamedSettings()
         let excluded: [String]
         do { excluded = try [relative, RiskPolicy.fileName].filter(repository.isExcluded) } catch {
             throw KeyOtterError("无法检查 Git 忽略规则，没有改动任何文件，请稍后重试")

@@ -117,6 +117,36 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertEqual(try git("ls-files", "staged.txt"), "staged.txt", "still staged")
     }
 
+    /// `git mv` alone leaves the old settings file in the last commit. Committing only the new one would publish both.
+    func testARenameOfTheSettingsThatIsNotCommittedIsNotSplit() throws {
+        try makeRepository(work)
+        for name in ["a.yaml", ".nanokey.json"] { try write("1", to: work + "/" + name) }
+        try git("add", ".")
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
+        var config = KeyOtterConfig()
+        config.defaultVaultDir = work
+        let message = "检测到旧版 .nanokey.json 改名尚未提交，请先执行 git commit 完成迁移"
+        let assertRefused = { [self] (line: UInt) in
+            try write("2", to: work + "/a.yaml")
+            let before = try git("status", "--short")
+            for settings in [true, false] { assertThrows(message, line: line) { _ = try self.repository.commit(self.change(settings: settings)) } }
+            assertThrows(message, line: line) { try VaultRepository.requireMovable(self.work + "/a.yaml", config, environment: self.environment) }
+            XCTAssertEqual(try git("status", "--short"), before, "not even staged", line: line)
+            XCTAssertEqual(try subjects(), ["first"], line: line)
+        }
+        // Renamed without git first, so that the index has the old name as well.
+        XCTAssertEqual(rename(work + "/.nanokey.json", work + "/.keyotter.json"), 0)
+        try assertRefused(#line)
+        try git("add", "-A", "--", ".nanokey.json", ".keyotter.json")
+        XCTAssertEqual(try git("ls-files", ".nanokey.json"), "")
+        try assertRefused(#line)
+
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "rename")
+        XCTAssertNoThrow(try VaultRepository.requireMovable(work + "/a.yaml", config, environment: environment))
+        XCTAssertTrue(try repository.commit(change()).isNew)
+        XCTAssertEqual(try git("ls-tree", "--name-only", "HEAD"), ".keyotter.json\na.yaml")
+    }
+
     func testTheUsersNameAndHostileFileNames() throws {
         try makeRepository(work)
         try git("config", "user.name", "Demo")
@@ -687,6 +717,34 @@ final class VaultGitSyncTests: GitTestCase {
     }
 
     /// Asking for the value can take as long as the user likes.
+    func testAWriteDuringTheRenameStaysAndSaysWhatIsLeftToDo() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try write(#"{"version": 1}"#, to: work + "/.nanokey.json")
+        try git("add", ".nanokey.json")
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
+        try git("mv", ".nanokey.json", ".keyotter.json")
+        let set = { [self] (extra: [String]) in
+            try start(Self.cliPath, ["set", "-v", "work", "--file", "b.yaml", "--name", "x"] + extra, input: "v", environment: environment)()
+        }
+        for withApp in [false, true] {
+            if withApp { try startService() }
+            let output = try set([withApp ? "TWO" : "ONE", "--risk", "config"])
+            XCTAssertEqual(output.status, 0, output.stderr)
+            XCTAssertEqual(try subjects(), ["first"])
+            if withApp {
+                XCTAssertEqual(sync.failure?.contains("改名尚未提交"), true)
+            } else {
+                XCTAssertTrue(output.stderr.contains("已写入，但 Git 同步没有完成：检测到旧版 .nanokey.json 改名尚未提交"), output.stderr)
+            }
+        }
+        // The user finishes the rename, and trying again brings the write along.
+        try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "rename")
+        service.retrySync(vaultName: "work")
+        try waitUntil("both commits at the remote") { try subjects(bare) == ["keyotter: set b.yaml (TWO)", "rename", "first"] }
+        XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".keyotter.json")
+    }
+
     func testAMoveIsCheckedAgainOnceTheValueIsThere() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)

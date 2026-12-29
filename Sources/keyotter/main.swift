@@ -684,28 +684,24 @@ func listVaults(_ options: inout Options) throws {
     guard name == nil || !listsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
     let store = try KeyStore.standard
     let directories: [VaultBinding?] = try listsAll ? store.loadConfig().allVaults : [store.selectedVault(name)]
-    var (isEmpty, failure) = (true, KeyOtterError?.none)
+    var (isEmpty, failures) = (true, 0)
     for directory in directories {
-        let vaults: [String]
+        let (vaults, configVaults): ([String], [String])
         do {
-            vaults = try store.listVaults(in: directory)
-        } catch let error as KeyOtterError where listsAll {
-            // One directory that is gone must not hide the others, but the list is not complete either.
-            failure = error
+            (vaults, configVaults) = (try store.listVaults(in: directory), try store.listConfigVaults(in: directory))
+        } catch where listsAll {
+            // One directory that is gone or damaged must not hide the others, but the list is not complete either.
+            fputs("keyotter: 没有列出密钥库 \(directory?.name ?? "")：\(error.localizedDescription)\n", stderr)
+            failures += 1
             continue
         }
         let prefix = listsAll ? (directory?.name ?? "") + ":" : ""
         vaults.forEach { print(prefix + DisplayText.plain($0)) }
         if vaults.count == KeyStore.maximumListCount { fputs("最多列出 \(vaults.count) 个，结果可能不完整\n", stderr) }
-        if !vaults.isEmpty { isEmpty = false }
-        do {
-            for path in try store.listConfigVaults(in: directory) {
-                print(prefix + DisplayText.plain(path) + " [config]")
-                isEmpty = false
-            }
-        } catch { fputs("没有列出纯配置的保险库：\(error.localizedDescription)\n", stderr) }
+        configVaults.forEach { print(prefix + DisplayText.plain($0) + " [config]") }
+        if !vaults.isEmpty || !configVaults.isEmpty { isEmpty = false }
     }
-    if let failure { throw failure }
+    guard failures == 0 else { throw KeyOtterError("有 \(failures) 个密钥库没有列出，结果不完整") }
     if isEmpty { fputs("没有找到保险库文件\n", stderr) }
 }
 

@@ -42,7 +42,7 @@ public struct RiskChange: Codable, Equatable, Sendable {
 struct RiskPolicy: Codable, Equatable, Sendable {
     static let fileName = ".keyotter.json"
     /// Its name before v1.0.0, when the app was called NanoKey. Never read, only looked for.
-    private static let legacyFileName = ".nanokey.json"
+    static let legacyFileName = ".nanokey.json"
     static let maximumSize = 1 << 20
     private static let version = 1
 
@@ -124,18 +124,27 @@ struct RiskPolicy: Codable, Equatable, Sendable {
         return lstat(path, &info) == 0
     }
 
+    /// Like `exists`, for when a wrong "no" would do harm: not being able to tell is an error.
+    static func isPresent(_ path: String) throws -> Bool {
+        var info = stat()
+        if lstat(path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw KeyOtterError.posix("检查 \(DisplayText.plain(path)) ") }
+        return false
+    }
+
     // MARK: File
 
-    /// Only a missing file means "no settings", and only if there is none by the earlier name either. Anything unreadable is an error, because treating it as empty would
-    /// silently lower every variable marked `asset`.
+    /// Only a missing file means "no settings". Anything unreadable is an error, because treating it as empty would
+    /// silently lower every variable marked `asset`. So is a file by the earlier name, even next to a current one: it may
+    /// hold levels and `config` values that the current one lacks.
     static func load(from directory: String) throws -> (policy: RiskPolicy, file: RegularFile?) {
         let path = directory + "/" + fileName
-        guard let file = try RegularFile(path: path, maximumSize: maximumSize) else {
-            guard !exists(directory + "/" + legacyFileName) else {
-                throw KeyOtterError("检测到旧版策略文件 \(legacyFileName)，请先在密钥库中执行 git mv \(legacyFileName) \(fileName)（不在 Git 里时用 mv）：\(DisplayText.plain(directory))")
-            }
-            return (RiskPolicy(), nil)
+        if try isPresent(directory + "/" + legacyFileName) {
+            throw KeyOtterError(try isPresent(path)
+                ? "\(legacyFileName) 和 \(fileName) 同时存在，请先核对并把旧文件的内容合并到 \(fileName)，再删除 \(legacyFileName) 并提交：\(DisplayText.plain(directory))"
+                : "检测到旧版策略文件 \(legacyFileName)，请先在密钥库中执行 git mv \(legacyFileName) \(fileName) 并提交（不在 Git 里时用 mv）：\(DisplayText.plain(directory))")
         }
+        guard let file = try RegularFile(path: path, maximumSize: maximumSize) else { return (RiskPolicy(), nil) }
         guard file.owner == geteuid(), file.mode & 0o022 == 0 else {
             throw KeyOtterError("危险等级设置必须归当前用户所有，且其他人不能写入（可执行 chmod go-w）：\(DisplayText.plain(path))")
         }

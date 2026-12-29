@@ -39,9 +39,11 @@ public struct KeyStore: Sendable {
     static func migrated(in parent: String) throws -> KeyStore {
         let (current, legacy) = (parent + "/KeyOtter", parent + "/NanoKey")
         let store = KeyStore(directory: current)
-        if try isPresent(current) { return store }
+        if try RiskPolicy.isPresent(current) { return store }
         do {
             guard try store.exists(legacy) else { return store }
+            // The new name is longer. Found out after the move, the app could not start under either name.
+            try UnixSocket.requireFitting(store.socketPath)
             try UnixSocket.removeStale(
                 legacy + "/agent.sock", whenRunning: "检测到旧版 NanoKey 仍在运行，请先退出 NanoKey 后再启动 KeyOtter"
             )
@@ -50,17 +52,9 @@ public struct KeyStore: Sendable {
             }
         } catch {
             // The app and the CLI may both have started. Whoever comes second finds the work done.
-            guard try isPresent(current) else { throw error }
+            guard try RiskPolicy.isPresent(current) else { throw error }
         }
         return store
-    }
-
-    /// Also true for a link. Anything but a clear answer is an error, or a second, empty store could be created.
-    private static func isPresent(_ path: String) throws -> Bool {
-        var info = stat()
-        if lstat(path, &info) == 0 { return true }
-        guard errno == ENOENT else { throw KeyOtterError.posix("检查数据目录") }
-        return false
     }
 
     public func prepareDirectory() throws { try prepare(directory) }
@@ -573,7 +567,11 @@ public struct KeyStore: Sendable {
             let known = try given.map { ($0, try recipientOfNewKey($0)) }
             let isFirstVault = config.allVaults.isEmpty && config.defaultVault == nil
             // First of all, because the advice on permissions would only lead on into the wrong form.
-            if setup == .new, let path = vaultDirectory.flatMap({ try? Self.existingVaultDirectory($0) }) { try requireNoVaults(in: path) }
+            if let setup, let path = vaultDirectory.flatMap({ try? Self.existingVaultDirectory($0) }) {
+                // Hidden, so the look at the vaults passes over it. Bound, a directory with unusable settings would get in everyone's way.
+                _ = try RiskPolicy.load(from: path)
+                if setup == .new { try requireNoVaults(in: path) }
+            }
             let directory = try vaultDirectory.map(Self.newVaultDirectory)
             if let directory {
                 guard setup != .existing || !directory.isMissing else {

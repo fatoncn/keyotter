@@ -203,13 +203,17 @@ enum UnixSocket {
         guard unlink(path) == 0 || errno == ENOENT else { throw KeyOtterError.posix("清理遗留 socket") }
     }
 
+    static func requireFitting(_ path: String) throws {
+        guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { throw KeyOtterError("socket 路径过长") }
+    }
+
     private static func withAddress(
         _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32
     ) throws -> Int32 {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
+        try requireFitting(path)
         let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { throw KeyOtterError("socket 路径过长") }
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
         let size = socklen_t(MemoryLayout<sockaddr_un>.size)
         return withUnsafePointer(to: &address) {
