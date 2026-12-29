@@ -71,11 +71,11 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             XCTAssertFalse(raw.contains("second") || raw.contains("first"), name)
             XCTAssertEqual(try cli("keys", "--file", path).stdout, "ONE\nTWO\n")
 
-            let all = try cli("run", "--file", path, "--", "/bin/sh", "-c", #"printf '%s|%s|%s' "$ONE" "$TWO" "$MARK""#, environment: ["MARK": "m"])
+            let all = try cli("run", "--file", path, "--reason", "测试", "--", "/bin/sh", "-c", #"printf '%s|%s|%s' "$ONE" "$TWO" "$MARK""#, environment: ["MARK": "m"])
             XCTAssertEqual(all.stdout, "first \"q\" $x|second|m", all.stderr)
             XCTAssertEqual(all.stderr, "")
 
-            let one = try cli("run", "--file", path, "--only", "TWO", "--pristine", "--", "/usr/bin/env", environment: ["MARK": "m"])
+            let one = try cli("run", "--file", path, "--only", "TWO", "--pristine", "--reason", "测试", "--", "/usr/bin/env", environment: ["MARK": "m"])
             XCTAssertEqual(one.stdout, "TWO=second\n", one.stderr)
             XCTAssertEqual(presented.values.last?.vaults, [.init(path: path, keys: ["TWO"])])
         }
@@ -88,20 +88,20 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
     func testRunFailures() throws {
         try startService(deciding: .deny)
         let path = try vault("a.env", ["ONE": "secretvalue"])
-        let denied = try cli("run", "--file", path, "--", "/usr/bin/env")
+        let denied = try cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/env")
         XCTAssertEqual(denied.status, 1)
         XCTAssertFalse((denied.stdout + denied.stderr).contains("secretvalue"))
         XCTAssertEqual(sealer.unsealCount, 0)
         XCTAssertEqual(presented.values.count, 1)
-        XCTAssertEqual(try cli("run", "--file", path, "--only", "NOPE", "--", "true").status, 1)
-        XCTAssertEqual(try cli("run", "--file", path, "true").status, 2)
+        XCTAssertEqual(try cli("run", "--file", path, "--only", "NOPE", "--reason", "测试", "--", "true").status, 1)
+        XCTAssertEqual(try cli("run", "--file", path, "--reason", "测试", "true").status, 2)
         XCTAssertEqual(presented.values.count, 1, "invalid requests must fail before asking")
     }
 
     func testUnansweredRunIsRejected() throws {
         try startService(deciding: nil, approvalTimeout: 0.3)
         let path = try vault("a.env", ["ONE": "v"])
-        let output = try cli("run", "--file", path, "--", "/usr/bin/env")
+        let output = try cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/env")
         XCTAssertEqual(output.status, 1)
         XCTAssertTrue(output.stderr.contains("超时"))
     }
@@ -127,7 +127,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
                 clock.advance(waited)
                 approvals.decide(request.id, .once)
             }
-            XCTAssertEqual(try cli("run", "--file", path, "--", "/usr/bin/true").stderr, "")
+            XCTAssertEqual(try cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/true").stderr, "")
             XCTAssertEqual(sealer.timeouts.values.last, left)
         }
         // A quick fill has no window to read.
@@ -140,7 +140,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.yaml", ["ONE": "old", "TWO": "keep"])
         XCTAssertEqual(chmod(path, 0o640), 0)
         XCTAssertEqual(try cli("set", "--name", "示例", "--file", path, "ONE", input: "line1\nline2").status, 0)
-        let output = try cli("run", "--file", path, "--", "/bin/sh", "-c", #"printf '%s|%s' "$ONE" "$TWO""#)
+        let output = try cli("run", "--file", path, "--reason", "测试", "--", "/bin/sh", "-c", #"printf '%s|%s' "$ONE" "$TWO""#)
         XCTAssertEqual(output.stdout, "line1\nline2|keep", output.stderr)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int, 0o640)
         XCTAssertEqual(presented.values.map(\.operation), [.write, .write, .read])
@@ -167,7 +167,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         while read line; do /bin/sh "\(directory)/tool.sh"; done
         """.write(toFile: script, atomically: true, encoding: .utf8)
         try """
-        "\(Self.cliPath)" run --file "\(path)" -- /bin/sh -c 'printf "%s\\n" "$ONE"'
+        "\(Self.cliPath)" run --file "\(path)" --reason test -- /bin/sh -c 'printf "%s\\n" "$ONE"'
         :
         """.write(toFile: directory + "/tool.sh", atomically: true, encoding: .utf8)
         let first = try start("/bin/sh", [script], input: "1\n2\n3\n")()
@@ -218,8 +218,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.env", ["K1": "one", "K2": "two"])
         decide(.session)
         let before = presented.values.count
-        let read = { (keys: String) in ["run", "--file", path, "--only", keys, "--", "/usr/bin/true"] }
-        let all = ["run", "--file", path, "--", "/usr/bin/true"]
+        let read = { (keys: String) in ["run", "--file", path, "--only", keys, "--reason", "测试", "--", "/usr/bin/true"] }
+        let all = ["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]
         let output = try worker([read("K1"), read("K1"), read("K2"), read("K1,K2"), all])
         XCTAssertEqual(output.stderr, "")
         XCTAssertEqual(presented.values.dropFirst(before).map { $0.vaults[0].keys }, [["K1"], ["K2"]])
@@ -234,7 +234,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         nonisolated(unsafe) var offset: TimeInterval = 0
         try startService(deciding: .allow(.host), now: { monotonicNow() + offset })
         let path = try vault("a.env", ["ONE": "v"])
-        let read = [["run", "--file", path, "--", "/usr/bin/true"]]
+        let read = [["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]]
         var asked = 0
         for (name, duration) in [("30m", GrantDuration.halfHour), ("24h", .oneDay), ("7d", .sevenDays), ("max", .ninetyDays)] {
             XCTAssertEqual(try cli("config", "--grant-ttl", name).status, 0)
@@ -260,7 +260,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .session, now: { monotonicNow() + offset })
         let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
         XCTAssertTrue(try cli("config", "--grant-ttl", "24h").stdout.contains("资产类密钥和写入最长 30 分钟"))
-        for path in [dev, prod] { XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "") }
+        for path in [dev, prod] { XCTAssertEqual(try worker([["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]]).stderr, "") }
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev, prod])
         offset = GrantDuration.halfHour.seconds
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [dev])
@@ -277,7 +277,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             _ = try? service.updateConfig { $0.defaultGrantDuration = .oneDay }
             service.approvals.decide(request.id, .allow(.host, request.grantDuration))
         }
-        XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "")
+        XCTAssertEqual(try worker([["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]]).stderr, "")
         XCTAssertEqual(service.status.grants.count, 1)
         offset = GrantDuration.halfHour.seconds
         XCTAssertEqual(service.status.grants, [])
@@ -287,7 +287,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         let (dev, prod) = (try vault("dev.env", ["ONE": "v"]), try vault("prod.env", ["ONE": "v"]))
         let preselected = { (arguments: [String]) in
-            XCTAssertEqual(try self.worker([["run"] + arguments + ["--", "/usr/bin/true"]]).stderr, "")
+            XCTAssertEqual(try self.worker([["run"] + arguments + ["--reason", "测试", "--", "/usr/bin/true"]]).stderr, "")
             return self.presented.values.last?.initialScope
         }
         XCTAssertEqual(try preselected(["--file", dev]), .project)
@@ -318,14 +318,14 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(write.initialScope, .once)
         XCTAssertTrue(write.allows(.project) && write.allows(.host))
         XCTAssertEqual(try preselected(["set", "--file", path, "--scope", "project", "--name", "x", "ONE"]).initialScope, .project)
-        XCTAssertEqual(try preselected(["run", "--file", path, "--", "/usr/bin/true"]).initialScope, .host)
+        XCTAssertEqual(try preselected(["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]).initialScope, .host)
     }
 
     func testProjectAndHostScopesReachOtherSessions() throws {
         try startService(deciding: .allow(.project))
         let path = try vault("a.env", ["ONE": "v"])
         try makeDirectories("web/src", "webother")
-        let read = [["run", "--file", path, "--", "/usr/bin/true"]]
+        let read = [["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]]
         XCTAssertEqual(try worker(read, in: directory + "/web").stderr, "")
         XCTAssertEqual(presented.values.count, 1)
         XCTAssertEqual(try worker(read, in: directory + "/web/src").stderr, "")
@@ -341,6 +341,33 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(presented.values.count, 3)
         XCTAssertEqual(service.status.grants.map(\.label), ["整个 Host"])
         XCTAssertTrue(try cli("status").stdout.contains("整个 Host · "))
+    }
+
+    func testRunNeedsAReasonThatReachesTheWindow() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "v"])
+        let before = try KeyStore(directory: directory).auditLog.entries(limit: 100).events.count
+        let tail = ["--", "/usr/bin/printenv", "ONE"]
+        for reason in [[], ["--reason", ""], ["--reason", " \n\t "], ["--reason", String(repeating: "字", count: 121)]] {
+            let output = try start(Self.cliPath, ["run", "--file", path] + reason + tail)()
+            XCTAssertEqual(output.status, 2, "\(reason)")
+            XCTAssertEqual(output.stdout, "", "\(reason)")
+        }
+        XCTAssertEqual(presented.values.count, 0, "refused before anyone is asked")
+        XCTAssertEqual(try KeyStore(directory: directory).auditLog.entries(limit: 100).events.count, before)
+
+        let longest = String(repeating: "字", count: 120)
+        for reason in ["跑集成测试", longest] {
+            let output = try start(Self.cliPath, ["run", "--file", path, "--reason", reason] + tail)()
+            XCTAssertEqual(output.stdout, "v\n", output.stderr)
+            XCTAssertEqual(presented.values.last?.hints, RequestHints(reason: reason))
+        }
+        XCTAssertEqual(presented.values.count, 2)
+        // The read is logged, the text of the reason never is.
+        let events = try KeyStore(directory: directory).auditLog.entries(limit: 100).events
+        XCTAssertEqual(events.count, before + 2)
+        let text = try String(contentsOfFile: KeyStore(directory: directory).auditLog.path, encoding: .utf8)
+        XCTAssertFalse(text.contains("跑集成测试"))
     }
 
     /// Even a window that offered it by mistake could not open production to the whole host.
@@ -362,7 +389,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
 
     private func assertTreatedAsProduction(_ arguments: [String], file: StaticString = #filePath, line: UInt = #line) throws {
         let before = presented.values.count
-        let output = try worker([["run"] + arguments + ["--scope", "host", "--", "/usr/bin/true"]])
+        let output = try worker([["run"] + arguments + ["--scope", "host", "--reason", "测试", "--", "/usr/bin/true"]])
         XCTAssertTrue(output.stderr.contains("无法授予所选范围"), output.stderr, file: file, line: line)
         XCTAssertEqual(presented.values.count, before + 1, file: file, line: line)
         XCTAssertEqual(presented.values.last?.tier, .prod, file: file, line: line)
@@ -385,7 +412,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try assertTreatedAsProduction(["--file", dev, "--file", prod])
         try assertTreatedAsProduction(["--file", prod, "--file", dev])
         // The development vault alone may be opened to the host.
-        XCTAssertEqual(try worker([["run", "--file", dev, "--", "/usr/bin/true"]]).stderr, "")
+        XCTAssertEqual(try worker([["run", "--file", dev, "--reason", "测试", "--", "/usr/bin/true"]]).stderr, "")
         XCTAssertEqual(service.status.grants.map(\.scope), [.host])
     }
 
@@ -404,7 +431,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try cli("keys", "--project", "web", "--env", "dev").stdout, "SHARED\n")
 
         // The project vault wins although it is written first.
-        let output = try cli("run", "-p", "web", "-e", "dev", "--file", "shared/llm.yaml", "--", "/usr/bin/printenv", "SHARED")
+        let output = try cli("run", "-p", "web", "-e", "dev", "--file", "shared/llm.yaml", "--reason", "测试", "--", "/usr/bin/printenv", "SHARED")
         XCTAssertEqual(output.stdout, "from-dev\n", output.stderr)
         XCTAssertEqual(presented.values.last?.tier, .dev)
         XCTAssertEqual(presented.values.last?.vaults.map(\.path), [vaults + "/shared/llm.yaml", vaults + "/web/dev.yaml"])
@@ -420,7 +447,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
     func testLockCancelsWaitingRequest() throws {
         try startService(deciding: nil)
         let path = try vault("a.env", ["ONE": "v"])
-        let finish = try start(Self.cliPath, ["run", "--file", path, "--", "/usr/bin/env"])
+        let finish = try start(Self.cliPath, ["run", "--file", path, "--reason", "测试", "--", "/usr/bin/env"])
         while presented.values.isEmpty { usleep(20_000) }
         service.lockNow()
         let output = finish()
@@ -432,7 +459,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let stuck = StuckSealer()
         try startService(deciding: .once, sealer: stuck)
         let path = try vault("a.env", ["ONE": "v"])
-        let finish = try start(Self.cliPath, ["run", "--file", path, "--", "/usr/bin/env"])
+        let finish = try start(Self.cliPath, ["run", "--file", path, "--reason", "测试", "--", "/usr/bin/env"])
         XCTAssertEqual(stuck.waiting.wait(timeout: .now() + 5), .success)
         let start = monotonicNow()
         service.lockNow()
@@ -459,7 +486,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let stuck = StuckSealer()
         try startService(deciding: .once, approvalTimeout: 60, sealer: stuck)
         let path = try vault("a.env", ["ONE": "v"])
-        let read = ["run", "--file", path, "--", "/usr/bin/true"]
+        let read = ["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]
         let first = try start(Self.cliPath, read)
         XCTAssertEqual(stuck.waiting.wait(timeout: .now() + 5), .success)
         let second = try start(Self.cliPath, read)
@@ -535,28 +562,28 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try "#!/bin/sh\necho evil \"$0\"\n".write(toFile: evil + "/env", atomically: true, encoding: .utf8)
         XCTAssertEqual(chmod(evil + "/env", 0o755), 0)
 
-        let hijacked = try cli("run", "--file", path, "--", "env", "x", environment: ["PATH": evil + ":/usr/bin:/bin"])
+        let hijacked = try cli("run", "--file", path, "--reason", "测试", "--", "env", "x", environment: ["PATH": evil + ":/usr/bin:/bin"])
         XCTAssertEqual(hijacked.stdout, "evil \(evil)/env\n", hijacked.stderr)
         XCTAssertEqual(presented.values.last?.command, [evil + "/env", "x"])
         XCTAssertEqual(presented.values.last?.typedName, "env")
 
-        _ = try cli("run", "--file", path, "--", "./env", in: evil)
+        _ = try cli("run", "--file", path, "--reason", "测试", "--", "./env", in: evil)
         XCTAssertEqual(presented.values.last?.command, [evil + "/env"])
         XCTAssertEqual(presented.values.last?.typedName, "./env")
-        _ = try cli("run", "--file", path, "--", "/usr/bin/true")
+        _ = try cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/true")
         XCTAssertEqual(presented.values.last?.command, ["/usr/bin/true"])
         XCTAssertNil(presented.values.last?.typedName)
         XCTAssertNil(presented.values.last?.resolvedTarget)
 
         let asked = presented.values.count
-        XCTAssertEqual(try cli("run", "--file", path, "--", "no-such-program").status, 127)
-        XCTAssertEqual(try cli("run", "--file", path, "--", directory).status, 127)
-        XCTAssertEqual(try cli("run", "--file", path, "--", "").status, 2)
+        XCTAssertEqual(try cli("run", "--file", path, "--reason", "测试", "--", "no-such-program").status, 127)
+        XCTAssertEqual(try cli("run", "--file", path, "--reason", "测试", "--", directory).status, 127)
+        XCTAssertEqual(try cli("run", "--file", path, "--reason", "测试", "--", "").status, 2)
         XCTAssertEqual(presented.values.count, asked)
 
         // The program still sees the name it was called by.
         XCTAssertEqual(symlink("/bin/sh", evil + "/multicall"), 0)
-        let named = try cli("run", "--file", path, "--", evil + "/multicall", "-c", "echo $0")
+        let named = try cli("run", "--file", path, "--reason", "测试", "--", evil + "/multicall", "-c", "echo $0")
         XCTAssertEqual(named.stdout, evil + "/multicall\n", named.stderr)
         XCTAssertEqual(presented.values.last?.command.first, evil + "/multicall")
         XCTAssertEqual(presented.values.last?.resolvedTarget, "/bin/sh")
@@ -568,7 +595,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         let path = try vault("a.env", ["ONE": "v"])
         let code = "import os, sys; print(sys.prefix, os.environ['ONE'])"
-        let direct = try cli("run", "--file", path, "--", ".venv/bin/python3", "-c", code, in: directory)
+        let direct = try cli("run", "--file", path, "--reason", "测试", "--", ".venv/bin/python3", "-c", code, in: directory)
         XCTAssertEqual(direct.stdout, directory + "/.venv v\n", direct.stderr)
         let request = try XCTUnwrap(presented.values.last)
         XCTAssertEqual(request.command.first, directory + "/.venv/bin/python3")
@@ -576,7 +603,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertNotEqual(request.resolvedTarget, request.command.first)
 
         let search = directory + "/.venv/bin:/usr/bin:/bin"
-        let found = try cli("run", "--file", path, "--", "python3", "-c", code, environment: ["PATH": search])
+        let found = try cli("run", "--file", path, "--reason", "测试", "--", "python3", "-c", code, environment: ["PATH": search])
         XCTAssertEqual(found.stdout, directory + "/.venv v\n", found.stderr)
     }
 
@@ -591,7 +618,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             symlink("/usr/bin/env", link)
             approvals.decide(request.id, .once)
         }
-        let output = try cli("run", "--file", path, "--", link)
+        let output = try cli("run", "--file", path, "--reason", "测试", "--", link)
         XCTAssertEqual(output.status, 126)
         XCTAssertEqual(output.stdout, "")
         XCTAssertTrue(output.stderr.contains("发生变化"), output.stderr)
@@ -610,7 +637,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let path = try vault("a.env", ["ONE": "v"])
         for first in ["--", ""] {
             let pid = try spawn(
-                Self.cliPath, [first, "run", "--file", path, "--", "/usr/bin/true", "arg"],
+                Self.cliPath, [first, "run", "--file", path, "--reason", "测试", "--", "/usr/bin/true", "arg"],
                 environment: ["KEYOTTER_DATA_DIR=" + directory]
             )
             waitpid(pid, nil, 0)
@@ -628,17 +655,17 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             "BASH_FUNC_printf%%": "() { echo hijacked; }", "GIT_CONFIG_COUNT": "/evil", "GIT_CONFIG_KEY_0": "/evil",
             "GIT_CONFIG_VALUE_0": "/evil", "NODE_PATH": "/evil", "PYTHONUSERBASE": "/evil", "FPATH": "/evil", "MARK": "kept"
         ]
-        let output = try cli("run", "--file", path, "--", "/bin/bash", "-c", "printf '%s\\n' start; /usr/bin/env", environment: hostile)
+        let output = try cli("run", "--file", path, "--reason", "测试", "--", "/bin/bash", "-c", "printf '%s\\n' start; /usr/bin/env", environment: hostile)
         XCTAssertTrue(output.stdout.hasPrefix("start\n"), output.stdout)
         XCTAssertFalse(output.stdout.contains("hijacked") || output.stdout.contains("/evil") || output.stdout.contains("BASH_ENV"))
         XCTAssertTrue(output.stdout.contains("MARK=kept\n") && output.stdout.contains("NODE_OPTIONS=from-vault\n"))
         XCTAssertEqual(presented.values.last?.pristine, false)
 
         // Values that are not valid UTF-8 are removed too.
-        let script = "export BASH_ENV=$(printf '/x\\377'); exec \"$0\" run --file \"$1\" -- /usr/bin/printenv BASH_ENV"
+        let script = "export BASH_ENV=$(printf '/x\\377'); exec \"$0\" run --file \"$1\" --reason test -- /usr/bin/printenv BASH_ENV"
         XCTAssertEqual(try start("/bin/sh", ["-c", script, Self.cliPath, path])().stdout, "")
 
-        XCTAssertEqual(try cli("run", "--file", path, "--only", "ONE", "--pristine", "--", "/usr/bin/env", environment: hostile).stdout, "ONE=v\n")
+        XCTAssertEqual(try cli("run", "--file", path, "--only", "ONE", "--pristine", "--reason", "测试", "--", "/usr/bin/env", environment: hostile).stdout, "ONE=v\n")
         XCTAssertEqual(presented.values.last?.pristine, true)
     }
 
@@ -657,11 +684,11 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let alias = directory + "/alias.env"
         XCTAssertEqual(symlink(a, alias), 0)
 
-        XCTAssertEqual(try inWorker(["run", "--file", a, "--file", b, "--only", "ONLY_A", "--", "/usr/bin/true"], "").stderr, "")
+        XCTAssertEqual(try inWorker(["run", "--file", a, "--file", b, "--only", "ONLY_A", "--reason", "测试", "--", "/usr/bin/true"], "").stderr, "")
         XCTAssertEqual(presented.values.last?.vaults, [.init(path: a, keys: ["ONLY_A"])])
         XCTAssertEqual(service.status.grants.map(\.vaultPath), [a], "an unused vault must not be granted")
 
-        let output = try inWorker(["run", "--file", a, "--file", b, "--file", alias, "--", "/usr/bin/printenv", "SHARED"], "")
+        let output = try inWorker(["run", "--file", a, "--file", b, "--file", alias, "--reason", "测试", "--", "/usr/bin/printenv", "SHARED"], "")
         XCTAssertEqual(output.stdout, "from-a\n", output.stderr)
         XCTAssertEqual(presented.values.last?.vaults.map(\.path), [b, a])
     }
@@ -689,7 +716,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once, sopsPath: wrapper, helperPath: helper)
         let path = try vault("a.env", ["ONE": "v"])
         let interference = ["SOPS_AGE_KEY": "bogus", "SOPS_AGE_KEY_FILE": "/nonexistent"]
-        let output = try cli("run", "--file", path, "--", "/usr/bin/printenv", "ONE", environment: interference)
+        let output = try cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/printenv", "ONE", environment: interference)
         XCTAssertEqual(output.stdout, "v\n", output.stderr)
 
         let read = { (name: String) in try String(contentsOfFile: self.directory + "/" + name, encoding: .utf8) }

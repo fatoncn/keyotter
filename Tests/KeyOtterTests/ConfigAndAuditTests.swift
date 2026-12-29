@@ -249,7 +249,7 @@ final class ConfigTests: MultiKeyTestCase {
     /// Prints the variables that were injected.
     private func read(_ files: String..., only: String? = nil) throws -> Output {
         try start(
-            Self.cliPath, ["run"] + files.flatMap { ["--file", $0] } + (only.map { ["--only", $0] } ?? []) + ["--pristine", "--", "/usr/bin/env"], directory: project
+            Self.cliPath, ["run"] + files.flatMap { ["--file", $0] } + (only.map { ["--only", $0] } ?? []) + ["--pristine", "--reason", "测试", "--", "/usr/bin/env"], directory: project
         )()
     }
 
@@ -321,7 +321,7 @@ final class ConfigTests: MultiKeyTestCase {
                     XCTAssertEqual(try set(file, "URL", "u", "--risk", "config").stderr, "")
                 }
                 XCTAssertEqual(try keyotter(["keys"] + project, "").stdout, "URL [config]\n")
-                XCTAssertEqual(try keyotter(["run"] + project + ["--pristine", "--", "/usr/bin/env"], "").stdout, "URL=u\n")
+                XCTAssertEqual(try keyotter(["run"] + project + ["--pristine", "--reason", "测试", "--", "/usr/bin/env"], "").stdout, "URL=u\n")
                 XCTAssertEqual(try keyotter(["set", "--name", "示例"] + project + ["--risk", "config", "OTHER"], "o").stderr, "")
                 XCTAssertEqual(try policy().configs, [file: ["URL": "u", "OTHER": "o"]], "not split in two")
                 // With the directory there, the volume itself knows that the two are one.
@@ -422,7 +422,7 @@ final class ConfigTests: MultiKeyTestCase {
             size = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: store.auditLog.path)[.size] as? Int)
         }
         let running = try (0..<8).map { worker in
-            try start("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do '\(Self.cliPath)' run --file a.yaml --only K\(worker) -- /usr/bin/true || exit 1; done"], directory: project)
+            try start("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do '\(Self.cliPath)' run --file a.yaml --only K\(worker) --reason test -- /usr/bin/true || exit 1; done"], directory: project)
         }
         for output in running.map({ $0() }) { XCTAssertEqual([output.stderr, "\(output.status)"], ["", "0"]) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.auditLog.previousPath))
