@@ -218,7 +218,7 @@ enum UnixSocket {
     }
 }
 
-/// Accepts connections and runs each on its own thread, because approvals block for up to two minutes.
+/// Accepts connections and runs each on its own thread, so that one waiting for approval does not hold up the others.
 final class SocketServer: @unchecked Sendable {
     private static let maximumConnections = 64
     private let fd: Int32
@@ -289,8 +289,8 @@ public struct AgentClient {
             throw Self.notRunning
         }
         defer { close(fd) }
-        // Longer than the approval queue keeps a request, so that its own error arrives first.
-        UnixSocket.setTimeout(3660, on: fd)
+        // An hour in the approval queue, a minute for Touch ID and another to finish, so that the agent's own error arrives first.
+        UnixSocket.setTimeout(3720, on: fd)
         let server = try Peer(socket: fd)
         guard server.euid == geteuid(), trust(server) else { throw KeyOtterError("socket 另一端不是配套的 KeyOtter.app，已中止") }
         try Frame.send(request, to: fd)

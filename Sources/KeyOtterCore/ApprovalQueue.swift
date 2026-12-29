@@ -97,8 +97,8 @@ public enum ApprovalDecision: Equatable, Sendable {
 }
 
 /// Strict FIFO: one request is presented at a time, and it stays at the head until authentication
-/// has finished. Each one gets its full time to be read, however long it waited for its turn. Callers block on
-/// their own thread and always return by a deadline.
+/// has finished. The time to read a request starts when it is presented, but ends at `longestWait` after it was
+/// queued at the latest. Callers block on their own thread. Authentication and what follows it come on top.
 public final class ApprovalQueue: @unchecked Sendable {
     /// Called off the main thread with the request to present, or nil when the current one is done.
     public var onPresent: (@Sendable (ApprovalRequest?) -> Void)?

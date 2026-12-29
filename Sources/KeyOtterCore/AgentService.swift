@@ -637,6 +637,7 @@ public final class AgentService: @unchecked Sendable {
     // MARK: Approval
 
     private static let lockedError = KeyOtterError("请求已取消：KeyOtter 被锁定", outcome: .locked)
+    private static let abandonedError = KeyOtterError("调用方已退出", outcome: .cancelled)
 
     /// Decrypted values by vault path. Empty for operations that read none.
     private typealias VaultValues = [String: [String: String]]
@@ -650,6 +651,7 @@ public final class AgentService: @unchecked Sendable {
         _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues {
         let generation = lock.withLock { lockGeneration }
+        let isAbandoned: @Sendable () -> Bool = { Self.isDisconnected(fd) }
         func reuse() throws -> VaultValues? {
             let values = try reuseGrants(for: request, of: vaults, body)
             guard let values else { return nil }
@@ -658,14 +660,16 @@ public final class AgentService: @unchecked Sendable {
             return values
         }
         return try reuse() ?? approvals.perform(
-            request, timeout: approvalTimeout, isAbandoned: { Self.isDisconnected(fd) },
+            request, timeout: approvalTimeout, isAbandoned: isAbandoned,
             shortcut: reuse,
             authorize: { scope, duration, remaining in
                 let reason = ApprovalSummary(request).authenticationReason
                 // Whoever allows it at the last moment still has time for Touch ID.
                 let timeout = max(remaining, min(approvalTimeout, 60))
-                let secret = try unseal(sealed, reason: reason, timeout: timeout, generation: generation)
+                let secret = try unseal(sealed, reason: reason, timeout: timeout, generation: generation, isAbandoned: isAbandoned)
                 defer { finish(with: secret) }
+                // Touch ID may have succeeded just before the prompt was withdrawn. Nobody is left to act for.
+                if isAbandoned() { throw Self.abandonedError }
                 (record.event.auth, record.event.result) = (.touchID, .granted)
                 (record.event.scope, record.event.duration) = (scope, scope == .once ? nil : duration.shortName)
                 let target = try admit(secret, for: request, scope: scope, duration: duration, generation: generation)
@@ -684,20 +688,25 @@ public final class AgentService: @unchecked Sendable {
         lock.withLock { inFlight[ObjectIdentifier(secret)] = nil }
     }
 
+    /// - Parameter isAbandoned: must not block. Never called again once this has returned.
     private func unseal(
-        _ sealed: SealedKey, reason: String, timeout: TimeInterval, generation: Int
+        _ sealed: SealedKey, reason: String, timeout: TimeInterval, generation: Int, isAbandoned: @escaping @Sendable () -> Bool = { false }
     ) throws -> SecretBuffer {
+        if isAbandoned() { throw Self.abandonedError }
         let cancellation = UnsealCancellation()
         try lock.withLock {
             guard generation == lockGeneration else { throw Self.lockedError }
             pendingUnseals[ObjectIdentifier(cancellation)] = cancellation
         }
         defer { lock.withLock { pendingUnseals[ObjectIdentifier(cancellation)] = nil } }
+        let watch = CallerWatch(isAbandoned: isAbandoned, cancellation)
+        defer { watch.stop() }
         let start = monotonicNow()
         do {
             return try sealer.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
         } catch {
             guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
+            if watch.hasFired || isAbandoned() { throw Self.abandonedError }
             // Otherwise it looks as if the user had cancelled.
             throw monotonicNow() - start < timeout ? error : KeyOtterError("等待 Touch ID 确认超时，已自动取消", outcome: .timeout)
         }
@@ -797,6 +806,39 @@ public final class AgentService: @unchecked Sendable {
         var byte: UInt8 = 0
         let count = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
         return count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    }
+}
+
+/// Withdraws a pending authentication prompt when the caller goes away.
+private final class CallerWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let timer = DispatchSource.makeTimerSource(queue: .global())
+    private var (isStopped, isAbandoned) = (false, false)
+
+    init(isAbandoned check: @escaping @Sendable () -> Bool, _ cancellation: UnsealCancellation) {
+        timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        timer.setEventHandler { [weak self] in
+            guard let self, fires(check) else { return }
+            timer.cancel()
+            cancellation.cancel()
+        }
+        timer.resume()
+    }
+
+    var hasFired: Bool { lock.withLock { isAbandoned } }
+
+    /// Checks under the lock, so that after `stop` nothing reads a descriptor that may be closed and in use again.
+    private func fires(_ check: () -> Bool) -> Bool {
+        lock.withLock {
+            guard !isStopped, !isAbandoned, check() else { return false }
+            isAbandoned = true
+            return true
+        }
+    }
+
+    func stop() {
+        lock.withLock { isStopped = true }
+        timer.cancel()
     }
 }
 

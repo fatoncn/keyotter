@@ -417,6 +417,74 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(output.stderr.contains("被锁定"), output.stderr)
     }
 
+    private func waitUntil(_ what: String, within seconds: TimeInterval = 10, line: UInt = #line, _ condition: () -> Bool) {
+        let deadline = monotonicNow() + seconds
+        while !condition() {
+            guard monotonicNow() < deadline else { return XCTFail("timed out: \(what)", line: line) }
+            usleep(1000)
+        }
+    }
+
+    /// Ends the CLI behind the request presented last, as an agent does whose tool call timed out.
+    private func killLastCaller() throws {
+        XCTAssertEqual(kill(try XCTUnwrap(presented.values.last).chain[0].identity.pid, SIGKILL), 0)
+    }
+
+    func testCallerThatLeavesWithdrawsAPendingTouchIDPrompt() throws {
+        let stuck = StuckSealer()
+        try startService(deciding: .once, approvalTimeout: 60, sealer: stuck)
+        let path = try vault("a.env", ["ONE": "v"])
+        let read = ["run", "--file", path, "--", "/usr/bin/true"]
+        let first = try start(Self.cliPath, read)
+        XCTAssertEqual(stuck.waiting.wait(timeout: .now() + 5), .success)
+        let second = try start(Self.cliPath, read)
+        waitUntil("the second in the queue") { service.approvals.count == 2 }
+        XCTAssertEqual(presented.values.count, 1)
+
+        try killLastCaller()
+        _ = first()
+        waitUntil("the second request", within: 2) { presented.values.count == 2 }
+        XCTAssertEqual(service.approvals.count, 1)
+        waitUntil("the log") { (try? service.auditLog.entries(limit: 1))?.events.first?.result == .cancelled }
+
+        service.lockNow()
+        XCTAssertTrue(second().stderr.contains("被锁定"))
+    }
+
+    func testTouchIDAfterTheCallerLeftChangesNothing() throws {
+        /// Succeeds when told to, even after the prompt was withdrawn.
+        struct LateSealer: KeySealer {
+            let inner = InMemoryKeySealer()
+            let waiting = DispatchSemaphore(value: 0)
+            let touch = DispatchSemaphore(value: 0)
+            func seal(_ secret: SecretBuffer, recipient: String) throws -> SealedKey { try inner.seal(secret, recipient: recipient) }
+            func unseal(
+                _ sealed: SealedKey, reason: String, timeout: TimeInterval, cancellation: UnsealCancellation
+            ) throws -> SecretBuffer {
+                waiting.signal()
+                touch.wait()
+                return try inner.unseal(sealed, reason: reason, timeout: timeout, cancellation: cancellation)
+            }
+        }
+        let late = LateSealer()
+        // Would leave a grant that covers later requests as well.
+        try startService(deciding: .allow(.host), sealer: late)
+        let path = try vault("a.env", ["ONE": "old"])
+        let before = try Data(contentsOf: URL(fileURLWithPath: path))
+        let finish = try start(Self.cliPath, ["set", "--name", "示例", "--file", path, "ONE"], input: "new")
+        XCTAssertEqual(late.waiting.wait(timeout: .now() + 5), .success)
+        try killLastCaller()
+        _ = finish()
+
+        late.touch.signal()
+        waitUntil("the end of the request") { service.approvals.isEmpty }
+        XCTAssertEqual(late.inner.unsealCount, 1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), before)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(service.status.state, .locked)
+        waitUntil("the log") { (try? service.auditLog.entries(limit: 1))?.events.first?.result == .cancelled }
+    }
+
     func testMasterKeyCreatedElsewhereIsNoticed() throws {
         let store = KeyStore(directory: directory)
         service = AgentService(store: store, sealer: sealer, sops: SopsAdapter(), trust: { _ in true })
