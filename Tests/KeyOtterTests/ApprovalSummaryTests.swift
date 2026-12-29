@@ -368,6 +368,38 @@ final class ApprovalSummaryTests: XCTestCase {
         }
     }
 
+    func testNamesWithBracketsOfTheirOwnStayBalanced() {
+        let bindings = [VaultBinding("personal-secrets", "/v"), VaultBinding("work", "/w")]
+        let text = { (label: String, path: String, keys: [String]) in
+            var grant = self.grant(keys, label: label, path: path, secondsLeft: 89 * 86400)
+            grant.isDormant = true
+            let row = grant.compactSummary(in: bindings)
+            XCTAssertLessThanOrEqual(row.count, 60, row)
+            var depth = 0
+            for character in row {
+                depth += character == "（" ? 1 : character == "）" ? -1 : 0
+                XCTAssertGreaterThanOrEqual(depth, 0, row)
+            }
+            XCTAssertEqual(depth, 0, row)
+            return row
+        }
+        let (one, four) = (["IMAP_WORK_PASSWORD"], ["A", "B", "C", "D"])
+        let (short, deep) = ("/w/dev.yaml", "/v/env/staging/backend/api.yaml")
+        XCTAssertEqual(text("项目 web（开发）（Visual Studio Code）", short, one), "项目 web（Visual Studio Code） · work:dev [IMAP…] · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("项目 my-long-workspace-name（Code（Beta））", deep, one), "项目 my-l…ame（Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("项目 （测试）客户端（Visual Studio Code）", deep, one), "项目 …端（Visua…Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
+        let names = ["web", "web（开发）", "（测试）客户端", "（a）（b）", "（只有括号的名称）", "a（b（c）d）e", String(repeating: "长（名）", count: 9)]
+        for project in names {
+            for program in names + ["Code（Beta）", "Visual Studio Code"] {
+                for path in [short, deep, "/x/another-one/a-file-with-a-long-name.yaml"] {
+                    for label in ["项目 \(project)（\(program)）", "整个 \(program)\(project)", "\(program) 会话"] {
+                        for keys in [one, four] { _ = text(label, path, keys) }
+                    }
+                }
+            }
+        }
+    }
+
     func testCompactSummaryNeverExceedsItsLimit() {
         let long = String(repeating: "很长LONG_", count: 40)
         for keys in [["A"], [long], (0..<999).map { "\(long)\($0)" }] {

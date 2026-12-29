@@ -255,17 +255,34 @@ extension AgentStatus.Grant {
     /// Cuts the name in "整个 name" or "项目 name（program）", not the word before it. The program is cut only when next to
     /// nothing is left of the project, and never loses just one of its brackets.
     private static func shortenedLabel(_ label: String, to limit: Int) -> String {
-        guard label.count > limit, let space = label.firstIndex(of: " ") else { return DisplayText.shortened(label, to: limit) }
+        guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
         let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
-        guard kind.count <= 3, limit >= kind.count + 3 else { return DisplayText.shortened(label, to: limit) }
+        guard kind.count <= 3, limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
         if kind == "项目 ", let bracket = openingBracket(in: name) {
             let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
             let room = limit - kind.count - 2
-            let projectRoom = min(project.count, max(3, room - program.count))
-            guard room > projectRoom else { return kind + DisplayText.shortened(project, to: limit - kind.count) }
-            return "\(kind)\(DisplayText.shortened(project, to: projectRoom))（\(DisplayText.shortened(program, to: room - projectRoom))）"
+            let shortProject = shortenedComponent(project, to: max(3, room - program.count))
+            guard room > shortProject.count else { return kind + shortenedComponent(project, to: limit - kind.count) }
+            let shortProgram = shortenedComponent(program, to: room - shortProject.count)
+            // The program may have lost more than it had to, which leaves room for more of the project.
+            let longerProject = shortenedComponent(project, to: room - shortProgram.count)
+            return "\(kind)\(longerProject.count > shortProject.count ? longerProject : shortProject)（\(shortProgram)）"
         }
-        return kind + DisplayText.shortened(name, to: limit - kind.count)
+        return kind + shortenedComponent(name, to: limit - kind.count)
+    }
+
+    /// Leaves out what is in brackets at the end first, and never leaves one bracket without the other.
+    private static func shortenedComponent(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        if let bracket = openingBracket(in: text), bracket > text.startIndex { return shortenedComponent(String(text[..<bracket]), to: limit) }
+        var result = Array(DisplayText.shortened(text, to: limit))
+        var (open, unmatched): ([Int], [Int]) = ([], [])
+        for (index, character) in result.enumerated() {
+            if character == "（" { open.append(index) }
+            if character == "）", open.popLast() == nil { unmatched.append(index) }
+        }
+        for index in (open + unmatched).sorted(by: >) { result.remove(at: index) }
+        return String(result)
     }
 
     /// The one that belongs to the closing bracket at the end. Both names may have brackets of their own.

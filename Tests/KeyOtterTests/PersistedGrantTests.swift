@@ -246,10 +246,10 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         // Signed by Apple, so it has an identifier.
         host = try launch("/bin/sleep", ["60"])
         let (started, goOn, done) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
-        let result = Recorder<AgentStatus>()
+        let (result, waited) = (Recorder<AgentStatus>(), Recorder<DispatchTimeoutResult>())
         onLookup.append {
             started.signal()
-            _ = goOn.wait(timeout: .now() + 20)
+            waited.append(goOn.wait(timeout: .now() + 20))
         }
         DispatchQueue.global().async { [service] in
             if let status = service?.status { result.append(status) }
@@ -261,6 +261,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         try assertRead(windows: 1, unseals: 1)
         goOn.signal()
         XCTAssertEqual(done.wait(timeout: .now() + 20), .success)
+        XCTAssertEqual(waited.values, [.success], "the read did not have to wait for the lookup")
 
         let during = try XCTUnwrap(result.values.first).grants
         XCTAssertEqual(during.map(\.programIdentifier), ["com.example.ide"], "as it was when it was asked for")
