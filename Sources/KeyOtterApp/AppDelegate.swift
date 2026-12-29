@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier == SelfUpdater.expectedBundleIdentifier {
             DispatchQueue.global(qos: .utility).async {
                 SelfUpdater.cleanupStaleArtifacts(beside: bundleURL)
+                SelfUpdater.cleanupStaleStagingDirectories()
             }
         }
         updateReminder.start()

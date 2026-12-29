@@ -813,6 +813,85 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertFalse(errText.contains(directory), "Error log must not leak local paths")
     }
 
+    private func makeSwap(_ name: String) throws -> (target: URL, new: URL, old: URL, staging: URL) {
+        let dir = URL(fileURLWithPath: directory).appendingPathComponent(name)
+        let swap = (
+            target: dir.appendingPathComponent("KeyOtter.app"), new: dir.appendingPathComponent(".KeyOtter.app.new.5"),
+            old: dir.appendingPathComponent(".KeyOtter.app.old.5"), staging: dir.appendingPathComponent("staging")
+        )
+        for url in [swap.target, swap.new, swap.staging] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        try Data("current".utf8).write(to: swap.target.appendingPathComponent("ver"))
+        try Data("new".utf8).write(to: swap.new.appendingPathComponent("ver"))
+        return swap
+    }
+
+    private func version(of app: URL) -> String? { try? String(contentsOf: app.appendingPathComponent("ver"), encoding: .utf8) }
+
+    private func finishedPID() throws -> pid_t {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try child.run()
+        child.waitUntilExit()
+        return child.processIdentifier
+    }
+
+    func testReplacementDoesNotNestIntoALeftoverBackup() throws {
+        let pid = try finishedPID()
+        let elsewhere = URL(fileURLWithPath: directory).appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        for isLink in [false, true] {
+            let swap = try makeSwap("leftover-\(isLink)")
+            if isLink {
+                XCTAssertEqual(symlink(elsewhere.path, swap.old.path), 0)
+            } else {
+                try FileManager.default.createDirectory(at: swap.old, withIntermediateDirectories: true)
+                try Data("older".utf8).write(to: swap.old.appendingPathComponent("ver"))
+            }
+            let helper = try SelfUpdater.launchReplacementHelper(
+                oldPID: pid, targetAppPath: swap.target.path, newSiblingPath: swap.new.path, oldBackupPath: swap.old.path,
+                stagingDirPath: swap.staging.path, openExecutable: "/usr/bin/true", maxWaitTenths: 10
+            )
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus, 0)
+            XCTAssertEqual(version(of: swap.target), "new")
+            XCTAssertEqual(version(of: swap.old), "current")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: swap.old.path), ["ver"], "not nested")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [], "a link is replaced, not followed")
+    }
+
+    func testReplacementSaysWhyItGaveUp() throws {
+        let run = { (swap: (target: URL, new: URL, old: URL, staging: URL), pid: pid_t, open: String) throws -> String in
+            let pipe = Pipe()
+            let helper = try SelfUpdater.launchReplacementHelper(
+                oldPID: pid, targetAppPath: swap.target.path, newSiblingPath: swap.new.path, oldBackupPath: swap.old.path,
+                stagingDirPath: swap.staging.path, openExecutable: open, maxWaitTenths: 2, standardError: pipe
+            )
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus, 1)
+            XCTAssertFalse(text.contains(self.directory), "no local paths")
+            XCTAssertEqual(self.version(of: swap.target), "current")
+            return text
+        }
+        XCTAssertEqual(
+            try run(makeSwap("alive"), getpid(), "/usr/bin/false"),
+            "KeyOtter.updater: previous process did not exit in time; update abandoned\n"
+        )
+
+        // KeyOtter has quit by then, so it has to come back even though there is nothing to install.
+        let opened = URL(fileURLWithPath: directory).appendingPathComponent("opened")
+        let open = URL(fileURLWithPath: directory).appendingPathComponent("open")
+        try Data("#!/bin/sh\nprintf '%s' \"$*\" > '\(opened.path)'\n".utf8).write(to: open)
+        XCTAssertEqual(chmod(open.path, 0o755), 0)
+        let swap = try makeSwap("no-new")
+        try FileManager.default.removeItem(at: swap.new)
+        XCTAssertTrue(try run(swap, finishedPID(), open.path).contains("staged app is missing"))
+        XCTAssertEqual(try String(contentsOf: opened, encoding: .utf8), "-g \(swap.target.path)")
+    }
+
     // MARK: - 7. Non-Poisoning SIGTERM Signal Handling
 
     func testTerminationSignalDoesNotPoisonChildProcesses() throws {
@@ -947,7 +1026,136 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: foreignOld.path))
     }
 
-    // MARK: - 9. End-to-End Successful Pre-Flight + Staging
+    func testStartupCleanupRemovesOnlyAbandonedStagingDirectories() throws {
+        let base = directory + "/tmp"
+        let now = Date()
+        let make = { (name: String, content: [String], age: TimeInterval) in
+            let path = base + "/" + name
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            for item in content { try Data("x".utf8).write(to: URL(fileURLWithPath: path + "/" + item)) }
+            try FileManager.default.setAttributes([.modificationDate: now - age], ofItemAtPath: path)
+        }
+        try make("ko-upd-aB3dE6", [], 3700)
+        try make("ko-upd-full00", ["release.zip", "extracted"], 7200)
+
+        try make("ko-upd-recent", [], 3500)
+        try make("ko-upd-future", [], -7200)
+        try make("ko-upd-foreig", ["release.zip", "notes.txt"], 7200)
+        try make("ko-upd-toolong", [], 7200)
+        try make("ko-upd-a.b-c_", [], 7200)
+        try make("ko-other00", [], 7200)
+        try make("target", [], 7200)
+        try Data("x".utf8).write(to: URL(fileURLWithPath: base + "/ko-upd-file00"))
+        try FileManager.default.setAttributes([.modificationDate: now - 7200], ofItemAtPath: base + "/ko-upd-file00")
+        XCTAssertEqual(symlink(base + "/target", base + "/ko-upd-link00"), 0)
+        // The link itself is old enough as well, so only its type protects it.
+        var times = [timeval(tv_sec: Int(now.timeIntervalSince1970) - 7200, tv_usec: 0), timeval(tv_sec: Int(now.timeIntervalSince1970) - 7200, tv_usec: 0)]
+        XCTAssertEqual(lutimes(base + "/ko-upd-link00", &times), 0)
+
+        SelfUpdater.cleanupStaleStagingDirectories(in: base, now: now)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: base)), [
+            "ko-upd-recent", "ko-upd-future", "ko-upd-foreig", "ko-upd-toolong", "ko-upd-a.b-c_", "ko-other00", "target",
+            "ko-upd-file00", "ko-upd-link00"
+        ])
+        SelfUpdater.cleanupStaleStagingDirectories(in: base + "/missing", now: now)
+    }
+
+    // MARK: - 9. C Interoperability
+
+    func testSecureTempDirectoryIsUsable() throws {
+        for _ in 0..<100 {
+            let url = try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory)
+            XCTAssertEqual(url.deletingLastPathComponent().path, URL(fileURLWithPath: directory).path)
+            XCTAssertTrue(url.lastPathComponent.hasPrefix("ko-upd-"))
+            XCTAssertFalse(url.lastPathComponent.contains("X" + "XXXXX"))
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o7777, 0o700)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory).count, 100)
+        XCTAssertThrowsError(try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory + "/missing")) {
+            XCTAssertEqual($0.localizedDescription, "创建临时目录失败：\(String(cString: strerror(ENOENT)))")
+        }
+    }
+
+    func testSecureTempDirectoryReportsTheChmodErrorAndLeavesNothing() throws {
+        for isAlreadyGone in [false, true] {
+            XCTAssertThrowsError(try SelfUpdater.makeSecureTempDirectory(prefix: "ko-upd-", in: directory) { path, mode in
+                XCTAssertEqual(mode, 0o700)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+                // Makes the cleanup fail too, with an `errno` of its own.
+                if isAlreadyGone { XCTAssertEqual(rmdir(path), 0) }
+                errno = EPERM
+                return -1
+            }) {
+                XCTAssertEqual($0.localizedDescription, "设置临时目录权限失败：\(String(cString: strerror(EPERM)))")
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        }
+    }
+
+    /// Enough entries for several `readdir` buffers; run with `--sanitize=address` it also proves that no read leaves them.
+    func testTreeCheckReadsLargeDirectoriesCompletely() throws {
+        let root = directory + "/tree"
+        try FileManager.default.createDirectory(atPath: root + "/sub", withIntermediateDirectories: true)
+        for index in 0..<1600 {
+            let name = index % 100 == 0 ? String(repeating: "n", count: 240) + "\(index)" : "f\(index)"
+            XCTAssertTrue(FileManager.default.createFile(atPath: root + "/sub/" + name, contents: nil))
+        }
+        var seen = 0
+        try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root) {
+            let entry = readdir($0)
+            if entry != nil { seen += 1 }
+            return entry
+        }
+        XCTAssertEqual(seen, 1600 + 1 + 4, "all files, sub, and . and .. twice")
+
+        XCTAssertEqual(symlink("/etc/passwd", root + "/sub/link"), 0)
+        XCTAssertThrowsError(try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root)) {
+            XCTAssertEqual($0 as? SelfUpdateError, .unsafeBundleEntry(root + "/sub/link"))
+        }
+    }
+
+    func testTreeCheckRejectsADirectoryItCannotReadToTheEnd() throws {
+        let root = directory + "/tree"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        for index in 0..<5 { XCTAssertTrue(FileManager.default.createFile(atPath: root + "/f\(index)", contents: nil)) }
+        var calls = 0
+        XCTAssertThrowsError(try SelfUpdater.verifyTreeHasOnlyRegularFilesAndDirectories(at: root) {
+            calls += 1
+            if calls < 4 { return readdir($0) }
+            errno = EIO
+            return nil
+        }) {
+            guard case .unexpectedArchiveLayout(let detail) = $0 as? SelfUpdateError else { return XCTFail("\($0)") }
+            XCTAssertTrue(detail.contains(String(cString: strerror(EIO))), detail)
+        }
+        XCTAssertEqual(calls, 4)
+    }
+
+    /// Given an array with `&`, `mkdtemp` returns a pointer that is dangling as soon as the call is over. Whether an optimized build then reads
+    /// garbage depends on the compiler version, so the source is checked as well.
+    func testNoSourceKeepsAPointerFromMkdtemp() throws {
+        let pattern = try NSRegularExpression(pattern: #"mkdtemp\s*\(\s*&"#)
+        let matches = { (text: String) in pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+        XCTAssertTrue(matches("String(cString: mkdtemp" + "(&template))"))
+        XCTAssertTrue(matches("let created = mkdtemp" + "( &template )"))
+        XCTAssertFalse(matches("mkdtemp" + "(start)"))
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var users: Set<String> = []
+        for folder in ["Sources", "Tests"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil))
+            for case let file as URL in files where file.pathExtension == "swift" {
+                let text = try String(contentsOf: file, encoding: .utf8)
+                if text.contains("mkdtemp" + "(start)") { users.insert(file.lastPathComponent) }
+                XCTAssertFalse(matches(text), "\(file.lastPathComponent): use withUnsafeMutableBufferPointer and copy the path inside")
+            }
+        }
+        XCTAssertTrue(users.isSuperset(of: ["SelfUpdater.swift", "Support.swift"]), "the scan found the sources")
+    }
+
+    // MARK: - 10. End-to-End Successful Pre-Flight + Staging
 
     func testPerformUpdateSucceedsEndToEndAndStopsWhenADownloadFails() async throws {
         let key = Curve25519.Signing.PrivateKey()

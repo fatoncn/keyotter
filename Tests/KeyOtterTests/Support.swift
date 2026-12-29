@@ -154,13 +154,23 @@ struct Output {
     let stderr: String
 }
 
+/// A new directory with a short path, which is copied while the buffer that `mkdtemp` wrote it to is still alive.
+func makeTestDirectory() throws -> String {
+    var template = Array("/private/tmp/ko-XXXXXX".utf8CString)
+    return try template.withUnsafeMutableBufferPointer { buffer in
+        guard let start = buffer.baseAddress, mkdtemp(start) != nil else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return String(cString: start)
+    }
+}
+
 class TemporaryDirectoryTestCase: XCTestCase {
     /// Short, because socket paths are limited to 103 bytes.
     private(set) var directory = ""
 
     override func setUpWithError() throws {
-        var template = Array("/private/tmp/ko-XXXXXX".utf8CString)
-        directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
+        directory = try makeTestDirectory()
     }
 
     override func tearDownWithError() throws { try FileManager.default.removeItem(atPath: directory) }
