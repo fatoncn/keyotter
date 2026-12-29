@@ -345,7 +345,8 @@ final class PersistedGrantTests: PersistedGrantTestCase {
     func testLocksKeepSavedGrantsAndRevocationsDoNot() throws {
         try assertRead(windows: 1, unseals: 1)
         decide(.allow(.project, .twoHours))
-        XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "ONE", input: "canary-1", in: project).status, 0)
+        // A new variable: the same value within the same second leaves the file, and so the grant, as it was.
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "THREE", input: "canary-3", in: project).status, 0)
         XCTAssertEqual(service.status.state, .unlocked)
         decide(.allow(.project, .ninetyDays))
         try assertRead(windows: 1, unseals: 1)
@@ -376,7 +377,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
             XCTAssertEqual(service.status.grants, [])
             XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
-            XCTAssertEqual(try events(.revoke).last?.keys, ["ONE", "TWO"])
+            XCTAssertEqual(try events(.revoke).last?.keys, used.count == 2 ? ["ONE", "THREE", "TWO"] : ["ONE", "TWO"])
             decide(.allow(.project, .ninetyDays))
         }
         try assertRead(windows: 1, unseals: 1)
@@ -435,7 +436,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         // By the app itself.
         try assertRead(windows: 1, unseals: 1)
         decide(.once)
-        XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "TWO", input: "canary-2", in: project).status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "TWO", input: "canary-3", in: project).status, 0)
         XCTAssertEqual(savedKeys(), [])
         decide(.allow(.project, .ninetyDays))
         try assertRead(windows: 1, unseals: 1)
