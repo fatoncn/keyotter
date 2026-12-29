@@ -837,7 +837,7 @@ func showStatus() throws {
     print("默认预选范围：\(config.preselectedScope.title)\(config.preselectedScope == KeyOtterConfig.standardScope ? "（默认）" : "")")
     for grant in status.grants {
         let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
-        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)")
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)\(grant.programNote.map { " · " + $0 } ?? "")")
     }
 }
 

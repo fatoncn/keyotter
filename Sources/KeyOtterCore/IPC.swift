@@ -90,6 +90,8 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public var isUnlimited: Bool?
         /// Approved before the app was restarted; the next read brings it back after Touch ID.
         public var isDormant: Bool?
+        /// The signing identifier of the program that a saved grant is bound to. `label` may show the application's name instead.
+        public var programIdentifier: String?
     }
     public struct Key: Codable, Equatable, Sendable {
         public let name: String

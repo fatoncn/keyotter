@@ -61,11 +61,17 @@ public struct ApprovalSummary {
     /// `project/dev.yaml` in a vault directory becomes "project / dev", or "work · project / dev" when "work" is not the
     /// only one; anything elsewhere keeps its path.
     public static func label(forVault path: String, in bindings: [VaultBinding], home: String = userHomeDirectory()) -> VaultLabel {
-        for binding in bindings {
-            guard let relative = VaultBinding.relativePath(of: path, below: binding.path) else { continue }
-            return VaultLabel(name: name(ofVault: relative, in: bindings.count > 1 ? binding.name : nil), isExternal: false)
+        guard let (binding, relative) = location(ofVault: path, in: bindings) else {
+            return VaultLabel(name: DisplayText.path(path, home: home), isExternal: true)
         }
-        return VaultLabel(name: DisplayText.path(path, home: home), isExternal: true)
+        return VaultLabel(name: name(ofVault: relative, in: bindings.count > 1 ? binding.name : nil), isExternal: false)
+    }
+
+    fileprivate static func location(ofVault path: String, in bindings: [VaultBinding]) -> (binding: VaultBinding, relativePath: String)? {
+        for binding in bindings {
+            if let relative = VaultBinding.relativePath(of: path, below: binding.path) { return (binding, relative) }
+        }
+        return nil
     }
 
     public static func name(ofVault relativePath: String, in vaultName: String?) -> String {
@@ -180,6 +186,35 @@ public struct ApprovalSummary {
     }
 }
 
+/// A vault's path for the menu: `work:web/dev`, without "work:" when that is the only vault directory. The file's name is
+/// what tells vaults apart, so it goes last.
+private struct CompactPath {
+    private let vaultName: String
+    private let file: String
+    /// From the full path to the one with only the file's directories left out, marked by "…/".
+    let folded: [String]
+    /// Without any directory. A file outside every vault directory keeps the mark, so that it is not taken for one inside.
+    let bare: String
+
+    init(_ path: String, in bindings: [VaultBinding]) {
+        let location = ApprovalSummary.location(ofVault: path, in: bindings)
+        let prefix = location.map { bindings.count > 1 ? $0.binding.name + ":" : "" } ?? ""
+        let full = location.map { DisplayText.plain(($0.relativePath as NSString).deletingPathExtension) } ?? DisplayText.path(path)
+        let parts = full.split(separator: "/")
+        vaultName = prefix
+        file = (location == nil ? "…/" : "") + (parts.last ?? "")
+        folded = [prefix + full] + parts.indices.dropFirst().filter { parts[$0] != "…" }.map { prefix + "…/" + parts[$0...].joined(separator: "/") }
+        bare = prefix + file
+    }
+
+    func fitted(to limit: Int) -> String {
+        if let path = (folded + [bare]).first(where: { $0.count <= limit }) { return path }
+        let fileRoom = min(file.count, max(limit - vaultName.count, limit / 2))
+        guard !vaultName.isEmpty, limit - fileRoom > 1 else { return DisplayText.shortened(file, to: limit) }
+        return DisplayText.shortened(String(vaultName.dropLast()), to: limit - fileRoom - 1) + ":" + DisplayText.shortened(file, to: fileRoom)
+    }
+}
+
 /// Short texts about active grants for `keyotter status`, and shorter ones for the menu.
 extension AgentStatus.Grant {
     public func summary(in bindings: [VaultBinding]) -> String {
@@ -189,21 +224,78 @@ extension AgentStatus.Grant {
     }
 
     /// The longest `compactSummary`, in characters.
-    static let compactLimit = 48
+    static let compactLimit = 60
 
-    /// For the menu, whose width follows its longest item: variables are counted, only the largest unit of time is
-    /// shown, and the names share what is left of `compactLimit`.
+    /// For the menu, whose width follows its longest item: variables are counted and only the largest unit of time is shown.
+    /// What is still too long gives way in this order: outer directories, the end of the variable's name, the mark for
+    /// left out directories, and only then the names of the vault and of the program.
     public func compactSummary(in bindings: [VaultBinding]) -> String {
-        var variables = "（\(keys.count) 项）"
-        if keys.count == 1 {
-            let key = DisplayText.plain(keys[0])
-            variables = " [\(key.count > 14 ? key.prefix(12) + "…" : key)]"
-        }
-        let end = "\(variables)\(riskNote) · \(time.split(separator: " ").prefix(3).joined(separator: " "))"
-        let vault = vaultLabel(in: bindings)
+        let end = "\(riskNote) · \(time.split(separator: " ").prefix(3).joined(separator: " "))"
         let room = max(0, Self.compactLimit - " · \(action)\(end)".count)
-        let labelRoom = min(label.count, max(room - vault.count, room * 2 / 5))
-        return "\(DisplayText.shortened(label, to: labelRoom)) · \(action)\(DisplayText.shortened(vault, to: room - labelRoom))\(end)"
+        let path = CompactPath(vaultPath, in: bindings)
+        let fileOnly = path.folded.last ?? path.bare
+        let steps = path.folded.map { ($0, max(13, room - label.count - $0.count - " []".count)) } + (9...12).reversed().map { (fileOnly, $0) } + (5...9).reversed().map { (path.bare, $0) }
+        for (path, keyLimit) in steps {
+            let variables = compactVariables(keyLimit, slack: keyLimit == 13 ? 1 : 0)
+            if label.count + path.count + variables.count <= room { return "\(label) · \(action)\(path)\(variables)\(end)" }
+        }
+        let nameRoom = max(0, room - compactVariables(5).count)
+        let labelRoom = min(label.count, max(nameRoom - fileOnly.count, nameRoom / 2))
+        let shortLabel = Self.shortenedLabel(label, to: labelRoom)
+        let shortPath = path.fitted(to: nameRoom - labelRoom)
+        // The names may have lost more than they had to, which leaves room for more of the variable's name.
+        let variables = compactVariables(max(5, room - shortLabel.count - shortPath.count - " []".count))
+        return "\(shortLabel) · \(action)\(shortPath)\(variables)\(end)"
+    }
+
+    /// A single name keeps its start, up to `limit` characters with the ellipsis. Up to `slack` characters over are not worth cutting.
+    private func compactVariables(_ limit: Int, slack: Int = 0) -> String {
+        guard keys.count == 1 else { return "（\(keys.count) 项）" }
+        let key = DisplayText.plain(keys[0])
+        return " [\(key.count > limit + slack ? key.prefix(limit - 1) + "…" : key)]"
+    }
+
+    /// Cuts the name in "整个 name" or "项目 name（program）", not the word before it. The program is cut only when next to
+    /// nothing is left of the project, and never loses just one of its brackets.
+    private static func shortenedLabel(_ label: String, to limit: Int) -> String {
+        guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
+        let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
+        guard ["项目 ", "整个 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
+        if kind == "项目 ", let bracket = openingBracket(in: name) {
+            let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
+            let room = limit - kind.count - 2
+            let shortProject = shortenedComponent(project, to: max(3, room - program.count))
+            guard room > shortProject.count else { return kind + shortenedComponent(project, to: limit - kind.count) }
+            let shortProgram = shortenedComponent(program, to: room - shortProject.count)
+            // The program may have lost more than it had to, which leaves room for more of the project.
+            let longerProject = shortenedComponent(project, to: room - shortProgram.count)
+            return "\(kind)\(longerProject.count > shortProject.count ? longerProject : shortProject)（\(shortProgram)）"
+        }
+        return kind + shortenedComponent(name, to: limit - kind.count)
+    }
+
+    /// Leaves out what is in brackets at the end first, and never leaves one bracket without the other.
+    private static func shortenedComponent(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        if let bracket = openingBracket(in: text), bracket > text.startIndex { return shortenedComponent(String(text[..<bracket]), to: limit) }
+        var result = Array(DisplayText.shortened(text, to: limit))
+        var (open, unmatched): ([Int], [Int]) = ([], [])
+        for (index, character) in result.enumerated() {
+            if character == "（" { open.append(index) }
+            if character == "）", open.popLast() == nil { unmatched.append(index) }
+        }
+        for index in (open + unmatched).sorted(by: >) { result.remove(at: index) }
+        return String(result)
+    }
+
+    /// The one that belongs to the closing bracket at the end. Both names may have brackets of their own.
+    private static func openingBracket(in name: String) -> String.Index? {
+        guard name.hasSuffix("）") else { return nil }
+        var depth = 0
+        return name.indices.last {
+            depth += name[$0] == "）" ? 1 : name[$0] == "（" ? -1 : 0
+            return depth == 0
+        }
     }
 
     private func vaultLabel(in bindings: [VaultBinding]) -> String { ApprovalSummary.label(forVault: vaultPath, in: bindings).name }
@@ -218,6 +310,12 @@ extension AgentStatus.Grant {
 
     /// The level and what it means for this grant.
     public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }
+
+    /// Names the program exactly where `label` shows only what its application calls itself.
+    public var programNote: String? {
+        guard let id = programIdentifier, !label.hasSuffix(" \(id)"), !label.hasSuffix("（\(id)）") else { return nil }
+        return "程序标识 \(id)"
+    }
 
     private var timeLeft: String {
         let (hours, minutes) = (secondsLeft / 60).quotientAndRemainder(dividingBy: 60)

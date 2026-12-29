@@ -298,16 +298,113 @@ final class ApprovalSummaryTests: XCTestCase {
 
     func testCompactSummary() {
         let text = { (grant: AgentStatus.Grant) in grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")]) }
-        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "整个 Orca · api / staging（7 项） · 剩 6 天")
-        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "整个 Orca · api / staging（2 项） · 最长剩 1 小时")
-        XCTAssertEqual(text(grant(["A"], operation: .write, secondsLeft: 600, risk: .asset)), "整个 Orca · 写入 api / staging [A] · 资产类 · 剩 10 分钟")
+        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "整个 Orca · api/staging（7 项） · 剩 6 天")
+        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "整个 Orca · api/staging（2 项） · 最长剩 1 小时")
+        XCTAssertEqual(text(grant(["A"], operation: .write, secondsLeft: 600, risk: .asset)), "整个 Orca · 写入 api/staging [A] · 资产类 · 剩 10 分钟")
         XCTAssertEqual(text(grant(["ABCDEFGHIJKLMN"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKLMN] · 剩 6 天")
-        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMNO"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKL…] · 剩 6 天")
+        XCTAssertEqual(text(grant(["ABCDEFGHIJKLMNO"], path: "/v/a.yaml")), "整个 Orca · a [ABCDEFGHIJKLMNO] · 剩 6 天")
         XCTAssertEqual(text(grant(["a\u{202E}b"], path: "/v/a.yaml")), "整个 Orca · a [a\\u{202e}b] · 剩 6 天")
         // Both ends of a cut name stay, so that staging and dev can be told apart.
         let cut = text(grant(["A", "B"], label: "项目 a-project-with-a-long-name（Orca）", path: "/v/a-project-with-a-long-name/staging.yaml"))
-        XCTAssertEqual(cut.count, 48)
-        XCTAssertTrue(cut.contains("…") && cut.contains("staging（2 项） · 剩 6 天"), cut)
+        XCTAssertLessThanOrEqual(cut.count, 60)
+        XCTAssertTrue(cut.hasPrefix("项目 a-project") && cut.contains("（Orca） · …/") && cut.contains("staging（2 项） · 剩 6 天"), cut)
+    }
+
+    func testCompactSummaryKeepsNamesReadable() {
+        let bindings = [VaultBinding("personal-secrets", "/v"), VaultBinding("work", "/w")]
+        let text = { (label: String, path: String, keys: [String]) in
+            var grant = self.grant(keys, label: label, path: path, secondsLeft: 89 * 86400 + 3600)
+            grant.isDormant = true
+            let text = grant.compactSummary(in: bindings)
+            XCTAssertLessThanOrEqual(text.count, 60, text)
+            return text
+        }
+        let (server, mail, four) = ("/v/personal/server.yaml", "/v/personal/mail.yaml", ["A", "B", "C", "D"])
+        XCTAssertEqual(text("整个 IDE", server, four), "整个 IDE · personal-secrets:…/server（4 项） · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("整个 IDE", mail, four), "整个 IDE · personal-secrets:personal/mail（4 项） · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("整个 IDE", mail, ["IMAP_WORK_PASSWORD"]), "整个 IDE · personal-secrets:…/mail [IMAP_WORK…] · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("整个 Terminal", server, four), "整个 Terminal · personal-secrets:…/server（4 项） · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("整个 Terminal", mail, ["IMAP_WORK_PASSWORD"]), "整个 Terminal · personal-secrets:mail [IMAP_W…] · 待恢复 · 剩 89 天")
+        // The directories next to the file say most, so the outer ones go first.
+        XCTAssertEqual(text("整个 IDE", "/v/clients/example/prod/db.yaml", four), "整个 IDE · personal-secrets:…/prod/db（4 项） · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("整个 IDE", "/w/web/dev.yaml", ["A"]), "整个 IDE · work:web/dev [A] · 待恢复 · 剩 89 天")
+        // One outside every vault directory never looks like one inside.
+        XCTAssertEqual(text("整个 IDE", "/x/some-long-directory/another-one/dev.yaml", four), "整个 IDE · …/another-one/dev.yaml（4 项） · 待恢复 · 剩 89 天")
+        let unresolved = text("整个 com.example.a-program-with-a-long-name", mail, four)
+        XCTAssertTrue(unresolved.hasPrefix("整个 com.") && unresolved.contains("mail（4 项）"), unresolved)
+    }
+
+    func testAVariableUsesTheRoomThatIsLeft() {
+        let text = { (keys: [String], path: String) in
+            self.grant(keys, label: "整个 IDE", path: path, secondsLeft: 89 * 86400).compactSummary(in: [VaultBinding("personal", "/v")])
+        }
+        XCTAssertEqual(text(["IMAP_WORK_PASSWORD"], "/v/a.yaml"), "整个 IDE · a [IMAP_WORK_PASSWORD] · 剩 89 天")
+        // 38 characters are left for the name.
+        for (length, isWhole) in [(37, true), (38, true), (39, false)] {
+            let key = String(repeating: "K", count: length)
+            let row = text([key], "/v/a.yaml")
+            XCTAssertEqual(row, "整个 IDE · a [\(isWhole ? key : key.prefix(37) + "…")] · 剩 89 天")
+            XCTAssertEqual(row.count, min(length, 38) + 22)
+        }
+    }
+
+    func testAShortenedProjectKeepsBothBrackets() {
+        let text = { (label: String, path: String) in
+            var grant = self.grant(["A", "B", "C", "D"], label: label, path: path, secondsLeft: 89 * 86400)
+            grant.isDormant = true
+            let row = grant.compactSummary(in: [VaultBinding("personal-secrets", "/v"), VaultBinding("work", "/w")])
+            XCTAssertLessThanOrEqual(row.count, 60, row)
+            return row
+        }
+        let project = "项目 my-long-example-project-name"
+        XCTAssertEqual(text(project + "（Visual Studio Code）", "/w/dev.yaml"), "项目 my-…me（Visual Studio Code） · work:dev（4 项） · 待恢复 · 剩 89 天")
+        for program in ["IDE", "Visual Studio Code", "IDE（Beta）", String(repeating: "Long Program ", count: 9)] {
+            for path in ["/w/dev.yaml", "/v/personal/server.yaml", "/x/another-one/a-file-with-a-long-name.yaml"] {
+                let row = text("\(project)（\(program)）", path)
+                let label = row.components(separatedBy: " · ")[0]
+                XCTAssertTrue(label.hasPrefix("项目 m") && label.hasSuffix("）"), row)
+                XCTAssertEqual(label.filter { $0 == "（" }.count, label.filter { $0 == "）" }.count, row)
+            }
+        }
+    }
+
+    func testNamesWithBracketsOfTheirOwnStayBalanced() {
+        let bindings = [VaultBinding("personal-secrets", "/v"), VaultBinding("work", "/w")]
+        let text = { (label: String, path: String, keys: [String]) in
+            var grant = self.grant(keys, label: label, path: path, secondsLeft: 89 * 86400)
+            grant.isDormant = true
+            let row = grant.compactSummary(in: bindings)
+            XCTAssertLessThanOrEqual(row.count, 60, row)
+            var depth = 0
+            for character in row {
+                depth += character == "（" ? 1 : character == "）" ? -1 : 0
+                XCTAssertGreaterThanOrEqual(depth, 0, row)
+            }
+            XCTAssertEqual(depth, 0, row)
+            return row
+        }
+        let (one, four) = (["IMAP_WORK_PASSWORD"], ["A", "B", "C", "D"])
+        let (short, deep) = ("/w/dev.yaml", "/v/env/staging/backend/api.yaml")
+        XCTAssertEqual(text("项目 web（开发）（Visual Studio Code）", short, one), "项目 web（Visual Studio Code） · work:dev [IMAP…] · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("项目 my-long-workspace-name（Code（Beta））", deep, one), "项目 my-l…ame（Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
+        XCTAssertEqual(text("项目 （测试）客户端（Visual Studio Code）", deep, one), "项目 …端（Visua…Code） · person…ecrets:api [IMAP…] · 待恢复 · 剩 89 天")
+        // The first space of a session's name may be inside its brackets.
+        XCTAssertEqual(text("（A B）Developer Helper 会话", "/w/a-file-with-a-long-name.yaml", one), "（A B）Dev…elper 会话 · work:a-file…-name [IMAP…] · 待恢复 · 剩 89 天")
+        // What the label gives up with its brackets goes to the variable.
+        let whole = text("整个 Developer（企业内部测试版本第二阶段）", deep, ["API_TOKEN"])
+        XCTAssertEqual(whole, "整个 Developer · person…ecrets:api [API_TOKEN] · 待恢复 · 剩 89 天")
+        // One character more than what is left is cut, whatever the length.
+        for length in 5...30 { _ = text("整个 Developer（企业内部测试版本第二阶段）", deep, [String(repeating: "K", count: length)]) }
+        let names = ["web", "web（开发）", "（测试）客户端", "（a）（b）", "（只有括号的名称）", "a（b（c）d）e", String(repeating: "长（名）", count: 9)]
+        for project in names {
+            for program in names + ["Code（Beta）", "Visual Studio Code"] {
+                for path in [short, deep, "/x/another-one/a-file-with-a-long-name.yaml"] {
+                    for label in ["项目 \(project)（\(program)）", "整个 \(program)\(project)", "\(program) 会话"] {
+                        for keys in [one, four] { _ = text(label, path, keys) }
+                    }
+                }
+            }
+        }
     }
 
     func testCompactSummaryNeverExceedsItsLimit() {
@@ -322,8 +419,8 @@ final class ApprovalSummaryTests: XCTestCase {
                                     keys, label: label, path: path, operation: operation, secondsLeft: seconds, isMixed: keys.count > 1, risk: risk
                                 )
                                 let text = grant.compactSummary(in: [VaultBinding(name: "default", path: "/v", key: "default")])
-                                XCTAssertLessThanOrEqual(text.count, 48, text)
-                                XCTAssertTrue(text.contains(keys.count > 1 ? "（999 项）" : keys == ["A"] ? "[A]" : "[\(long.prefix(12))…]"), text)
+                                XCTAssertLessThanOrEqual(text.count, 60, text)
+                                XCTAssertTrue(text.contains(keys.count > 1 ? "（999 项）" : keys == ["A"] ? "[A]" : "[\(long.prefix(4))"), text)
                             }
                         }
                     }
@@ -338,9 +435,9 @@ final class ApprovalSummaryTests: XCTestCase {
         for (limit, expected) in [(1, "…"), (2, "h…"), (3, "h…o"), (4, "he…o"), (5, "hello")] {
             XCTAssertEqual(DisplayText.shortened("hello", to: limit), expected)
         }
-        // No room is left for the names: they go, and the rest stays readable.
+        // Little room is left for the names: the rest stays complete.
         let endless = grant([String(repeating: "K", count: 20)], operation: .write, secondsLeft: .max, isMixed: true, risk: .asset)
-        XCTAssertEqual(endless.compactSummary(in: []), " · 写入  [KKKKKKKKKKKK…] · 资产类 · 最长剩 \(Int.max / 86400) 天")
+        XCTAssertEqual(endless.compactSummary(in: []), "整个 Orca · 写入 …/st…yaml [KKKK…] · 资产类 · 最长剩 \(Int.max / 86400) 天")
     }
 
     func testReasonIsSanitised() throws {
