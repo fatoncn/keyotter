@@ -90,10 +90,10 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public func allows(_ duration: GrantDuration) -> Bool { !isOneTime && duration.isAllowed(for: risk, operation) }
 
     /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
-    /// `asset` variables always start at a one-time approval.
+    /// `asset` variables always start at a one-time approval, and so do writes unless the caller asks: the preference is about reading.
     public var initialScope: GrantScope {
         guard risk != .asset, !isOneTime else { return .once }
-        let preferred = hints.scope ?? defaultScope
+        let preferred = hints.scope ?? (operation == .write ? .once : defaultScope)
         let wanted = GrantScope.allCases.prefix { $0 != preferred } + [preferred]
         return wanted.last(where: allows) ?? .once
     }

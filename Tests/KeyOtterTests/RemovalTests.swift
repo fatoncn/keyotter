@@ -312,8 +312,10 @@ final class RemovalTests: RemovalTestCase {
                 bindings: [VaultBinding("work", "/v")], keyName: "work", home: "/h"
             )
         }
-        for (request, title) in [
-            (request(.remove, false, ["a"]), "请求删除密钥"), (request(.remove, true, ["a"]), "请求删除整个密钥文件"), (request(.push, false, ["a", "b"]), "请求推送含删除的改动")
+        for (request, title, reason) in [
+            (request(.remove, false, ["a"]), "请求删除密钥", "删除只能单次放行"),
+            (request(.remove, true, ["a"]), "请求删除整个密钥文件", "删除只能单次放行"),
+            (request(.push, false, ["a", "b"]), "请求推送含删除的改动", "含删除的推送只能单次放行")
         ] {
             let summary = ApprovalSummary(request)
             XCTAssertTrue(summary.title.hasSuffix(title), summary.title)
@@ -322,7 +324,9 @@ final class RemovalTests: RemovalTestCase {
             XCTAssertTrue(request.isOneTime)
             XCTAssertEqual(request.initialScope, .once)
             XCTAssertTrue(GrantScope.allCases.allSatisfy { summary.note(for: $0, lasting: .twoHours).contains("不保留免弹授权") })
-            XCTAssertEqual(NSHostingView(rootView: ApprovalView(request: request) { _ in }).fittingSize.width, 520)
+            let view = ApprovalView(request: request) { _ in }
+            XCTAssertEqual([view.unavailableReason(GrantScope.host), view.unavailableReason(GrantDuration.halfHour)], [reason, reason])
+            XCTAssertEqual(NSHostingView(rootView: view).fittingSize.width, 520)
         }
     }
 }

@@ -317,14 +317,20 @@ struct ApprovalView: View {
         .font(.caption).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func unavailableReason(_ option: GrantScope) -> String {
-        if request.isOneTime { return request.lowersRisk ? "降低危险等级只能单次放行" : "删除只能单次放行" }
+    private var oneTimeReason: String? {
+        guard request.isOneTime else { return nil }
+        if request.lowersRisk { return "降低危险等级只能单次放行" }
+        return request.operation == .push ? "含删除的推送只能单次放行" : "删除只能单次放行"
+    }
+
+    func unavailableReason(_ option: GrantScope) -> String {
+        if let oneTimeReason { return oneTimeReason }
         if option == .host, request.risk == .asset { return "资产类密钥禁止授予整个宿主范围" }
         return option == .project ? "当前工作目录不是独立项目目录" : ""
     }
 
-    private func unavailableReason(_ option: GrantDuration) -> String {
-        if request.isOneTime { return request.lowersRisk ? "降低危险等级只能单次放行" : "删除只能单次放行" }
+    func unavailableReason(_ option: GrantDuration) -> String {
+        if let oneTimeReason { return oneTimeReason }
         if !request.allows(option) {
             let limit = GrantDuration.strictLimit.title
             return request.risk == .asset ? "资产类密钥免弹时长最长 \(limit)" : "写入授权最长 \(limit)"

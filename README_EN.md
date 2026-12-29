@@ -135,6 +135,8 @@ All of them are in the menu bar menu: the vault directories under 「密钥库�
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
+**Writes start at `once`** whatever scope is preferred here, because one approval is usually enough for them. For several writes in a row, choose a wider scope in the window, or let the caller pass `--scope`.
+
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
 While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
@@ -219,7 +221,7 @@ KeyOtter manages this project's secrets in the vaults `-p webapp -e <dev|staging
 - Look first: `keyotter status`, `keyotter list` and `keyotter keys -p webapp -e dev` neither decrypt nor prompt.
 - Request only the variables you need, and say why:
   `keyotter run -p webapp -e dev --only API_TOKEN,DB_URL --reason 'integration tests' -- pnpm test`
-- Normally leave out `--scope`, so that the user's preference applies. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
+- Normally leave out `--scope`: reads then start at the user's preference, and writes (`set`) at `once`. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
 - The user has up to 10 minutes to answer once the window appears, and other requests may come first. With no other request in the queue, allow at least 12 minutes plus the command's own run time. If it may have to queue, for example because you start several commands at once, add the time in the queue: approval takes about 62 minutes at most. If you cannot tell, or your tool cannot wait that long, run the command in the background and wait for it to finish.
@@ -238,7 +240,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 | Reading | No prompt, only logged | Approved, for 7 days at most | Approved, for 2 hours at most |
 | Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
 | Can be opened to `host` | Needs no grant | Yes | No |
-| Preselected | No prompt | Your preferences | `once` |
+| Preselected | No prompt | Your preferences for reading, `once` for writing | `once` |
 
 > [!WARNING]
 > **`config` is not encrypted.** Its values are written to `.keyotter.json` in plain text and synced through Git, so the vault repository must stay **private**. Real credentials (passwords, tokens, private keys, connection strings with a password) must be `standard` or `asset`.
