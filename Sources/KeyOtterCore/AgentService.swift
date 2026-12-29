@@ -1260,7 +1260,6 @@ public final class AgentService: @unchecked Sendable {
         // Decrypting and waiting for the log both take time, in which the limit may be lowered or a grant run out.
         applyPreferences(try store.loadConfig())
         try record.require { try withValid(current.needed, generation) { _, _, _ in } }
-        applyPreferences(try store.loadConfig())
         let usable = Set(records.map(\.recordID))
         try withValid(current.needed, generation) { valid, now, wall in
             for record in valid where usable.contains(record.recordID) {

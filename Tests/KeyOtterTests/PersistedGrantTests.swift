@@ -758,7 +758,15 @@ final class GrantHandoverTests: PersistedGrantTestCase {
 
     func testWhatRunsOutWhileWaitingForTheLockIsDropped() throws {
         let end = Date().timeIntervalSince1970.rounded() + 4
-        let sleep = { (time: TimeInterval) in usleep(useconds_t(max(0, time - Date().timeIntervalSince1970) * 1_000_000)) }
+        let sleep: (TimeInterval) -> Void = { time in
+            while true {
+                let remaining = time - Date().timeIntervalSince1970
+                guard remaining > 0 else { return }
+                let delay = useconds_t(min(max(1, remaining * 1_000_000), 999_999))
+                if usleep(delay) == 0 { continue }
+                guard errno == EINTR else { return XCTFail("usleep failed: \(errno)") }
+            }
+        }
         wall.advance(end - 90 * 86400 - wall.now)
         try approveAlways()
         service.stop()
