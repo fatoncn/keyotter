@@ -6,15 +6,12 @@ import XCTest
 final class RiskPolicyTests: TemporaryDirectoryTestCase {
     private var vaults: String { directory + "/vaults" }
     private var policyPath: String { vaults + "/.keyotter.json" }
-    private var config: KeyOtterConfig {
-        var config = KeyOtterConfig()
-        config.defaultVaultDir = vaults
-        return config
-    }
+    private var config = KeyOtterConfig()
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)
+        try config.bind(VaultBinding("default", vaults))
     }
 
     private func risk(_ path: String, tier: EnvironmentTier? = nil) throws -> FileRisk {
@@ -153,7 +150,7 @@ final class RiskWindowTests: XCTestCase {
                 processNode(30, 20, "/Applications/KeyOtter.app/Contents/Helpers/keyotter", cwd: "/Users/demo/projects/\(project)"),
                 processNode(20, 10, "/opt/bin/claude", ["claude"]), processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")
             ],
-            bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")], grantDuration: duration, home: "/Users/demo"
+            bindings: [VaultBinding("default", "/Users/demo/vaults")], keyName: "default", grantDuration: duration, home: "/Users/demo"
         )
     }
 

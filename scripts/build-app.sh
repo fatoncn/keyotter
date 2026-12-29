@@ -128,17 +128,14 @@ uid=$(/usr/bin/id -u "$user" 2>/dev/null) || uid=
 case "$uid" in ''|*[!0-9]*) log "no uid"; exit 0 ;; esac
 [ "$uid" -ge 500 ] || { log "system account"; exit 0; }
 
-# NanoKey is the name before v1.0.0. It has to be gone before KeyOtter can take over its data directory.
+bin="/Applications/KeyOtter.app/Contents/MacOS/KeyOtter"
 pids=""
-for name in KeyOtter NanoKey; do
-    bin="/Applications/$name.app/Contents/MacOS/$name"
-    for p in $(/usr/bin/pgrep -x -u "$uid" "$name" 2>/dev/null || true); do
-        comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
-        if [ "$comm" = "$bin" ]; then
-            /bin/kill -TERM "$p" 2>/dev/null || true
-            pids="$pids $p"
-        fi
-    done
+for p in $(/usr/bin/pgrep -x -u "$uid" KeyOtter 2>/dev/null || true); do
+    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+    if [ "$comm" = "$bin" ]; then
+        /bin/kill -TERM "$p" 2>/dev/null || true
+        pids="$pids $p"
+    fi
 done
 
 if [ -n "$pids" ]; then
@@ -178,13 +175,7 @@ case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
 /usr/sbin/chown -R "$uid" "$APP" || log "chown failed"
 # Everything under the user's home runs as the user to prevent symlink privilege escalation.
 /usr/bin/sudo -u "$user" -H /bin/sh -c '
-    target=$1; link=$2/.local/bin/keyotter; old=$2/.local/bin/nanokey
-    # The link that NanoKey, the name before v1.0.0, installed. Anything else of that name stays.
-    # The x keeps line breaks at the end, which $() would drop, so that only that very target counts.
-    raw=$(/usr/bin/readlink -n "$old" 2>/dev/null && printf x) || raw=
-    if [ -L "$old" ] && [ "$raw" = /Applications/NanoKey.app/Contents/Helpers/nanokeyx ]; then
-        /bin/rm -f "$old" && echo "removed the old link $old"
-    fi
+    target=$1; link=$2/.local/bin/keyotter
     /bin/mkdir -p "$2/.local/bin" || exit 0
     if [ -L "$link" ]; then
         case "$(/usr/bin/readlink "$link")" in
@@ -195,16 +186,14 @@ case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
     elif [ -e "$link" ]; then echo "$link exists, left alone"
     else /bin/ln -s "$target" "$link"; fi
 ' sh "$APP/Contents/Helpers/keyotter" "$home" || log "link failed"
-running=""
-for name in KeyOtter NanoKey; do
-    bin="/Applications/$name.app/Contents/MacOS/$name"
-    for p in $(/usr/bin/pgrep -x -u "$uid" "$name" 2>/dev/null || true); do
-        comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
-        [ "$comm" = "$bin" ] && running=$name
-    done
+bin="$APP/Contents/MacOS/KeyOtter"
+running=0
+for p in $(/usr/bin/pgrep -x -u "$uid" KeyOtter 2>/dev/null || true); do
+    comm=$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null || true)
+    [ "$comm" = "$bin" ] && running=1
 done
-if [ -n "$running" ]; then
-    log "previous $running instance is still running; skipped open -g (quit it, then launch KeyOtter manually)"
+if [ "$running" -eq 1 ]; then
+    log "previous instance is still running; skipped open -g (quit it, then launch KeyOtter manually)"
 else
     /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
 fi

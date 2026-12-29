@@ -5,7 +5,7 @@ final class ApprovalQueueTests: XCTestCase {
     private func request(_ path: String = "/v") -> ApprovalRequest {
         ApprovalRequest(
             operation: .read, vaults: [.init(path: path, keys: ["A"])], tier: .general, command: ["/x"],
-            chain: ProcessInspector.chain(from: getpid())
+            chain: ProcessInspector.chain(from: getpid()), keyName: "default"
         )
     }
 
@@ -52,6 +52,115 @@ final class ApprovalQueueTests: XCTestCase {
         allQueued.signal()
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(events.values, ["0", "-", "1", "-", "2", "-"])
+    }
+
+    /// Waits until the queue has looked at the time again, which it does every 0.2 seconds.
+    private func letTheQueueLook() { usleep(500_000) }
+
+    private func waitUntil(_ what: String, line: UInt = #line, _ condition: () -> Bool) {
+        let deadline = monotonicNow() + 5
+        while !condition() {
+            guard monotonicNow() < deadline else { return XCTFail("timed out: \(what)", line: line) }
+            usleep(1000)
+        }
+    }
+
+    /// Queues a request on a thread of its own.
+    /// - Returns: what came of it: the time that was left, or the error.
+    private func enqueue(
+        _ request: ApprovalRequest, in queue: ApprovalQueue, timeout: TimeInterval, isAbandoned: @escaping @Sendable () -> Bool = { false }
+    ) -> Recorder<Result<TimeInterval, Error>> {
+        let (result, count) = (Recorder<Result<TimeInterval, Error>>(), queue.count)
+        Thread.detachNewThread {
+            result.append(Result {
+                try queue.perform(request, timeout: timeout, isAbandoned: isAbandoned, shortcut: { nil }, authorize: { $2 })
+            })
+        }
+        waitUntil("queued") { queue.count > count }
+        return result
+    }
+
+    private func outcome(_ result: Recorder<Result<TimeInterval, Error>>) -> AuditResult? {
+        guard case .failure(let error)? = result.values.first else { return nil }
+        return (error as? KeyOtterError)?.outcome
+    }
+
+    func testTheTimeToReadStartsWhenTheRequestIsPresented() throws {
+        let clock = TestClock()
+        let queue = ApprovalQueue(now: { clock.now })
+        let presented = Recorder<UUID>()
+        queue.onPresent = { if let id = $0?.id { presented.append(id) } }
+        let requests = (0..<3).map { request("\($0)") }
+        let results = requests.map { enqueue($0, in: queue, timeout: 100) }
+        waitUntil("the first") { presented.values.count == 1 }
+
+        clock.advance(80)
+        letTheQueueLook()
+        queue.decide(requests[0].id, .once)
+        waitUntil("the second") { presented.values.count == 2 }
+        XCTAssertEqual(try results[0].values.first?.get(), 20)
+
+        // 150 seconds after both were queued, and 70 after this one was shown.
+        clock.advance(70)
+        letTheQueueLook()
+        queue.decide(requests[1].id, .once)
+        waitUntil("the third") { presented.values.count == 3 }
+        XCTAssertEqual(try results[1].values.first?.get(), 30)
+
+        clock.advance(99)
+        letTheQueueLook()
+        XCTAssertEqual(results[2].values.count, 0)
+        clock.advance(1)
+        waitUntil("the timeout") { !results[2].values.isEmpty }
+        XCTAssertEqual(outcome(results[2]), .timeout)
+        XCTAssertEqual(presented.values, requests.map(\.id))
+    }
+
+    func testWaitingForATurnHasALimit() {
+        XCTAssertEqual(ApprovalQueue.longestWait(for: 600), 3600)
+        XCTAssertEqual(ApprovalQueue.longestWait(for: 0.3), 1.8, accuracy: 0.001)
+        let clock = TestClock()
+        let queue = ApprovalQueue(now: { clock.now })
+        let presented = Recorder<UUID>()
+        queue.onPresent = { if let id = $0?.id { presented.append(id) } }
+        let head = request()
+        let first = enqueue(head, in: queue, timeout: 10_000)
+        let second = enqueue(request(), in: queue, timeout: 600)
+        clock.advance(3599)
+        letTheQueueLook()
+        XCTAssertEqual(second.values.count, 0)
+        clock.advance(1)
+        waitUntil("the limit") { !second.values.isEmpty }
+        XCTAssertEqual(outcome(second), .timeout)
+        XCTAssertEqual(presented.values, [head.id])
+        queue.cancelAll()
+        waitUntil("the end") { !first.values.isEmpty }
+    }
+
+    func testARequestThatWaitsForItsTurnCanEnd() {
+        let queue = ApprovalQueue()
+        let presented = Recorder<UUID>()
+        queue.onPresent = { if let id = $0?.id { presented.append(id) } }
+        let head = request()
+        let first = enqueue(head, in: queue, timeout: 600)
+        let hasLeft = Recorder<Bool>()
+        let second = enqueue(request(), in: queue, timeout: 600) { !hasLeft.values.isEmpty }
+        let third = enqueue(request(), in: queue, timeout: 600)
+
+        var start = monotonicNow()
+        hasLeft.append(true)
+        waitUntil("the caller left") { !second.values.isEmpty }
+        XCTAssertLessThan(monotonicNow() - start, 2)
+        XCTAssertEqual(outcome(second), .cancelled)
+        XCTAssertEqual(queue.count, 2)
+
+        start = monotonicNow()
+        queue.cancelAll()
+        waitUntil("the lock") { !first.values.isEmpty && !third.values.isEmpty }
+        XCTAssertLessThan(monotonicNow() - start, 2)
+        XCTAssertEqual([outcome(first), outcome(third)], [.locked, .locked])
+        XCTAssertEqual(presented.values, [head.id])
+        XCTAssertTrue(queue.isEmpty)
     }
 
     func testDenyCancelAndAbandon() {

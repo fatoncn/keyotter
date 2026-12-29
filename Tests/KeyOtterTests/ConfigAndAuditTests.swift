@@ -210,7 +210,7 @@ final class ConfigTests: MultiKeyTestCase {
     /// Without any master key.
     private func bindOnly() throws {
         try makeDirectory(personal)
-        try store.updateConfig { $0.defaultVaultDir = personal }
+        try store.bind("default", personal)
     }
 
     private func startService(deciding decision: ApprovalDecision = .deny, sopsPath: String? = nil, timeout: TimeInterval = 20) throws {
@@ -883,7 +883,7 @@ final class ConfigTests: MultiKeyTestCase {
         XCTAssertEqual(fill(entry).pasted, ["https://a"])
         XCTAssertEqual(try log(2), ["app quick_fill allowed config_free URL", "app quick_fill pasted config_free URL"])
         XCTAssertEqual(try events().last?.target, "Browser")
-        XCTAssertEqual(service.recentKeys.map(\.vaultPath), ["web/dev.yaml"])
+        XCTAssertEqual(service.recentKeys.map(\.vaultPath), [personal + "/web/dev.yaml"])
         XCTAssertEqual(try service.quickFillIndex().recent(service.recentKeys), [entry])
         XCTAssertEqual(fill(entry, copyOnly: true).messages.count, 1)
         XCTAssertEqual(try log(1), ["app quick_fill copied config_free URL"])

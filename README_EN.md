@@ -22,7 +22,7 @@
   <p>
     <img src="docs/images/approval-dev.png" width="370" alt="Approval window for a development vault: secrets, command, source" valign="top">
     &nbsp;&nbsp;
-    <img src="docs/images/approval-prod.png" width="370" alt="Approval window for a production vault: red badge, one-time approval preselected (screenshot of an earlier version)" valign="top">
+    <img src="docs/images/approval-prod.png" width="370" alt="Approval window for a production vault: red asset badge, one-time approval preselected, whole application not available" valign="top">
   </p>
 </div>
 
@@ -86,13 +86,15 @@ open /Applications/KeyOtter.app
 
 - **Automatic reminder & manual check**: when a newer stable release is available, KeyOtter displays a non-activating panel in the top right corner (at most once every 30 days). You can also click 「检查更新…」 (Check for Updates…) in the menu bar at any time to bypass the 30-day cooldown.
 - **Verified replacement**: clicking 「立即更新并重启」 (Update & Restart) downloads the `.zip` and `.zip.sig`, verifies the raw `.zip` bytes with the built-in Ed25519 public key **before** extraction, checks bundle layout, zero symlinks, hardened-runtime code signatures across architectures, and version metadata, and stages `.KeyOtter.app.new.<pid>` in the target directory before exiting and relaunching. If writing to `/Applications` is denied (missing write permission or macOS **App Management** TCC), KeyOtter keeps the running daemon and in-memory grants intact and prompts you to install via `.pkg` or allow KeyOtter under **System Settings → Privacy & Security → App Management**.
-- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected**. Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
+- **Restart impact**: restarting clears active in-memory grants (including 7-day grants), while **master keys and vault configurations are unaffected** (coming from v1.0.0, read the note below first). Because releases are ad-hoc signed without a Developer ID, quick-fill auto-paste may require re-enabling KeyOtter under **System Settings → Privacy & Security → Accessibility**. Updates never interrupt an active approval, quick-fill, or setup window.
 
-> Upgrading from v0.10.0 or earlier takes one manual installation and renaming the settings file in every vault directory. See the [changelog](./CHANGELOG.md#100---2026-12-29).
+> **Before upgrading from v1.0.0 to v1.1.0 or later**, look into `~/Library/Application Support/KeyOtter`. If it has a `keystore.json`, or a `defaultVaultDir` in `config.json`, quit KeyOtter and move them as described in the [changelog for 1.1.0](./CHANGELOG.md#110---2026-12-29) first. Otherwise the new version cannot find that master key or vault directory. The in-app update does not remind you. With neither of them, or once they are moved, update right away.
+>
+> From v0.10.0 or earlier, first install v1.0.0 by hand and start it once, so that it takes over the old data directory, and rename the settings file in every vault directory. See the [changelog for 1.0.0](./CHANGELOG.md#100---2026-12-29). Then continue as above.
 
 ### First use
 
-A vault directory is a folder with a master key of its own, and both share one name.
+A vault directory is a folder with a master key of its own. Both get the same name when you create or attach one.
 
 1. Click the otter icon in the menu bar and choose 「新建密钥库…」 (new vault directory). Choose or create a folder for it, such as `~/vaults`, and check the name, which is suggested from the folder and can be anything like `personal` or `work`.
 2. Click 「创建并生成主密钥」 (create). **Write down the recovery code offline: it is shown once**, and it is the only way to decrypt after changing or resetting your Mac.
@@ -126,7 +128,6 @@ All of them are in the menu bar menu: the vault directories under 「密钥库�
 | Setting | Choices | Command line |
 | --- | --- | --- |
 | 默认密钥库 (preferred vault directory) | Any bound vault directory | `keyotter config --default-vault <name>` |
-| The directory named `default` | Set, clear; command line only | `keyotter config --vault-dir <dir>`, `--clear-vault-dir` |
 | 默认预选时长 (preselected duration) | 30 minutes, 2 hours, 8 hours, 24 hours, 7 days (default) | `keyotter config --grant-ttl <30m\|2h\|8h\|24h\|7d>` |
 | 默认预选范围 (preselected scope) | Once, session, project (default), whole application | `keyotter config --default-scope <once\|session\|project\|host>` |
 | 启用全局快捷键 (global shortcut, ⌥⌘K) | On (default), off | — |
@@ -134,7 +135,7 @@ All of them are in the menu bar menu: the vault directories under 「密钥库�
 
 When a request does not allow the preselected scope, the window starts at a narrower one. In your home directory, Downloads or a temporary directory, for example, project becomes session. `asset` variables always start at `once` and can never be opened to the whole application.
 
-「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key from an earlier version that has no directory yet appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --vault-dir <dir>` if it is named `default`, or else with `keyotter config --bind-vault <name> --vault-dir <dir>`.
+「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
 While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
 
@@ -194,7 +195,7 @@ keyotter recipient --key work       # the public key
 
 - 「新建密钥库…」 and 「接入已有密钥库…」 under 「密钥库」 in the menu do the same. Your existing vault directories stay as they are.
 - **Writes must say where they go.** With more than one vault directory or master key, `set` needs `-v <directory>`, even for the preferred one, or a `--file` path starting with `/`, `~/`, `./` or `../`. Otherwise it fails, lists the directories to choose from and writes nothing.
-- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the preferred directory. That can be any of them: choose it under 「密钥库 → 默认密钥库」 in the menu or with `keyotter config --default-vault work`.
+- Reading and running can leave out `-v`: inside `~/work-secrets` they use `work`, elsewhere the preferred directory, or the one bound first if you have not chosen any. It can be any of them: choose it under 「密钥库 → 默认密钥库」 in the menu or with `keyotter config --default-vault work`.
 - Each directory uses only its own key: new files in `~/work-secrets` are always encrypted to `work`, and files that belong to another key are refused.
 - One `run` uses one master key, and a grant for one side never opens the other.
 - When the master key is already on this Mac and only lacks its directory, bind it with `keyotter config --bind-vault work --vault-dir ~/work-secrets`. Vault directories cannot contain each other, and cannot be your home, Downloads or Desktop folder.
@@ -214,7 +215,7 @@ KeyOtter manages this project's secrets in the vaults `-p webapp -e <dev|staging
 - Normally leave out `--scope`, so that the user's preference applies. Pass `--scope once` for a single use, and another scope only when it has to be narrower. `asset` variables, which `keyotter keys` marks `[asset]`, always start at `once`.
 - Never lower a level just to avoid prompts. If it is really needed, ask the user first. `--risk config` stores plain text: use it only for non-secrets such as endpoints, regions and switches, and not when in doubt.
 - Never reveal secrets: no `env`, `printenv` or `echo`, and nothing written to files, logs or replies.
-- The user has up to 120 seconds to answer. Allow at least 130 seconds plus the command's own run time.
+- The user has up to 10 minutes to answer once the window appears, and other requests may come first. With no other request in the queue, allow at least 12 minutes plus the command's own run time. If it may have to queue, for example because you start several commands at once, add the time in the queue: approval takes about 62 minutes at most. If you cannot tell, or your tool cannot wait that long, run the command in the background and wait for it to finish.
 - Exit code 1 with stderr starting with `keyotter: ` means denied, timed out or failed: stop, tell the user why, do not retry.
 - Write secrets through a pipe, never as arguments: `printf '%s' "$VALUE" | keyotter set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN`. A new secret needs a `--name` that a person understands. With more than one vault directory or master key, add `-v <directory>`; if unsure which one, ask the user first.
 ```
@@ -282,7 +283,7 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 
   The labels are `Name`, `名称` or `名字`, and `Purpose`, `Description`, `用途`, `描述` or `说明`. By default SOPS encrypts comments, and those cannot be read; rules such as `--encrypted-regex` keep them plain. For files that KeyOtter creates, use `--name` and `--desc`.
 - A file outside every bound vault directory has no place for a name: `set` still asks for `--name` and shows it in the approval window, but does not save it.
-- Upgrade every device to v0.7.0 first: earlier versions stop reading and writing a vault directory whose settings contain `meta`.
+- Upgrade every device to v1.1.0 or later first ([check each one before upgrading](#in-app-ed25519-verified-self-update)), and check that the settings file in the vault directory is named `.keyotter.json`: v0.10.0 and earlier do not know that name and would treat `asset` variables as `standard`.
 
 ### 6. Choosing a scope
 
@@ -332,7 +333,8 @@ unset SOPS_AGE_KEY
 ```sh
 keyotter status                                  # state, master keys, vault directories and their sync state, active grants
 keyotter list                                    # or -v <directory>, or --all
-keyotter recipient                               # public key; or --key <key>, or -v <directory>
+keyotter recipient                               # public key of the current or else the preferred directory; in scripts, or with several keys
+                                                 # and no directory, name it: --key <key>, or -v <directory>
 keyotter keys -p webapp -e dev                   # variable names, without decrypting; marks [asset] and [config]; --desc adds names
 keyotter meta -p webapp -e dev API_TOKEN         # show name and description; add --name, --desc or --clear-desc to change them
 keyotter risk -p webapp -e dev                   # show levels; add [variable] and config, standard, asset or default to change them
@@ -340,8 +342,7 @@ keyotter set -p webapp -e dev --name 'Test API token' API_TOKEN   # hidden promp
 keyotter run -p webapp -e dev -- <command>       # inject and run
 keyotter revoke --all                            # or --id <grant>
 keyotter log                                     # calls logged on this Mac; or --limit <n>, --json
-keyotter lock                                    # revoke everything and wipe the key
-keyotter config --vault-dir ~/vaults             # the directory named default; or --clear-vault-dir
+keyotter lock                                    # revoke everything and wipe the keys
 keyotter config --default-vault work             # the one to read from and run with when there is no -v
 keyotter config --grant-ttl 30m --default-scope once
 keyotter init -v work --vault-dir ~/work-secrets               # or import
@@ -358,7 +359,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v0.8.0 && git push origin v0.8.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.1.0 && git push origin v1.1.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 
@@ -369,7 +370,7 @@ KeyOtter keeps plaintext secrets off the disk and out of command-line arguments 
 - **The approved command itself.** It can read and print what it receives, and other processes of the same user may see its environment. Any scope wider than `once` lets processes in that scope read the approved variables with any command.
 - **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
-- **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `KeyOtter.app` and obtain secrets, or replace `keystore.json`, `keys/` or `config.json` so that new vaults are encrypted to someone else.
+- **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `KeyOtter.app` and obtain secrets, or replace `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **Direct changes to levels.** `.keyotter.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `keyotter` asks. Look at this file before merging someone else's changes.
 - **Changed names and descriptions.** `meta` in `.keyotter.json` and the comments in a vault are unsigned repository content, and SOPS does not authenticate comments. Any program of the same user, or a `git pull`, can make them misleading. The approval window therefore always shows the variable and the file as well; check those too.
 - **Reading `config` variables.** They are plain text. Any program of the same user can read and change `.keyotter.json` directly, without a prompt and without a trace in the log.
@@ -387,13 +388,17 @@ No telemetry, analytics or crash reporting. Network access is limited to softwar
 - **Pushing vault directories**: when a vault directory is itself a Git repository with a remote, a write runs `/usr/bin/git` to push it, from the CLI if the app is not running. Your own Git and SSH configuration takes care of signing in, and a credential helper in it may read the login keychain; KeyOtter itself never invokes `/usr/bin/security` or touches it. Apart from that, the `keyotter` CLI never goes online.
 - **System proxy**: all of this uses the proxy from System Settings, except for Git over SSH, which follows your SSH configuration.
 
-Local data lives in `~/Library/Application Support/KeyOtter/`, including `recent.json` with the vaults, names and times of the last 5 quick fills, but never their values.
+Local data lives in `~/Library/Application Support/KeyOtter/`:
 
-`audit.log` in the same folder lists every read, write, level change, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「查看调用日志…」 (call log) in the menu.
+- `keys/<name>.json`: one file per master key, sealed by this Mac's Secure Enclave and useless on any other machine.
+- `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
+- `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
+
+`audit.log` in the same folder lists every read, write, level change, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
 
 The time of the last update reminder is kept as `KeyOtterLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.keyotter`).
 
-**Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keystore.json` and `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off under 「偏好设置」 in the menu first. Quit KeyOtter, then run:
+**Confirm that the recovery code of every master key is backed up offline before uninstalling.** Without them, deleting `keys/` makes every vault unreadable for good. If you turned on 「登录时自动启动」 (start at login), turn it off under 「偏好设置」 in the menu first. Quit KeyOtter, then run:
 
 ```sh
 rm -rf /Applications/KeyOtter.app

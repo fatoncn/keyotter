@@ -41,7 +41,7 @@ final class VaultSetupTests: MultiKeyTestCase {
 
     func testTheFirstVaultBecomesTheDefault() throws {
         let recipient = try create("personal", personal)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.keystorePath))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory + "/keys"), ["personal.json"])
         XCTAssertEqual(try mode(personal), 0o700)
         let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: store.configPath))) as? [String: Any])
         XCTAssertEqual(saved["defaultVault"] as? String, "personal", "written down, not only implied")
@@ -55,8 +55,10 @@ final class VaultSetupTests: MultiKeyTestCase {
         try attach("work", work, SopsAdapter().generateMasterKey())
         _ = try create("default", directory + "/third")
         XCTAssertEqual(try store.loadConfig().defaultVault, "personal")
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory + "/third")
-        XCTAssertNotNil(try store.load())
+        XCTAssertEqual(try store.loadConfig().allVaults, [
+            VaultBinding("personal", personal), VaultBinding("work", work), VaultBinding("default", directory + "/third")
+        ])
+        XCTAssertNotNil(try store.load("default"))
     }
 
     func testAnAttachedVaultCanBeTheFirst() throws {
@@ -77,14 +79,20 @@ final class VaultSetupTests: MultiKeyTestCase {
     /// As on a machine that was set up before there was a preferred vault.
     func testExistingMachinesKeepTheirPreference() throws {
         try setUpBothKeys()
-        let before = try store.loadConfig()
-        XCTAssertNil(before.defaultVault)
-        let keystore = try Data(contentsOf: URL(fileURLWithPath: store.keystorePath))
+        let before = try store.updateConfig { $0.defaultVault = nil }
+        let keystore = try Data(contentsOf: URL(fileURLWithPath: store.path(ofKey: "default")))
         _ = try create("third", directory + "/third")
         XCTAssertNil(try store.loadConfig().defaultVault)
         XCTAssertEqual(try store.loadConfig().effectiveDefaultVault?.name, "default")
         XCTAssertEqual(Array(try store.loadConfig().allVaults.prefix(2)), before.allVaults)
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: store.keystorePath)), keystore)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: store.path(ofKey: "default"))), keystore)
+    }
+
+    /// Its name is still there, but no vault is, so the next one is the first again.
+    func testAPreferenceForAVaultThatIsGoneDoesNotStandInTheWay() throws {
+        try store.updateConfig { $0.defaultVault = "gone" }
+        _ = try create("personal", personal)
+        XCTAssertEqual(try store.loadConfig().defaultVault, "personal")
     }
 
     func testNewVaultsNeedADirectoryWithoutEncryptedFiles() throws {
@@ -253,20 +261,22 @@ final class VaultSetupTests: MultiKeyTestCase {
     func testAVaultWithoutItsKeyCanBeAttached() throws {
         for path in [personal, work] { try makeDirectory(path) }
         try write(#"{"version": 1, "configs": {}}"#, to: personal + "/.keyotter.json")
-        try store.updateConfig { $0.defaultVaultDir = self.personal }
+        try store.bind("default", personal)
         let secret = try SopsAdapter().generateMasterKey()
-        assertThrows("「default」已绑定到") { try self.attach("default", self.work, secret) }
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, personal)
+        assertThrows("「default」已绑定到 \(personal)") { try self.attach("default", self.work, secret) }
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("default", personal)])
+        XCTAssertNil(try store.load("default"))
         try attach("default", personal, secret)
-        XCTAssertNotNil(try store.load())
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("default", personal)])
+        XCTAssertNotNil(try store.load("default"))
     }
 
     func testAKeyWithoutADirectoryIsPointedToTheCommandLine() throws {
         let secret = try SopsAdapter().generateMasterKey()
-        try store.create(secret: secret, sealer: sealer, sops: SopsAdapter())
+        try store.createUnboundKey(secret: secret, sealer: sealer)
         try makeDirectory(work)
         for name in ["work", "default"] {
-            assertThrows("keyotter config --vault-dir <目录>") { try self.attach(name, self.work, secret) }
+            assertThrows("keyotter config --bind-vault default --vault-dir <目录>") { try self.attach(name, self.work, secret) }
         }
         XCTAssertEqual(try store.loadConfig().allVaults, [])
     }

@@ -6,27 +6,29 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
     func testSecureEnclaveRoundTripThroughKeystoreFile() throws {
         // Virtual machines such as hosted CI runners have none.
         try XCTSkipUnless(SecureEnclave.isAvailable, "Secure Enclave unavailable on this runner")
-        let sops = SopsAdapter()
-        let secret = try sops.generateMasterKey()
         let store = KeyStore(directory: directory)
-        try store.create(secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: false), sops: sops)
+        let create = { try store.createVault(
+            name: "work", directory: self.directory + "/vaults", sealer: SecureEnclaveKeySealer(requireUserPresence: false), sops: SopsAdapter()
+        ) }
+        let secret = try create().secret
+        let path = store.path(ofKey: "work")
 
-        let raw = try String(contentsOfFile: store.keystorePath, encoding: .utf8)
+        let raw = try String(contentsOfFile: path, encoding: .utf8)
         XCTAssertFalse(raw.contains("AGE-SECRET-KEY"))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         XCTAssertEqual(Set(object.keys), ["recipient", "seKeyRepresentation", "ephemeralPublicKey", "sealedMasterKey"])
-        let mode = try FileManager.default.attributesOfItem(atPath: store.keystorePath)[.posixPermissions] as? Int
+        let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
 
         // A new sealer and a fresh read: only the persisted representation connects the two halves.
-        let sealed = try XCTUnwrap(KeyStore(directory: directory).load())
+        let sealed = try XCTUnwrap(KeyStore(directory: directory).load("work"))
         XCTAssertTrue(sealed.recipient.hasPrefix("age1"))
         let opened = try SecureEnclaveKeySealer(requireUserPresence: false).unseal(sealed)
         XCTAssertEqual(try opened.text, try secret.text)
 
-        XCTAssertThrowsError(try store.create(
-            secret: secret, sealer: SecureEnclaveKeySealer(requireUserPresence: false), sops: sops
-        ), "an existing keystore must never be replaced")
+        try store.updateConfig { try $0.unbind("work") }
+        XCTAssertThrowsError(try create(), "an existing keystore must never be replaced")
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), raw)
     }
 
     /// Every master key in use was sealed with these 21 bytes, which carry the product's name before v1.0.0.
@@ -81,29 +83,33 @@ final class KeySealerTests: TemporaryDirectoryTestCase {
 
     func testKeystoreFileIsReadDefensively() throws {
         let store = KeyStore(directory: directory)
-        XCTAssertNil(try store.load())
-        XCTAssertNil(try KeyStore(directory: directory + "/missing").load())
-        try store.create(secret: SopsAdapter().generateMasterKey(), sealer: InMemoryKeySealer(), sops: SopsAdapter())
-        XCTAssertNotNil(try store.load())
+        let load = { try store.load("work") }
+        XCTAssertNil(try load())
+        XCTAssertNil(try KeyStore(directory: directory + "/missing").load("work"))
+        try store.createUnboundKey("work", sealer: InMemoryKeySealer())
+        XCTAssertNotNil(try load())
 
-        XCTAssertEqual(chmod(store.keystorePath, 0o644), 0)
-        XCTAssertThrowsError(try store.load(), "readable by others")
-        XCTAssertEqual(chmod(store.keystorePath, 0o600), 0)
-        XCTAssertEqual(chmod(directory, 0o755), 0)
-        XCTAssertThrowsError(try store.load(), "directory open to others")
-        XCTAssertEqual(chmod(directory, 0o700), 0)
+        let path = store.path(ofKey: "work")
+        XCTAssertEqual(chmod(path, 0o644), 0)
+        XCTAssertThrowsError(try load(), "readable by others")
+        XCTAssertEqual(chmod(path, 0o600), 0)
+        for parent in [directory, store.keysDirectory] {
+            XCTAssertEqual(chmod(parent, 0o755), 0)
+            XCTAssertThrowsError(try load(), "directory open to others: \(parent)")
+            XCTAssertEqual(chmod(parent, 0o700), 0)
+        }
 
-        XCTAssertEqual(rename(store.keystorePath, directory + "/real"), 0)
-        XCTAssertEqual(symlink(directory + "/real", store.keystorePath), 0)
-        XCTAssertThrowsError(try store.load(), "symlink")
-        XCTAssertEqual(unlink(store.keystorePath), 0)
-        XCTAssertEqual(mkfifo(store.keystorePath, 0o600), 0)
-        XCTAssertThrowsError(try store.load(), "must neither block on nor accept a FIFO")
-        XCTAssertEqual(unlink(store.keystorePath), 0)
+        XCTAssertEqual(rename(path, directory + "/real"), 0)
+        XCTAssertEqual(symlink(directory + "/real", path), 0)
+        XCTAssertThrowsError(try load(), "symlink")
+        XCTAssertEqual(unlink(path), 0)
+        XCTAssertEqual(mkfifo(path, 0o600), 0)
+        XCTAssertThrowsError(try load(), "must neither block on nor accept a FIFO")
+        XCTAssertEqual(unlink(path), 0)
         XCTAssertTrue(FileManager.default.createFile(
-            atPath: store.keystorePath, contents: Data(count: 65 << 10), attributes: [.posixPermissions: 0o600]
+            atPath: path, contents: Data(count: 65 << 10), attributes: [.posixPermissions: 0o600]
         ))
-        XCTAssertThrowsError(try store.load()) { XCTAssertTrue($0.localizedDescription.contains("超过")) }
+        XCTAssertThrowsError(try load()) { XCTAssertTrue($0.localizedDescription.contains("超过")) }
     }
 
     func testCancellationReachesAHandlerRegisteredLate() {

@@ -12,6 +12,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
     private var service: AgentService!
     private var recipient = ""
     private var store: KeyStore { KeyStore(directory: directory) }
+    private var vaults: String { directory + "/vaults" }
 
     private func startService(sealer: KeySealer? = nil) throws {
         let cli = try CodeIdentity(binary: Self.cliPath)
@@ -22,8 +23,8 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         )
         let secret = try SopsAdapter().generateMasterKey()
         recipient = try SopsAdapter().recipient(for: secret)
-        try service.initialize(with: secret)
-        try store.updateConfig { $0.defaultVaultDir = directory }
+        try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try service.attachVault(with: secret, name: "default", directory: vaults)
         try service.start()
     }
 
@@ -35,7 +36,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
     /// Goes around `SopsAdapter`, which only writes strings.
     @discardableResult
     private func vault(_ name: String, _ json: String) throws -> VaultKeyEntry {
-        let path = directory + "/" + name
+        let path = vaults + "/" + name
         let encrypted = try Subprocess(
             SopsAdapter.locate("sops"),
             ["--config", "/dev/null", "encrypt", "--age", recipient, "--input-type", "json",
@@ -83,12 +84,12 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         }
         XCTAssertEqual(try service.decryptKeyForQuickFill(vaultPath: path, key: "TWO"), "othervalue")
         XCTAssertEqual(service.recentKeys.map(\.key), ["TWO", "ONE"])
-        XCTAssertEqual(service.recentKeys.map(\.vaultPath), ["a.yaml", "a.yaml"])
+        XCTAssertEqual(service.recentKeys.map(\.vaultPath), [vaults + "/a.yaml", vaults + "/a.yaml"])
         let recorded = try String(contentsOfFile: store.recentKeysPath, encoding: .utf8)
         XCTAssertFalse(recorded.contains("secretvalue") || recorded.contains("othervalue"))
 
         XCTAssertThrowsError(try service.decryptKeyForQuickFill(vaultPath: path, key: "GONE"))
-        XCTAssertThrowsError(try service.decryptKeyForQuickFill(vaultPath: directory + "/none.yaml", key: "ONE"))
+        XCTAssertThrowsError(try service.decryptKeyForQuickFill(vaultPath: vaults + "/none.yaml", key: "ONE"))
         XCTAssertEqual(sealer.unsealCount, 3, "impossible requests fail before Touch ID")
         XCTAssertEqual(service.recentKeys.count, 2)
     }
@@ -147,7 +148,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         }
         let sealer = ReasonSealer()
         try startService(sealer: sealer)
-        try FileManager.default.createDirectory(atPath: directory + "/web", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: vaults + "/web", withIntermediateDirectories: true)
         for name in ["web/dev.yaml", "web/prod.yaml"] {
             _ = try service.decryptKeyForQuickFill(vaultPath: vault(name, #"{"ONE": "v"}"#).fullPath, key: "ONE")
         }
@@ -345,7 +346,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         let entries = (1...7).map {
             VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: "/v/web/dev.yaml", keyName: "KEY_\($0)", tier: .dev)
         }
-        let index = VaultIndex(directory: "/v", entries: entries)
+        let index = VaultIndex(entries: entries, vaultNames: ["default"])
         let model = QuickFillModel(pastes: true)
         XCTAssertNil(model.selectedEntry)
         model.moveSelection(by: 1)
@@ -355,7 +356,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(model.title, "密钥库预览（输入关键词搜索）")
         XCTAssertEqual(model.entries, Array(entries.prefix(5)))
 
-        model.content = .index(index, recent: [.init(vaultPath: "web/dev.yaml", key: "KEY_6", usedAt: Date())])
+        model.content = .index(index, recent: [.init(vaultPath: "/v/web/dev.yaml", key: "KEY_6", usedAt: Date())])
         XCTAssertEqual(model.title, "最近使用")
         XCTAssertEqual(model.entries, [entries[5]])
 
@@ -372,22 +373,25 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         XCTAssertNil(model.selectedEntry)
 
         for content in [
-            QuickFillModel.Content.index(VaultIndex(directory: nil, entries: []), recent: []),
-            .index(VaultIndex(directory: "/v", entries: []), recent: []), .failure("x")
+            QuickFillModel.Content.index(VaultIndex(entries: [], vaultNames: []), recent: []),
+            .index(VaultIndex(entries: [], vaultNames: ["default"]), recent: []), .failure("x")
         ] {
             model.content = content
             XCTAssertNotNil(model.hint)
             XCTAssertNil(model.selectedEntry)
         }
-        model.content = .index(VaultIndex(directory: nil, entries: []), recent: [])
+        model.content = .index(VaultIndex(entries: [], vaultNames: []), recent: [])
         XCTAssertEqual(model.hint, "还没有密钥库。\n请在 KeyOtter 菜单栏里选择「新建密钥库…」或「接入已有密钥库…」。", "names the menu items as they are")
         XCTAssertEqual(QuickFillView.vaultName(entries[0], showsVault: false), "web / dev")
         XCTAssertFalse(model.showsVaultNames)
         let other = VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: "/w/web/dev.yaml", keyName: "KEY_1", tier: .dev, vaultName: "work")
         model.query = ""
-        model.content = .index(VaultIndex(directory: nil, entries: [other], vaultNames: ["work"]), recent: [])
+        model.content = .index(VaultIndex(entries: [other], vaultNames: ["work"]), recent: [])
+        XCTAssertFalse(model.showsVaultNames, "one alone needs no name, whatever it is")
+        XCTAssertEqual(model.entries, [other])
+        model.content = .index(VaultIndex(entries: [entries[0], other], vaultNames: ["default", "work"]), recent: [])
         XCTAssertTrue(model.showsVaultNames)
-        XCTAssertEqual(model.entries, [other], "a default directory is not required")
+        XCTAssertEqual(QuickFillView.vaultName(entries[0], showsVault: true), "default · web / dev")
         XCTAssertEqual(QuickFillView.vaultName(other, showsVault: true), "work · web / dev")
     }
 

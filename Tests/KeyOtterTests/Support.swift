@@ -57,6 +57,41 @@ extension ApprovalDecision {
     }
 }
 
+extension VaultBinding {
+    /// Bound to the master key of the same name.
+    init(_ name: String, _ path: String) { self.init(name: name, path: path, key: name) }
+}
+
+extension KeyStore {
+    /// Binds a directory without a look at it, e.g. one whose master key is not on this Mac.
+    func bind(_ name: String, _ path: String) throws { try updateConfig { try $0.bind(VaultBinding(name, path)) } }
+
+    /// A master key without a vault directory, which is what unbinding leaves behind.
+    @discardableResult
+    func createUnboundKey(_ name: String = "default", secret: SecretBuffer? = nil, sealer: KeySealer) throws -> SealedKey {
+        let path = directory + "/unbound"
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { rmdir(path) }
+        let sops = SopsAdapter()
+        let sealed = try attachVault(secret: secret ?? sops.generateMasterKey(), name: name, directory: path, sealer: sealer, sops: sops)
+        try updateConfig { try $0.unbind(name) }
+        return sealed
+    }
+}
+
+extension VaultKeyEntry {
+    /// In a vault directory whose name does not matter.
+    init(
+        vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, risk: RiskLevel = .standard,
+        displayName: String? = nil, description: String? = nil
+    ) {
+        self.init(
+            vaultRelativePath: vaultRelativePath, fullPath: fullPath, keyName: keyName, tier: tier, risk: risk, vaultName: "default",
+            displayName: displayName, description: description
+        )
+    }
+}
+
 extension SessionPolicyStore {
     /// Coverage of `standard` keys in a vault whose contents do not matter.
     func allows(
@@ -103,6 +138,14 @@ final class Recorder<Value>: @unchecked Sendable {
     private var stored: [Value] = []
     func append(_ value: Value) { lock.withLock { stored.append(value) } }
     var values: [Value] { lock.withLock { stored } }
+}
+
+/// Time that passes only when a test says so.
+final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: TimeInterval = 0
+    var now: TimeInterval { lock.withLock { time } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { time += seconds } }
 }
 
 struct Output {
