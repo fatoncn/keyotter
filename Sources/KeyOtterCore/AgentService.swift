@@ -23,6 +23,7 @@ public final class AgentService: @unchecked Sendable {
     private let broker = SopsKeyBroker()
     private let writeLock = NSLock()
     private let gitSync: VaultGitSync
+    private let applicationNames: ApplicationNames
 
     private let lock = NSLock()
     private var policy: SessionPolicyStore
@@ -50,11 +51,12 @@ public final class AgentService: @unchecked Sendable {
     /// - Parameter trust: whether a connecting process is the genuine `keyotter` CLI. Without this check the
     ///   command line shown to the user would only be a claim made by whoever connected.
     public convenience init(
-        store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool
+        store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool,
+        applicationNames: ApplicationNames = ApplicationNames { _ in nil }
     ) {
         self.init(
             store: store, sealer: sealer, sops: sops, trust: trust, approvalTimeout: 600, now: monotonicNow,
-            readChain: { ProcessInspector.chain(from: $0) }
+            readChain: { ProcessInspector.chain(from: $0) }, applicationNames: applicationNames
         )
     }
 
@@ -62,7 +64,8 @@ public final class AgentService: @unchecked Sendable {
         store: KeyStore, sealer: KeySealer, sops: SopsAdapter, trust: @escaping @Sendable (Peer) -> Bool,
         approvalTimeout: TimeInterval, now: @escaping () -> TimeInterval,
         wallNow: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
-        readChain: @escaping @Sendable (pid_t) -> [ProcessNode], gitSync: VaultGitSync = VaultGitSync()
+        readChain: @escaping @Sendable (pid_t) -> [ProcessNode], gitSync: VaultGitSync = VaultGitSync(),
+        applicationNames: ApplicationNames = ApplicationNames { _ in nil }
     ) {
         self.store = store
         self.sealer = sealer
@@ -73,6 +76,7 @@ public final class AgentService: @unchecked Sendable {
         self.now = now
         self.wallNow = wallNow
         self.gitSync = gitSync
+        self.applicationNames = applicationNames
         policy = SessionPolicyStore(now: now)
         approvals = ApprovalQueue(now: now)
     }
@@ -118,40 +122,70 @@ public final class AgentService: @unchecked Sendable {
 
     // MARK: State
 
+    /// Everything in memory that `status` shows, as it was at one moment.
+    private struct Snapshot {
+        let now: TimeInterval
+        let wall: TimeInterval
+        let active: [SessionGrant]
+        /// What was approved before a restart and has not been used since.
+        let dormant: [GrantRecord]
+        /// The names of the master keys in memory.
+        let unlocked: Set<String>
+    }
+
+    private typealias Programs = [Data: (identifier: String, name: String?)]
+
     public var status: AgentStatus {
-        let (keys, syncs) = (masterKeys(), gitSync.statuses(config))
-        return lock.withLock {
-            let now = now()
-            let active = policy.active
-            let grants = active.map {
-                let owner = $0.target.owner
-                let isGone = $0.requirement != nil && ProcessInspector.identity(of: owner.pid)?.0 != owner
-                return AgentStatus.Grant(
-                    id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: isGone ? 0 : owner.pid,
-                    keyName: $0.keyName, vaultName: $0.vaultName, vaultPath: $0.vaultPath, operation: $0.operation, keys: $0.allowedKeys.sorted(),
-                    secondsLeft: Self.wholeSeconds($0.expiresAt - now), hasMixedExpiries: $0.hasMixedExpiries, risk: $0.risk,
-                    isUnlimited: $0.expiresAt == .infinity ? true : nil
-                )
-            } + dormantGrants(besides: active, now: now)
-            let state: AgentStatus.State = keys.isEmpty ? .uninitialized : (unlockedKeys.isEmpty ? .locked : .unlocked)
-            return AgentStatus(
-                state: state,
-                keys: keys.map { .init(name: $0.name, recipient: $0.recipient, isUnlocked: unlockedKeys[$0.name] != nil) },
-                grants: grants, syncs: syncs
+        let (keys, syncs, snapshot) = (masterKeys(), gitSync.statuses(config), snapshot())
+        // Looking for applications may take a while, so `lock` is not held any more.
+        let programs = programs(of: Set(snapshot.active.compactMap(\.requirement)).union(snapshot.dormant.map(\.host)))
+        return AgentStatus(
+            state: keys.isEmpty ? .uninitialized : (snapshot.unlocked.isEmpty ? .locked : .unlocked),
+            keys: keys.map { .init(name: $0.name, recipient: $0.recipient, isUnlocked: snapshot.unlocked.contains($0.name)) },
+            grants: activeGrants(snapshot, programs) + dormantGrants(snapshot, programs), syncs: syncs
+        )
+    }
+
+    private func snapshot() -> Snapshot {
+        lock.withLock {
+            let (now, wall, active) = (now(), wallNow(), policy.active)
+            let dormant = dormantRecords(besides: active, now: now, wall: wall)
+            return Snapshot(now: now, wall: wall, active: active, dormant: dormant, unlocked: Set(unlockedKeys.keys))
+        }
+    }
+
+    /// Those with an identifier, by their code requirement.
+    private func programs(of requirements: Set<Data>) -> Programs {
+        var programs: Programs = [:]
+        for requirement in requirements {
+            guard let identifier = HostSignature.identifier(of: requirement) else { continue }
+            programs[requirement] = (identifier, applicationNames.name(of: identifier))
+        }
+        return programs
+    }
+
+    private func activeGrants(_ snapshot: Snapshot, _ programs: Programs) -> [AgentStatus.Grant] {
+        snapshot.active.map {
+            let owner = $0.target.owner
+            let isGone = $0.requirement != nil && ProcessInspector.identity(of: owner.pid)?.0 != owner
+            return AgentStatus.Grant(
+                id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: isGone ? 0 : owner.pid,
+                keyName: $0.keyName, vaultName: $0.vaultName, vaultPath: $0.vaultPath, operation: $0.operation, keys: $0.allowedKeys.sorted(),
+                secondsLeft: Self.wholeSeconds($0.expiresAt - snapshot.now), hasMixedExpiries: $0.hasMixedExpiries, risk: $0.risk,
+                isUnlimited: $0.expiresAt == .infinity ? true : nil, programIdentifier: $0.requirement.flatMap { programs[$0]?.identifier }
             )
         }
     }
 
-    /// What was approved before a restart and has not been used since. Named after the program's signature, because nothing
-    /// in the file has been checked yet. Call with `lock` held.
-    private func dormantGrants(besides active: [SessionGrant], now: TimeInterval) -> [AgentStatus.Grant] {
-        let wall = wallNow()
-        return Dictionary(grouping: dormantRecords(besides: active, now: now, wall: wall), by: \.grantID).sorted { $0.key < $1.key }.map { id, records in
-            let (first, left) = (records[0], Set(records.map { $0.remaining(now: now, wall: wall).rounded() }))
+    /// Named after the program's signature, because nothing in the file has been checked yet.
+    private func dormantGrants(_ snapshot: Snapshot, _ programs: Programs) -> [AgentStatus.Grant] {
+        Dictionary(grouping: snapshot.dormant, by: \.grantID).sorted { $0.key < $1.key }.map { id, records in
+            let (first, left) = (records[0], Set(records.map { $0.remaining(now: snapshot.now, wall: snapshot.wall).rounded() }))
             return AgentStatus.Grant(
-                id: id, scope: first.scope, label: Self.label(of: first),
+                id: id, scope: first.scope, label: Self.label(of: first, program: programs[first.host]?.name),
                 ownerPID: 0, keyName: first.keyName, vaultName: first.vaultName, vaultPath: first.vaultPath, operation: .read, keys: records.map(\.key).sorted(),
-                secondsLeft: Self.wholeSeconds(left.max() ?? 0), hasMixedExpiries: left.count > 1, isUnlimited: left.contains(.infinity) ? true : nil, isDormant: true
+                secondsLeft: Self.wholeSeconds(left.max() ?? 0), hasMixedExpiries: left.count > 1, isUnlimited: left.contains(.infinity) ? true : nil, isDormant: true,
+                programIdentifier: programs[first.host]?.identifier
             )
         }
     }
@@ -163,8 +197,9 @@ public final class AgentService: @unchecked Sendable {
     }
 
     /// For a grant whose program is not at hand.
-    private static func label(of record: GrantRecord) -> String {
-        let program = HostSignature.name(of: record.host)
+    /// - Parameter program: what the application calls itself, if it was found.
+    private static func label(of record: GrantRecord, program: String?) -> String {
+        let program = program ?? HostSignature.name(of: record.host)
         return record.directory.map { "项目 \(DisplayText.plain(($0 as NSString).lastPathComponent))（\(program)）" } ?? "整个 \(program)"
     }
 
@@ -1469,6 +1504,8 @@ public final class AgentService: @unchecked Sendable {
     /// Puts decrypted variables of one vault in memory, once that is on record.
     /// - Returns: how many. Those that were revoked or ran out in the meantime are left out.
     private func activate(_ verified: [GrantRecord], _ values: [String: String], _ generation: Int) throws -> Int {
+        // Looking for applications may take a while, so it comes before the checks and without `lock`.
+        let programs = programs(of: Set(verified.map(\.host)))
         // Decrypting took time, in which the limit may have been lowered or a grant revoked.
         let config = try store.loadConfig()
         applyPreferences(config)
@@ -1486,7 +1523,8 @@ public final class AgentService: @unchecked Sendable {
                 guard let value = values[record.key] else { continue }
                 // No process has this identity. The host's signature decides who may use the grant.
                 policy.add(
-                    record.target(owner: ProcessIdentity(pid: 0, startSec: 0, startUsec: 0)), label: Self.label(of: record), keyName: record.keyName,
+                    record.target(owner: ProcessIdentity(pid: 0, startSec: 0, startUsec: 0)),
+                    label: Self.label(of: record, program: programs[record.host]?.name), keyName: record.keyName,
                     vaultName: record.vaultName, vaultPath: record.vaultPath, operation: .read, keys: [record.key],
                     lifetime: record.remaining(now: now, wall: wall), vaultDigest: record.vaultDigest, values: [record.key: SecretBuffer(text: value)],
                     requirement: record.host, age: now - record.approvedAt, id: record.grantID

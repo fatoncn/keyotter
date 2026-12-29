@@ -161,7 +161,7 @@ vaults/
 ├── shared/
 │   └── llm.yaml          # 多个项目共用
 ├── webapp/
-│   ├── dev.yaml          # keyotter run -p webapp -e dev
+│   ├── dev.yaml          # 对应 -p webapp -e dev
 │   ├── staging.yaml
 │   └── prod.yaml
 └── worker/
@@ -182,7 +182,7 @@ keys.txt
 公共变量和项目变量可以叠加，同名键以 `-p/-e` 指定的项目保险库为准：
 
 ```sh
-keyotter run --file shared/llm.yaml -p webapp -e dev -- pnpm dev
+keyotter run --file shared/llm.yaml -p webapp -e dev --reason '本地开发' -- pnpm dev
 ```
 
 **写入后自动同步**：密钥库目录本身就是 Git 仓库的顶层时，`set`、`risk`、`meta`、`rm` 成功后会自动提交，并在后台推送到当前分支的上游，没有上游时推送到 `origin` 的同名分支。
@@ -225,7 +225,7 @@ keyotter import -v work --vault-dir ~/work-secrets
 
 ```sh
 keyotter set -v work -p api -e dev --name '接口令牌' API_TOKEN
-keyotter run -v work -p api -e dev -- pnpm dev
+keyotter run -v work -p api -e dev --reason '本地开发' -- pnpm dev
 keyotter list --all                 # personal:webapp/dev.yaml、work:api/dev.yaml …
 keyotter recipient --key work       # 公钥，发给同事用来加密文件
 ```
@@ -246,7 +246,7 @@ keyotter recipient --key work       # 公钥，发给同事用来加密文件
 本项目的密钥由 KeyOtter 管理，保险库是 `-p webapp -e <dev|staging|prod>`。完整规范见 `keyotter --help`。
 
 - 先自查：`keyotter status`、`keyotter list`、`keyotter keys -p webapp -e dev` 不解密、不弹窗。
-- 只取需要的变量，并说明用途：
+- 只取需要的变量，并用 `--reason` 说明用途（`run` 必填）：
   `keyotter run -p webapp -e dev --only API_TOKEN,DB_URL --reason '跑集成测试' -- pnpm test`
 - 平时不写 `--scope`：读取由用户的默认偏好决定，写入（`set`）默认预选 `once`；明确只需一次时用 `--scope once`，确需更窄范围时才写其他值。资产类变量（`keyotter keys` 标了 `[asset]`）总是预选 `once`。
 - 不要为了少弹窗降低等级；确需降级时先问用户。`--risk config` 是明文存储，只用于接口地址、区域、开关这类非秘密，拿不准就不要用。
@@ -386,7 +386,7 @@ unset SOPS_AGE_KEY
 | `keyotter set -p webapp -e dev --name <名称> [--desc <描述>] API_TOKEN` | 写入一个值，隐藏输入或从管道读入；文件不存在则新建。已有名称时可省略 `--name`。多个密钥库或多把主密钥时必须加 `-v <密钥库>` | 更新已有文件时，配置除外 |
 | `keyotter rm -p webapp -e dev API_TOKEN`，或用 `--all` 代替变量名 | 删除一个变量，或整个保险库文件及其全部设置。加密变量需要 App 正在运行。多个密钥库或多把主密钥时要加 `-v <密钥库>` | 每次都弹，配置除外 |
 | `keyotter sync`，或 `-v <密钥库>`、`--all`，可加 `--allow-delete` | 立即推送并等待结果。不带参数时用当前目录所在的密钥库，或唯一的那个 | 推送含删除的改动时 |
-| `keyotter run -p webapp -e dev -- <命令>` | 注入变量并执行命令 | 没有可用授权时，配置除外 |
+| `keyotter run -p webapp -e dev --reason <用途> -- <命令>` | 注入变量并执行命令，`--reason` 必填 | 没有可用授权时，配置除外 |
 | `keyotter log`，可加 `--limit <条数>`、`--json` | 查看本机的调用日志，默认最近 50 条，最多 1000 条 | 否 |
 | `keyotter revoke --all`，或 `--id <编号>` | 收回授权 | 否 |
 | `keyotter lock` | 清除内存中的主密钥，收回资产类和写入授权；普通变量的读取授权保留 | 否 |
@@ -405,7 +405,7 @@ unset SOPS_AGE_KEY
 | `--file <保险库>` | 可重复。在密钥库目录里找，且不能跳出该目录；以 `/`、`./`、`../`、`~/` 开头，或没有密钥库时，按普通路径处理 |
 | `--only K1,K2` | 只取这几个变量 |
 | `--scope <范围>` | 预选 `once`、`session`、`project` 或 `host`，不写时使用你设置的默认预选范围，最终由你决定。`set` 也支持，不写时预选 `once` |
-| `--reason <用途>` | 显示在弹窗里，最长 120 字符 |
+| `--reason <用途>` | **必填**。说明读取密钥的用途，显示在弹窗里，最长 120 字符，不要写入秘密。`set`、`rm`、`risk`、`sync` 也支持，可以不写 |
 | `--pristine` | 不继承任何环境变量，连 `PATH` 也没有 |
 
 - **退出码**：`0` 成功；`1` 被拒绝或运行错误；`2` 参数错误；`126` 无法执行，或等待确认期间命令的符号链接被改动；`127` 找不到命令。`run` 开始执行后，透传目标命令自己的退出码。
@@ -444,8 +444,8 @@ keyotter/
 3. 通过后推送同名标签，工作流会再跑一遍并发布 GitHub Release：
 
    ```sh
-   git tag v1.2.1
-   git push origin v1.2.1
+   git tag v1.3.0
+   git push origin v1.3.0
    ```
 
 标签必须与 `VERSION` 一致。带后缀的版本（如 `1.2.0-beta.1`）会标为预发布。本地用 `./scripts/build-app.sh --universal` 可以打出同样的双架构包，需要完整的 Xcode。

@@ -198,7 +198,7 @@ final class MenuTests: XCTestCase {
         let cases = [(1, "授权管理与收回"), (2, "授权管理与收回"), (3, "更多授权与收回（另 1 条）"), (4, "更多授权与收回（另 2 条）")]
         for (count, submenuTitle) in cases {
             fill(.unlocked, grants: grants(count), config: demoConfig)
-            let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
+            let rows = (0..<count).map { "整个 Orca · app\($0)/staging（3 项） · 剩 6 天" }
             XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle, "云同步：检查中…"] + bottom)
             let more = try submenu(submenuTitle)
             XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（含已保存）"], "nothing from the first level again")
@@ -270,11 +270,29 @@ final class MenuTests: XCTestCase {
         let rows = (menu.items + more.items).filter { $0.representedObject is String }
         XCTAssertEqual(rows.count, 4)
         for row in rows {
-            XCTAssertLessThanOrEqual(row.title.count, 48, row.title)
+            XCTAssertLessThanOrEqual(row.title.count, 60, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
             for detail in [grant.label, grant.vaultPath, grant.keys.joined(separator: ", "), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
                 XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")
             }
+        }
+    }
+
+    func testTheToolTipKeepsTheIdentifierBehindAnApplicationName() throws {
+        let toolTip = { [self] (label: String, identifier: String?) in
+            var grant = AgentStatus.Grant(
+                id: "1", scope: .host, label: label, ownerPID: 0, keyName: "default", vaultName: "default", vaultPath: "/Users/demo/vaults/web/dev.yaml",
+                operation: .read, keys: ["A"], secondsLeft: 7199, isDormant: true
+            )
+            grant.programIdentifier = identifier
+            fill(.locked, grants: [grant], config: demoConfig)
+            return try XCTUnwrap(menu.items.first { $0.representedObject as? String == "1" }?.toolTip).components(separatedBy: "\n")
+        }
+        for label in ["整个 IDE", "项目 web（IDE）", "项目 com.example.ide（IDE）"] {
+            XCTAssertEqual(try toolTip(label, "com.example.ide")[1...2], [label, "程序标识 com.example.ide"])
+        }
+        for (label, identifier) in [("整个 com.example.ide", "com.example.ide"), ("项目 web（com.example.ide）", "com.example.ide"), ("整个 构建 0123abcd", nil)] {
+            XCTAssertEqual(try toolTip(label, identifier)[1...2], [label, "/Users/demo/vaults/web/dev.yaml"], "said once")
         }
     }
 

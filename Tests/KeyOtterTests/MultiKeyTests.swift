@@ -417,7 +417,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
     }
 
     private func read(_ arguments: String...) throws -> Output {
-        try start(Self.cliPath, ["run"] + arguments + ["--", "/usr/bin/printenv", "ONE"])()
+        try start(Self.cliPath, ["run"] + arguments + ["--reason", "测试", "--", "/usr/bin/printenv", "ONE"])()
     }
 
     private var unlocked: [String] { service.status.keys.filter(\.isUnlocked).map(\.name) }
@@ -533,7 +533,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         // Reading still finds its way.
         XCTAssertEqual(try read("-p", "api", "-e", "dev").stdout, "changed\n")
         XCTAssertEqual(sealer.recipients.values.last, defaultKey)
-        XCTAssertEqual(try cli("run", "-p", "api", "-e", "dev", "--", "/usr/bin/printenv", "ONE", in: work).stdout, "changed\n")
+        XCTAssertEqual(try cli("run", "-p", "api", "-e", "dev", "--reason", "测试", "--", "/usr/bin/printenv", "ONE", in: work).stdout, "changed\n")
         XCTAssertEqual(sealer.recipients.values.last, workKey)
         XCTAssertEqual(try cli("keys", "-p", "api", "-e", "dev").stdout, "ONE\n")
         XCTAssertEqual(try cli("list").stdout, "api/dev.yaml\nweb/dev.yaml\n")
@@ -584,7 +584,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/web/prod.yaml", for: key) }
         let (mine, theirs) = (["-v", "default", "-p", "web", "-e", "prod"], ["-v", "work", "-p", "web", "-e", "prod"])
         let run = { (arguments: [String]) in
-            XCTAssertEqual(try self.start(Self.cliPath, ["run"] + arguments + ["--", "/usr/bin/true"], directory: self.directory + "/project")().stderr, "")
+            XCTAssertEqual(try self.start(Self.cliPath, ["run"] + arguments + ["--reason", "测试", "--", "/usr/bin/true"], directory: self.directory + "/project")().stderr, "")
         }
         try run(mine)
         XCTAssertEqual(unlocked, ["default"])
@@ -620,7 +620,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         try startService(deciding: .allow(.project))
         try makeDirectory(directory + "/project")
         let read = { (path: String) in
-            XCTAssertEqual(try self.cli("run", "--file", path, "--", "/usr/bin/true", in: self.directory + "/project").stderr, "")
+            XCTAssertEqual(try self.cli("run", "--file", path, "--reason", "测试", "--", "/usr/bin/true", in: self.directory + "/project").stderr, "")
         }
         for (path, key) in [(personal, defaultKey), (work, workKey)] { try createVault(path + "/prod.yaml", for: key) }
         try service.updateConfig { $0.defaultGrantDuration = .halfHour }
@@ -652,7 +652,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
 
         decide(.allow(.project))
         try makeDirectory(directory + "/project")
-        let output = try cli("run", "-v", "work", "-p", "api", "-e", "prod", "--", "/usr/bin/true", in: directory + "/project")
+        let output = try cli("run", "-v", "work", "-p", "api", "-e", "prod", "--reason", "测试", "--", "/usr/bin/true", in: directory + "/project")
         XCTAssertEqual(output.stderr, "")
         XCTAssertEqual(unlocked, ["work"])
         offset = GrantDuration.halfHour.seconds
@@ -790,7 +790,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         for arguments in [
             ["recipient", "--key", "work", "-v", "work"], ["list", "--all", "-v", "work"], ["config", "--bind-vault", "x"], ["config", "--key", "work"],
             ["config", "--bind-vault", "x", "--unbind-vault", "work", "--vault-dir", directory], ["config", "--vault-dir", work], ["config", "--unbind-vault", "work", "--vault-dir", work],
-            ["config", "--clear-vault-dir"], ["config", "--clear-vault-dir", "--grant-ttl", "30m"], ["run", "-v", "work", "--", "true"]
+            ["config", "--clear-vault-dir"], ["config", "--clear-vault-dir", "--grant-ttl", "30m"], ["run", "-v", "work", "--reason", "测试", "--", "true"]
         ] { XCTAssertEqual(try start(Self.cliPath, arguments)().status, 2, "\(arguments)") }
 
         XCTAssertTrue(try cli("config", "--vault-dir", work).stderr.hasPrefix("keyotter: --vault-dir 需要与 --bind-vault <名称> 一起使用\n"))

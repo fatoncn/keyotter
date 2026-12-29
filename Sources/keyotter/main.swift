@@ -19,7 +19,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter rm   [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) (<键名> | --all) [--reason <用途>]   删除一个键，或整个文件及其设置
   keyotter sync [-v <密钥库> | --all] [--allow-delete] [--reason <用途>]   立即推送；含删除的改动须加 --allow-delete，由用户用 Touch ID 确认
   keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
-                [--scope <范围>] [--reason <用途>] -- <命令> [参数...]
+                [--scope <范围>] --reason <用途> -- <命令> [参数...]
   keyotter revoke (--all | --id <授权编号>)
   keyotter lock                          清除内存中的主密钥，收回资产类和写入授权；普通变量的读取授权保留，要全部收回用 revoke --all
   keyotter log [--limit <条数>] [--json]  查看本机调用日志，默认最近 50 条
@@ -41,7 +41,7 @@ AI agent 调用规范（你组装请求，人只把关）：
      keyotter status                      守护端是否就绪、主密钥、密钥库目录、现有授权；报错说没有运行时，请用户启动 KeyOtter.app
      keyotter list --all                  所有密钥库里有哪些保险库，格式为 <密钥库>:<路径>
      keyotter keys -p myapp -e dev        可用的变量名（或 keyotter keys --file <保险库>），资产类标 [asset]，配置标 [config]；加 --desc 附上名称和描述
-2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么：
+2. 只取必需的变量，并用一句话说明用途，让人一眼看清要批准什么。run 必填 --reason，缺少或留空时报参数错误，不弹窗：
      keyotter run -p myapp -e dev --only API_TOKEN,DB_URL --reason '运行集成测试' -- pnpm test
    多个 --file 按顺序叠加，同名键以后面的为准，-p/-e 排在最后。环境不可信时加 --pristine：不继承任何变量，包括 PATH。
 3. 平时不写 --scope：弹窗按用户的默认偏好预选（出厂为 project，普通变量的读取为 7 天），由人决定；写了会盖掉用户的偏好。写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好。
@@ -53,7 +53,7 @@ AI agent 调用规范（你组装请求，人只把关）：
    默认预选的时长和范围是用户的偏好，见 keyotter status，不要代为修改。普通变量的读取授权最长为用户设的上限（出厂 90 天），锁屏后仍有效；project 和 host 的授权在重启后也有效，KeyOtter 启动时请用户用 Touch ID 恢复；没有恢复的，首次读取由用户用一次 Touch ID 恢复，不弹窗。
    资产类总是预选 once，不能选 host，最长 30 分钟，锁屏即失效；写入同样最长 30 分钟、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
-   --reason 最长 120 字符，不要写入秘密。
+   --reason 最长 120 字符，不要写入秘密；写操作可以不写。
 4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
 5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，rm 删除加密的键每次都弹窗，等用户用 Touch ID 确认，弹窗显示后最长 10 分钟，
    前面有别的请求时要先排队。不排队时调用超时至少留 12 分钟，另加命令耗时；可能排队的再加排队时间（审批全程最长约 62 分钟），或放到后台执行并等它结束。
@@ -131,21 +131,35 @@ struct Options {
     }
 
     mutating func hints() throws -> RequestHints {
-        let scope = try value("--scope").map { name in
+        RequestHints(scope: try scope(), reason: try reason())
+    }
+
+    mutating func scope() throws -> GrantScope? {
+        try value("--scope").map { name in
             guard let scope = GrantScope(rawValue: name) else {
                 throw UsageError(message: "--scope 只能是 once、session、project 或 host")
             }
             return scope
         }
-        return RequestHints(scope: scope, reason: try reason())
     }
 
     mutating func reason() throws -> String? {
-        let reason = try value("--reason")
-        guard (reason ?? "").count <= RequestHints.maximumReasonLength else {
+        try value("--reason").map(Self.checkedReason)
+    }
+
+    private static func checkedReason(_ reason: String) throws -> String {
+        guard reason.count <= RequestHints.maximumReasonLength else {
             throw UsageError(message: "--reason 最长 \(RequestHints.maximumReasonLength) 字符")
         }
         return reason
+    }
+
+    /// For `run`: whoever approves has to see what the secrets are for.
+    mutating func requiredReason() throws -> String {
+        guard let reason = try value("--reason"), !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw UsageError(message: "run 需要 --reason <用途> 说明读取密钥的用途")
+        }
+        return try Self.checkedReason(reason)
     }
 
     /// Whether a write may push: not with `--no-push`, nor with `KEYOTTER_NO_PUSH`, which covers a whole script.
@@ -647,11 +661,13 @@ func sync(_ vault: VaultBinding, allowsDeletions: Bool, reason: String?, skipsLo
 }
 
 func run(_ options: inout Options, command: [String]?) throws {
+    // First, so that it is reported whatever else is wrong with the vaults.
+    let purpose = try options.requiredReason()
     let directory = try options.directory()
     let files = try options.values("--file").map { try Options.path(for: $0, in: directory) }
         + [options.project()].compactMap { $0 }
         .map { try KeyStore.standard.vaultPath(project: $0.name, environment: $0.environment, in: directory.vault) }
-    let hints = try options.hints()
+    let hints = RequestHints(scope: try options.scope(), reason: purpose)
     let only = try options.value("--only")?.split(separator: ",").map(String.init)
     let pristine = options.flag("--pristine")
     try options.finish()
@@ -830,7 +846,7 @@ func showStatus() throws {
     print("启动自动恢复：\(config.restoresGrantsOnLaunch ? "开启（默认）" : "关闭")")
     for grant in status.grants {
         let source = "密钥库 \(grant.vaultName ?? "未绑定") · 主密钥 \(grant.keyName)"
-        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)")
+        print("  \(grant.id)  \(grant.summary(in: config.allVaults)) · \(grant.lockNote) · \(source) · \(grant.ownerNote)\(grant.programNote.map { " · " + $0 } ?? "")")
     }
 }
 

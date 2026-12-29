@@ -49,6 +49,10 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
     /// Run once each: the next time the service looks at the wall clock, and the next time somebody connects to it.
     nonisolated(unsafe) var onWallClock: (() -> Void)?
     nonisolated(unsafe) var onConnection: (() -> Void)?
+    /// What is installed, by bundle identifier.
+    let applications = Recorder<(identifier: String, url: URL)>()
+    /// The last one runs whenever an application is looked for.
+    let onLookup = Recorder<@Sendable () -> Void>()
     private var processes: [Process] = []
     var store: KeyStore { KeyStore(directory: directory) }
     var grantsPath: String { directory + "/grants.json" }
@@ -128,6 +132,10 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
                 let chain = ProcessInspector.chain(from: pid)
                 guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
                 return chain[..<end] + [host]
+            },
+            applicationNames: ApplicationNames { [applications, onLookup] identifier in
+                onLookup.values.last?()
+                return applications.values.last { $0.identifier == identifier }?.url
             }
         )
         decide(decision ?? .allow(.project, .ninetyDays))
@@ -157,7 +165,7 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
 
     @discardableResult
     func read(_ key: String = "ONE", in folder: String? = nil, line: UInt = #line) throws -> Output {
-        try cli("run", "--file", file, "--only", key, "--", "/bin/sh", "-c", "printf %s \"$\(key)\"", in: folder ?? project)
+        try cli("run", "--file", file, "--only", key, "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$\(key)\"", in: folder ?? project)
     }
 
     /// Reads and compares how often the user had to do something since the last look.
@@ -185,6 +193,15 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
         unlink(grantsPath)
         try data.write(to: URL(fileURLWithPath: grantsPath))
         XCTAssertEqual(chmod(grantsPath, mode), 0)
+    }
+
+    /// The code requirement of a program with this identifier, which need not exist.
+    func requirement(for identifier: String) throws -> String {
+        var (requirement, data): (SecRequirement?, CFData?)
+        let text = "anchor apple and identifier \"\(identifier)\"" as CFString
+        XCTAssertEqual(SecRequirementCreateWithString(text, [], &requirement), errSecSuccess)
+        XCTAssertEqual(SecRequirementCopyData(try XCTUnwrap(requirement), [], &data), errSecSuccess)
+        return try XCTUnwrap(data as Data?).base64EncodedString()
     }
 
     func events(_ action: AuditAction) throws -> [AuditEvent] { try store.auditLog.entries(limit: 1000).events.filter { $0.action == action } }
@@ -222,6 +239,61 @@ final class PersistedGrantTests: PersistedGrantTestCase {
 
             let reads = try events(.read)
             XCTAssertEqual(reads.suffix(3).map(\.auth), [.restored, .grant, .grant], "one line each")
+            XCTAssertEqual(try cli("revoke", "--all").status, 0)
+        }
+    }
+
+    /// Looking for an application takes time, in which another grant may come into being.
+    func testAGrantGivenDuringALookupIsNeverShownWithoutItsProgram() throws {
+        try assertRead(windows: 1, unseals: 1)
+        let saved = try requirement(for: "com.example.ide")
+        try restart { try edit { $0["host"] = saved } }
+        // Signed by Apple, so it has an identifier.
+        host = try launch("/bin/sleep", ["60"])
+        let (started, goOn, done) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        let (result, waited) = (Recorder<AgentStatus>(), Recorder<DispatchTimeoutResult>())
+        onLookup.append {
+            started.signal()
+            waited.append(goOn.wait(timeout: .now() + 20))
+        }
+        DispatchQueue.global().async { [service] in
+            if let status = service?.status { result.append(status) }
+            done.signal()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 20), .success)
+        onLookup.append {}
+        // Also shows that nothing is locked meanwhile.
+        try assertRead(windows: 1, unseals: 1)
+        goOn.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 20), .success)
+        XCTAssertEqual(waited.values, [.success], "the read did not have to wait for the lookup")
+
+        let during = try XCTUnwrap(result.values.first).grants
+        XCTAssertEqual(during.map(\.programIdentifier), ["com.example.ide"], "as it was when it was asked for")
+        XCTAssertEqual(during.filter { $0.isDormant != true && $0.programIdentifier == nil }, [])
+        let active = service.status.grants.filter { $0.isDormant != true }
+        XCTAssertEqual(active.map(\.programIdentifier), ["com.apple.sleep"])
+    }
+
+    /// Until it is used, nothing but the code requirement tells which program a saved grant belongs to.
+    func testAWaitingGrantShowsTheNameOfItsApplication() throws {
+        let labels: [(scope: GrantScope, label: (String) -> String)] = [(.host, { "整个 \($0)" }), (.project, { "项目 web（\($0)）" })]
+        for (scope, label) in labels {
+            let identifier = "com.example.ide-\(scope.rawValue)"
+            let host = try requirement(for: identifier)
+            decide(.allow(scope, .ninetyDays))
+            try assertRead(windows: 1, unseals: 1)
+            XCTAssertNil(service.status.grants.first?.programIdentifier, "known by its build only")
+            try restart { try edit { $0["host"] = host } }
+            var grant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertEqual([grant.label, grant.programIdentifier, grant.programNote], [label(identifier), identifier, nil])
+
+            // Installed while KeyOtter runs.
+            applications.append((identifier, URL(fileURLWithPath: "/nonexistent/IDE.app")))
+            grant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertEqual([grant.label, grant.programNote], [label("IDE"), "程序标识 \(identifier)"])
+            let status = try cli("status").stdout
+            XCTAssertTrue(status.contains(label("IDE")) && status.contains("程序标识 \(identifier)"), status)
             XCTAssertEqual(try cli("revoke", "--all").status, 0)
         }
     }
@@ -330,7 +402,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             try service.updateConfig { $0.maxGrantDuration = .always }
             decide(.allow(scope, .always))
             // A session needs a process of its own below the host.
-            let script = "'\(Self.cliPath)' run --file '\(file)' --only ONE -- /bin/sh -c 'printf %s \"$ONE\"'"
+            let script = "'\(Self.cliPath)' run --file '\(file)' --only ONE --reason test -- /bin/sh -c 'printf %s \"$ONE\"'"
             let output = try start("/bin/sh", ["-c", "\(script); \(script); :"], directory: project)()
             XCTAssertEqual(output.stdout, "canary-1canary-1", output.stderr)
             XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), scope.rawValue)
@@ -352,7 +424,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         XCTAssertEqual(service.status.grants, [])
         try assertRead("TWO", windows: 1, unseals: 1)
         // One asset variable makes the whole request one.
-        XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
         // More than 30 minutes for them is refused, whatever the limit and whoever decides.
         for duration in [GrantDuration.oneDay, .sevenDays, .ninetyDays, .oneYear, .always] {
@@ -393,7 +465,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             if used.count == 2 {
                 // A new approval goes on under the same id.
                 decide(.allow(.project, .halfHour))
-                XCTAssertEqual(try cli("run", "--file", file, "--", "/usr/bin/true", in: project).status, 0)
+                XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
             }
             XCTAssertEqual(service.status.grants.count, 1)
             XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
@@ -561,7 +633,7 @@ final class GrantHandoverTests: PersistedGrantTestCase {
     private func approveAlways(_ keys: String = "ONE") throws {
         XCTAssertEqual(try cli("config", "--max-grant-ttl", "always").status, 0)
         decide(.allow(.project, .always))
-        XCTAssertEqual(try cli("run", "--file", file, "--only", keys, "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--only", keys, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
     }
 
     override func tearDownWithError() throws {
@@ -728,7 +800,7 @@ final class GrantHandoverTests: PersistedGrantTestCase {
         try approveAlways("ONE,TWO")
         try restart()
         decide(.allow(.project, .always))
-        XCTAssertEqual(try cli("run", "--file", file, "--only", "THREE", "--", "/usr/bin/true", in: project).status, 0)
+        XCTAssertEqual(try cli("run", "--file", file, "--only", "THREE", "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
         let grants = service.status.grants
         XCTAssertEqual(grants.map(\.keys), [["THREE"], ["ONE", "TWO"]])
         XCTAssertEqual(Set(grants.map(\.id)).count, 1)
@@ -1050,7 +1122,7 @@ final class TamperedGrantTests: PersistedGrantTestCase {
         for leave in ["caller", "lock"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: Self.cliPath)
-            process.arguments = ["run", "--file", file, "--only", "ONE", "--", "/usr/bin/true"]
+            process.arguments = ["run", "--file", file, "--only", "ONE", "--reason", "测试", "--", "/usr/bin/true"]
             process.currentDirectoryURL = URL(fileURLWithPath: project)
             process.environment = ["KEYOTTER_DATA_DIR": directory, "PATH": "/usr/bin:/bin"]
             process.standardError = FileHandle.nullDevice

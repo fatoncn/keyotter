@@ -23,7 +23,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
 
     private func assertOther(windows: Int, unseals: Int, line: UInt = #line) throws {
         let before = (presented.values.count, sealer.reasons.values.count)
-        let output = try cli("run", "--file", other, "--only", "KEY", "--", "/bin/sh", "-c", "printf %s \"$KEY\"", in: project)
+        let output = try cli("run", "--file", other, "--only", "KEY", "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$KEY\"", in: project)
         XCTAssertEqual(output.stdout, "canary-3", output.stderr, line: line)
         XCTAssertEqual([presented.values.count - before.0, sealer.reasons.values.count - before.1], [windows, unseals], "windows, unseals", line: line)
     }
@@ -77,6 +77,66 @@ final class StartupRestoreTests: PersistedGrantTestCase {
             XCTAssertEqual(try cli("revoke", "--id", dormant.id).status, 0)
             XCTAssertEqual(savedKeys(), [])
         }
+    }
+
+    /// Restarts with every saved grant given to the program with this identifier instead, signed as if it had been approved.
+    private func restart(asGivenTo identifier: String) throws {
+        let (host, key, file) = (try XCTUnwrap(Data(base64Encoded: requirement(for: identifier))), try store.key(named: "work"), GrantFile(store: store))
+        try restart {
+            let secret = try sealer.unseal(key.sealed)
+            defer { secret.wipe() }
+            let authenticator = try GrantAuthenticator(secret, key.sealed)
+            let records = try file.load().map { old in
+                var record = GrantRecord(
+                    grantID: old.grantID, recordID: old.recordID, uid: old.uid, seal: old.seal, keyName: old.keyName, recipient: old.recipient,
+                    vaultName: old.vaultName, vaultRoot: old.vaultRoot, vaultPath: old.vaultPath, vaultDigest: old.vaultDigest, key: old.key,
+                    scope: old.scope, host: host, directory: old.directory, issued: old.issued
+                )
+                authenticator.sign(&record, lasting: old.duration)
+                return record
+            }
+            try file.save(records)
+        }
+    }
+
+    func testWhatCameBackKeepsTheNameOfItsApplication() throws {
+        applications.append(("com.example.ide", URL(fileURLWithPath: "/nonexistent/IDE.app")))
+        for (scope, label) in [(GrantScope.host, "整个 IDE"), (.project, "项目 web（IDE）")] {
+            decide(.allow(scope, .ninetyDays))
+            try assertRead(windows: 1, unseals: 1)
+            try restart(asGivenTo: "com.example.ide")
+            let dormant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertEqual(dormant.isDormant, true)
+            XCTAssertEqual([dormant.label, dormant.programNote], [label, "程序标识 com.example.ide"])
+            XCTAssertEqual(dormant.ownerNote, "重启前批准，可从菜单或首次读取时用 Touch ID 恢复")
+
+            XCTAssertEqual(try restore(), [1, 1])
+            XCTAssertEqual(service.status.grants.count, 1)
+            let grant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertNil(grant.isDormant)
+            XCTAssertEqual([grant.id, grant.label, grant.programNote], [dormant.id, label, "程序标识 com.example.ide"])
+            XCTAssertEqual(grant.ownerNote, "按应用签名匹配")
+            XCTAssertEqual(try cli("revoke", "--all").status, 0)
+        }
+    }
+
+    func testNothingIsLockedWhileTheApplicationIsLookedFor() throws {
+        decide(.allow(.host, .ninetyDays))
+        try assertRead(windows: 1, unseals: 1)
+        try restart(asGivenTo: "com.example.ide")
+        applications.append(("com.example.ide", URL(fileURLWithPath: "/nonexistent/IDE.app")))
+        let waited = Recorder<DispatchTimeoutResult>()
+        onLookup.append { [weak service] in
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = service?.currentLockGeneration
+                done.signal()
+            }
+            waited.append(done.wait(timeout: .now() + 10))
+        }
+        XCTAssertEqual(try restore(), [1, 1])
+        XCTAssertEqual(waited.values, [.success], "looked for once, without the lock")
+        XCTAssertEqual(service.status.grants.map(\.label), ["整个 IDE"])
     }
 
     /// There is no caller while grants are restored, so each one has to be checked afterwards.
@@ -177,6 +237,8 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         try assertRead(windows: 1, unseals: 1)
         try restart()
         let isReadable = Recorder<Bool>()
+        // The closure holds the sealer that holds it.
+        defer { sealer.beforeOpening = {} }
         sealer.beforeOpening = { [service = service!, sealer, store] in
             // Applied by the first look at the vaults, which reports the change from there.
             _ = try? store.updateConfig { $0.maxGrantDuration = .ninetyDays }
@@ -333,7 +395,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
     func testAReadBringsBackTheOtherVaultsOfItsKey() throws {
         let second = directory + "/vault/web/staging.yaml"
         try SopsAdapter().createVault(at: second, key: "KEY", value: "canary-4", recipient: store.key(named: "work").recipient)
-        let readSecond = { [self] in try cli("run", "--file", second, "--only", "KEY", "--", "/bin/sh", "-c", "printf %s \"$KEY\"", in: project) }
+        let readSecond = { [self] in try cli("run", "--file", second, "--only", "KEY", "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$KEY\"", in: project) }
         try assertRead(windows: 1, unseals: 1)
         XCTAssertEqual(try readSecond().stdout, "canary-4")
         try restart()
@@ -344,7 +406,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         }
         let before = (presented.values.count, sealer.reasons.values.count)
         let finish = try start(
-            Self.cliPath, ["run", "--file", file, "--only", "ONE", "--", "/bin/sh", "-c", "printf %s \"$ONE\""], directory: project
+            Self.cliPath, ["run", "--file", file, "--only", "ONE", "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$ONE\""], directory: project
         )
         XCTAssertEqual(asked.wait(timeout: .now() + 10), .success)
         let done = expectation(description: "nothing left to restore")
@@ -409,7 +471,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         }
         XCTAssertEqual(asked.wait(timeout: .now() + 10), .success)
         let finish = try start(
-            Self.cliPath, ["run", "--file", file, "--only", "ONE", "--", "/bin/sh", "-c", "printf %s \"$ONE\""], directory: project
+            Self.cliPath, ["run", "--file", file, "--only", "ONE", "--reason", "测试", "--", "/bin/sh", "-c", "printf %s \"$ONE\""], directory: project
         )
         wait("the request waits") { service.approvals.count == 2 }
         answer.signal()

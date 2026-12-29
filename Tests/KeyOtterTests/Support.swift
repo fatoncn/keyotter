@@ -175,14 +175,32 @@ class TemporaryDirectoryTestCase: XCTestCase {
 
     override func tearDownWithError() throws { try FileManager.default.removeItem(atPath: directory) }
 
-    static var cliPath: String {
+    /// The command-line tool as a file to copy or inspect. Never run it from here: use `cliPath`.
+    static var cliBinary: String {
         Bundle(for: TemporaryDirectoryTestCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent("keyotter").path
+    }
+
+    /// The command-line tool to run. A release build ignores `KEYOTTER_DATA_DIR` and would change the user's own settings and
+    /// keys, so there it cannot be started, however a test goes about it.
+    static var cliPath: String {
+        #if DEBUG
+        return cliBinary
+        #else
+        return "/dev/null/keyotter-release-cli-blocked-in-tests"
+        #endif
+    }
+
+    private func skipUnlessDataDirectoryIsHonored() throws {
+        #if !DEBUG
+        throw XCTSkip("Release 版 keyotter 忽略 KEYOTTER_DATA_DIR，CLI 子进程测试仅在 Debug 配置下运行")
+        #endif
     }
 
     func start(
         _ path: String, _ arguments: [String], input: String = "", environment extra: [String: String] = [:],
         directory workingDirectory: String? = nil
     ) throws -> () -> Output {
+        try skipUnlessDataDirectoryIsHonored()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments

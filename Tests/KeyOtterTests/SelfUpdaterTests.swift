@@ -80,8 +80,8 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
 
         let agentURL = macOS.appendingPathComponent("KeyOtter")
         let cliURL = helpers.appendingPathComponent("keyotter")
-        try FileManager.default.copyItem(atPath: Self.cliPath, toPath: agentURL.path)
-        try FileManager.default.copyItem(atPath: Self.cliPath, toPath: cliURL.path)
+        try FileManager.default.copyItem(atPath: Self.cliBinary, toPath: agentURL.path)
+        try FileManager.default.copyItem(atPath: Self.cliBinary, toPath: cliURL.path)
         XCTAssertEqual(chmod(agentURL.path, 0o755), 0)
         XCTAssertEqual(chmod(cliURL.path, 0o755), 0)
 
@@ -1223,9 +1223,9 @@ final class SelfUpdaterTests: TemporaryDirectoryTestCase {
 
     func testArchitecturesOfRealBinaries() throws {
         #if arch(arm64)
-        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["arm64"])
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliBinary), ["arm64"])
         #else
-        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliPath), ["x86_64"])
+        XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: Self.cliBinary), ["x86_64"])
         #endif
         XCTAssertEqual(try SelfUpdater.machOArchitectures(atPath: "/bin/ls"), ["x86_64", "arm64e"])
     }
