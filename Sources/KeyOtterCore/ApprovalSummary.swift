@@ -214,7 +214,7 @@ extension AgentStatus.Grant {
         return "\(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
     }
     /// The process it is bound to. One that a later instance of the same program can use may have none.
-    public var ownerNote: String { ownerPID > 0 ? "PID \(ownerPID)" : isDormant == true ? "重启前批准，首次读取时用 Touch ID 恢复" : "宿主未运行" }
+    public var ownerNote: String { ownerPID > 0 ? "PID \(ownerPID)" : isDormant == true ? "重启前批准，可从菜单或首次读取时用 Touch ID 恢复" : "按应用签名匹配" }
 
     /// The level and what it means for this grant.
     public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }

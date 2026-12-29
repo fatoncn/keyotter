@@ -40,6 +40,8 @@ public final class AgentService: @unchecked Sendable {
     private var unlockedKeys: [String: SecretBuffer] = [:]
     private var inFlight: [ObjectIdentifier: SecretBuffer] = [:]
     private var lockGeneration = 0
+    /// The master keys, by name, that were unsealed to restore saved grants since the last lock.
+    private var unsealedKeysInGeneration: Set<String> = []
     /// More than one when a quick fill and an approval ask at the same time.
     private var pendingUnseals: [ObjectIdentifier: UnsealCancellation] = [:]
     private var server: SocketServer?
@@ -239,6 +241,7 @@ public final class AgentService: @unchecked Sendable {
     private func lockDown(_ removeGrants: (inout SessionPolicyStore, inout PersistedGrants) -> Void) -> (isChanged: Bool, isSaved: Bool) {
         let (unseals, isChanged) = lock.withLock {
             lockGeneration += 1
+            unsealedKeysInGeneration.removeAll()
             let (grants, hadKeys) = (policy.active.count, !unlockedKeys.isEmpty)
             removeGrants(&policy, &persisted)
             inFlight.values.forEach { $0.wipe() }
@@ -1243,6 +1246,7 @@ public final class AgentService: @unchecked Sendable {
         let forged = try lock.withLock { () -> [GrantRecord] in
             guard generation == lockGeneration else { throw Self.lockedError }
             inFlight[ObjectIdentifier(secret)] = secret
+            unsealedKeysInGeneration.insert(request.keyName)
             let authenticator = try GrantAuthenticator(secret, sealed)
             return found.records.filter { !authenticator.isAuthentic($0) }
         }
@@ -1281,6 +1285,10 @@ public final class AgentService: @unchecked Sendable {
             }
         }
         onChange?()
+        // Spares the user another Touch ID for the same master key. What goes wrong is on record and is not this request's problem.
+        var ignored: Error?
+        _ = try? restoreFiles(of: MasterKey(name: request.keyName, sealed: sealed), with: secret, generation, &ignored)
+        guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
         return Dictionary(uniqueKeysWithValues: request.vaults.map { vault in (vault.path, (values[vault.path] ?? [:]).filter { vault.keys.contains($0.key) }) })
     }
 
@@ -1317,41 +1325,47 @@ public final class AgentService: @unchecked Sendable {
     /// Nobody gets a value here. Who may use a grant is checked for every request, as for any other grant.
     ///
     /// Throws when the user refuses, does not answer or locks KeyOtter, and asks for no further master key then. What has not been
-    /// restored stays saved for the first read. A vault that cannot be decrypted does not hold up the others; its error comes at the end.
+    /// restored stays saved for the first read. A vault that cannot be decrypted does not hold up the others; its error comes at the end,
+    /// even if the user refuses the next master key.
+    /// - Parameter automatic: whether nobody asked for it. Leaves out each master key that was already unsealed for saved grants since
+    ///   the last lock: whatever it did not bring back then would only cost another Touch ID.
     /// - Returns: how many variables came back, which is the number of records in `grants.json`, not of grants. 0 without asking
     ///   when there was nothing to restore.
     @discardableResult
-    public func restoreDormantGrants() throws -> Int {
+    public func restoreDormantGrants(automatic: Bool = false) throws -> Int {
         let generation = lock.withLock { lockGeneration }
         let attempt = appRecord(.read)
         attempt.event.auth = .restored
+        // On record already, for its vault.
+        var failure: Error?
+        let count: Int
         do {
-            return try approvals.performTask(timeout: approvalTimeout) { try restoreDormantGrants(generation, attempt) }
+            count = try approvals.performTask(timeout: approvalTimeout) { try restoreDormantGrants(automatic, generation, attempt, &failure) }
         } catch {
             attempt.fail(error)
-            throw error
+            // A refusal must not hide what went wrong before it. A lock ends everything.
+            throw lock.withLock { generation == lockGeneration } ? failure ?? error : error
         }
+        if let failure { throw failure }
+        return count
     }
 
-    private func restoreDormantGrants(_ generation: Int, _ attempt: AuditRecord) throws -> Int {
+    private func restoreDormantGrants(_ automatic: Bool, _ generation: Int, _ attempt: AuditRecord, _ failure: inout Error?) throws -> Int {
         revalidateGrants()
         let bound = try store.loadConfig().allVaults.map(\.key)
         let keys = try store.loadKeys(skippingUnreadable: true).sorted {
             (bound.firstIndex(of: $0.name) ?? bound.count, $0.name) < (bound.firstIndex(of: $1.name) ?? bound.count, $1.name)
         }
         var (count, isLogVerified) = (0, false)
-        var failure: Error?
-        for key in keys {
+        for key in keys where !(automatic && lock.withLock { unsealedKeysInGeneration.contains(key.name) }) {
             let files = try dormantFiles(of: key)
             guard !files.isEmpty else { continue }
             // Spares the user a Touch ID for something that could not be put on record.
             if !isLogVerified { try attempt.verify() }
             isLogVerified = true
-            let (restored, error) = try restore(files, with: key, generation)
-            count += restored
-            failure = failure ?? error
+            count += try restore(files, with: key, generation, &failure)
         }
-        if let failure { throw failure }
+        guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
         return count
     }
 
@@ -1382,8 +1396,8 @@ public final class AgentService: @unchecked Sendable {
         return files
     }
 
-    /// - Returns: how many records came back, and the first error of a vault that could not be decrypted.
-    private func restore(_ files: [DormantFile], with key: MasterKey, _ generation: Int) throws -> (count: Int, failure: Error?) {
+    /// - Returns: how many records came back.
+    private func restore(_ files: [DormantFile], with key: MasterKey, _ generation: Int, _ failure: inout Error?) throws -> Int {
         let bindings = config.allVaults
         var names: [String] = []
         for name in files.map({ ApprovalSummary.label(forVault: $0.file.path, in: bindings).name }) where !names.contains(name) { names.append(name) }
@@ -1392,11 +1406,20 @@ public final class AgentService: @unchecked Sendable {
             key.sealed, reason: "恢复「\(shown)」已保存的普通读取授权（主密钥 \(key.name)）", timeout: min(approvalTimeout, 60), generation: generation
         )
         defer { finish(with: secret) }
+        return try restoreFiles(of: key, with: secret, generation, &failure)
+    }
+
+    /// Brings back whatever the unsealed master key can, compared with how everything is now: Touch ID took a while.
+    /// - Parameter failure: becomes the first error of a vault that could not be decrypted, unless there was one before. Each is put on record here.
+    /// - Returns: how many records came back.
+    private func restoreFiles(of key: MasterKey, with secret: SecretBuffer, _ generation: Int, _ failure: inout Error?) throws -> Int {
+        let files = try dormantFiles(of: key)
         // Before anything else: so far the file could say whatever it liked.
         let records = files.flatMap(\.records)
         let authentic = try lock.withLock { () -> Set<String> in
             guard generation == lockGeneration else { throw Self.lockedError }
             inFlight[ObjectIdentifier(secret)] = secret
+            unsealedKeysInGeneration.insert(key.name)
             let authenticator = try GrantAuthenticator(secret, key.sealed)
             return Set(records.filter(authenticator.isAuthentic).map(\.recordID))
         }
@@ -1404,10 +1427,8 @@ public final class AgentService: @unchecked Sendable {
         if !forged.isEmpty { discard(forged, appRecord(.integrity)) }
 
         var count = 0
-        var failure: Error?
         defer { if count > 0 { onChange?() } }
-        // Touch ID took a while, so all of it is looked at again.
-        for (file, records) in try dormantFiles(of: key) {
+        for (file, records) in files {
             let verified = records.filter { authentic.contains($0.recordID) }
             guard !verified.isEmpty else { continue }
             let wanted = Set(verified.map(\.key))
@@ -1417,12 +1438,22 @@ public final class AgentService: @unchecked Sendable {
                 guard !values.values.contains(where: { $0.contains("\0") }) else { throw VaultSelection.unusable }
             } catch {
                 guard lock.withLock({ generation == lockGeneration }) else { throw Self.lockedError }
+                restoreRecord(of: verified, self.config).fail(error)
                 failure = failure ?? error
                 continue
             }
             count += try activate(verified, values, generation)
         }
-        return (count, failure)
+        return count
+    }
+
+    /// For saved variables of one vault that nobody asked for right now.
+    private func restoreRecord(of records: [GrantRecord], _ config: KeyOtterConfig) -> AuditRecord {
+        let record = appRecord(.read)
+        (record.event.auth, record.event.risk) = (.restored, .standard)
+        record.event.vault = records.first.map { config.label(ofVault: $0.vaultPath) }
+        record.event.keys = Set(records.map(\.key)).sorted()
+        return record
     }
 
     /// Puts decrypted variables of one vault in memory, once that is on record.
@@ -1432,14 +1463,14 @@ public final class AgentService: @unchecked Sendable {
         let config = try store.loadConfig()
         applyPreferences(config)
         let ids = Set(verified.map(\.recordID))
-        let current = lock.withLock { persisted.records.filter { ids.contains($0.recordID) && values[$0.key] != nil } }
-        guard let first = current.first else { return 0 }
+        let current = try lock.withLock {
+            // A lock may have taken all of them, which is not the same as nothing to restore.
+            guard generation == lockGeneration else { throw Self.lockedError }
+            return persisted.records.filter { ids.contains($0.recordID) && values[$0.key] != nil }
+        }
+        guard !current.isEmpty else { return 0 }
         let needed = Set(current.map(\.recordID))
-        let record = appRecord(.read)
-        (record.event.auth, record.event.risk) = (.restored, .standard)
-        record.event.vault = config.label(ofVault: first.vaultPath)
-        record.event.keys = Set(current.map(\.key)).sorted()
-        try record.require { try withValid(needed, generation) { _, _, _ in } }
+        try restoreRecord(of: current, config).require { try withValid(needed, generation) { _, _, _ in } }
         try withValid(needed, generation) { valid, now, wall in
             for record in valid where needed.contains(record.recordID) {
                 guard let value = values[record.key] else { continue }

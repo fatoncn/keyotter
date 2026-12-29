@@ -70,18 +70,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Whoever is not there or does not want to is asked again when a saved grant is first used, so nothing is said about it.
     func restoreGrantsOnLaunch() {
-        if service.config.restoresGrantsOnLaunch { restoreGrants(reportsFailure: false) }
+        if service.config.restoresGrantsOnLaunch { restoreGrants(automatic: true) }
     }
 
-    private func restoreGrants(reportsFailure: Bool) {
+    /// - Parameter automatic: whether nobody asked for it. Then nobody hears of a failure either.
+    private func restoreGrants(automatic: Bool) {
         guard !isRestoringGrants else { return }
         isRestoringGrants = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self, service = service!] in
             var failure: String?
-            do { try service.restoreDormantGrants() } catch where Self.isWorthTelling(error) { failure = error.localizedDescription } catch {}
+            do { try service.restoreDormantGrants(automatic: automatic) } catch where Self.isWorthTelling(error) { failure = error.localizedDescription } catch {}
             DispatchQueue.main.async { [failure] in
                 self?.isRestoringGrants = false
-                if reportsFailure, let failure { self?.showError("无法恢复已保存授权", failure) }
+                if !automatic, let failure { self?.showError("无法恢复已保存授权", failure) }
             }
         }
     }
@@ -361,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showCreateVault() { setupWindow.show(.create) }
     @objc private func showAttachVault() { setupWindow.show(.attach) }
     @objc private func revokeGrant(_ sender: NSMenuItem) { report(service.revoke(id: sender.representedObject as? String)) }
-    @objc private func restoreSavedGrants() { restoreGrants(reportsFailure: true) }
+    @objc private func restoreSavedGrants() { restoreGrants(automatic: false) }
     @objc private func lockNow() { report(service.lockNow()) }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
     @objc private func checkForUpdates() { updateReminder.checkManually() }

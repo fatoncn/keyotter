@@ -62,6 +62,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
             XCTAssertEqual([grant.id, grant.label, grant.keys.joined()], [dormant.id, dormant.label, "ONETWO"])
             XCTAssertEqual([grant.secondsLeft, Int(grant.ownerPID)], [89 * 86400, 0])
             XCTAssertNil(grant.isDormant)
+            XCTAssertEqual([dormant.ownerNote, grant.ownerNote], ["重启前批准，可从菜单或首次读取时用 Touch ID 恢复", "按应用签名匹配"])
             XCTAssertEqual(AppDelegate.iconState(for: service.status), .active)
             assertNoKeyIsLeft()
             let event = try XCTUnwrap(events(.read).last)
@@ -251,9 +252,9 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         XCTAssertEqual(try restore(), [1, 1])
     }
 
-    /// No approved read can leave such a record, so this one is signed here.
-    func testAVaultThatCannotBeUsedDoesNotHoldUpTheOthers() throws {
-        try assertRead(windows: 1, unseals: 1)
+    /// A vault that is decrypted but cannot be used, and restarts with a saved grant for it. No approved read can leave such a
+    /// record, so this one is signed here.
+    private func restartWithUnusableVault() throws {
         let key = try store.key(named: "work")
         let sops = try start("/usr/bin/env", ["sops", "encrypt", "--age", key.recipient, "--input-type", "json", "--output-type", "json", "--filename-override", "a.json"], input: #"{"BAD": "a\u0000b"}"#)()
         XCTAssertEqual(sops.status, 0, sops.stderr)
@@ -261,7 +262,8 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         try sops.stdout.write(toFile: path, atomically: true, encoding: .utf8)
         try restart {
             let file = GrantFile(store: store)
-            let good = try XCTUnwrap(file.load().first)
+            let saved = try file.load()
+            let good = try XCTUnwrap(saved.first { $0.key == "ONE" })
             var bad = try GrantRecord(
                 grantID: "bad", recordID: "bad", uid: good.uid, seal: good.seal, keyName: good.keyName, recipient: good.recipient, vaultName: good.vaultName,
                 vaultRoot: good.vaultRoot, vaultPath: path, vaultDigest: VaultFile(path: path).digest, key: "BAD", scope: good.scope, host: good.host,
@@ -270,11 +272,101 @@ final class StartupRestoreTests: PersistedGrantTestCase {
             let secret = try sealer.unseal(key.sealed)
             defer { secret.wipe() }
             try GrantAuthenticator(secret, key.sealed).sign(&bad, lasting: .ninetyDays)
-            try file.save([bad, good])
+            try file.save([bad] + saved)
         }
+    }
+
+    func testAVaultThatCannotBeUsedDoesNotHoldUpTheOthers() throws {
+        try assertRead(windows: 1, unseals: 1)
+        try restartWithUnusableVault()
+        let reads = try events(.read).count
         XCTAssertThrowsError(try service.restoreDormantGrants()) { XCTAssertTrue($0.localizedDescription.contains("NUL")) }
         XCTAssertEqual(dormantKeys(), ["BAD"])
+        let events = try events(.read).dropFirst(reads)
+        XCTAssertEqual(events.map(\.vault), ["work:web/a.json", "work:web/dev.yaml"], "one line each")
+        XCTAssertEqual(events.map(\.keys), [["BAD"], ["ONE"]])
+        XCTAssertEqual(events.map(\.result), [.error, .allowed])
+        XCTAssertTrue(events.allSatisfy { $0.auth == .restored && $0.source == .app })
         try assertRead(windows: 0, unseals: 0)
+    }
+
+    func testAReadIsNotHeldUpByAnUnusableVaultOfTheSameKey() throws {
+        try assertRead(windows: 1, unseals: 1)
+        try restartWithUnusableVault()
+        try assertRead(windows: 0, unseals: 1)
+        XCTAssertEqual(dormantKeys(), ["BAD"])
+        assertNoKeyIsLeft()
+        let before = sealer.reasons.values.count
+        XCTAssertEqual(try service.restoreDormantGrants(automatic: true), 0)
+        XCTAssertEqual(sealer.reasons.values.count, before, "not again by itself")
+        XCTAssertThrowsError(try service.restoreDormantGrants(), "but when the user asks")
+        XCTAssertEqual(sealer.reasons.values.count, before + 1)
+        service.lockForScreenSleep()
+        XCTAssertThrowsError(try service.restoreDormantGrants(automatic: true), "a lock starts over")
+        XCTAssertEqual(sealer.reasons.values.count, before + 2)
+    }
+
+    /// The read comes first, and the app's own attempt is queued behind it.
+    func testAReadBringsBackTheOtherVaultsOfItsKey() throws {
+        let second = directory + "/vault/web/staging.yaml"
+        try SopsAdapter().createVault(at: second, key: "KEY", value: "canary-4", recipient: store.key(named: "work").recipient)
+        let readSecond = { [self] in try cli("run", "--file", second, "--only", "KEY", "--", "/bin/sh", "-c", "printf %s \"$KEY\"", in: project) }
+        try assertRead(windows: 1, unseals: 1)
+        XCTAssertEqual(try readSecond().stdout, "canary-4")
+        try restart()
+        let (asked, answer) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        sealer.beforeOpening = {
+            asked.signal()
+            _ = answer.wait(timeout: .now() + 20)
+        }
+        let before = (presented.values.count, sealer.reasons.values.count)
+        let finish = try start(
+            Self.cliPath, ["run", "--file", file, "--only", "ONE", "--", "/bin/sh", "-c", "printf %s \"$ONE\""], directory: project
+        )
+        XCTAssertEqual(asked.wait(timeout: .now() + 10), .success)
+        let done = expectation(description: "nothing left to restore")
+        DispatchQueue.global().async { [service = service!] in
+            XCTAssertEqual(try? service.restoreDormantGrants(automatic: true), 0)
+            done.fulfill()
+        }
+        wait("the app waits") { service.approvals.count == 2 }
+        answer.signal()
+        let output = finish()
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(output.stdout, "canary-1", output.stderr)
+        XCTAssertEqual(dormantKeys(), [])
+        assertNoKeyIsLeft()
+        XCTAssertEqual(try readSecond().stdout, "canary-4")
+        XCTAssertEqual([presented.values.count - before.0, sealer.reasons.values.count - before.1], [0, 1], "windows, unseals")
+    }
+
+    /// The lock takes the records away between decrypting and putting the values in memory.
+    func testALockAfterDecryptingIsReportedAsOne() throws {
+        try service.updateConfig { $0.maxGrantDuration = .always }
+        decide(.allow(.project, .always))
+        try assertRead(windows: 1, unseals: 1)
+        try restart()
+        let held = open(directory + "/.grants.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let locked = expectation(description: "locked")
+        // While sops asks for the key. The lower limit makes the app save the grants after decrypting, which has to wait.
+        onConnection = { [self] in
+            XCTAssertEqual(flock(held, LOCK_EX), 0)
+            _ = try? store.updateConfig { $0.maxGrantDuration = .ninetyDays }
+            DispatchQueue.global().async { [self] in
+                wait("the limit is applied") { service.status.grants.first?.isUnlimited != true }
+                let generation = service.currentLockGeneration
+                DispatchQueue.global().async { [service = service!] in
+                    service.lockNow()
+                    locked.fulfill()
+                }
+                wait("locked") { service.currentLockGeneration > generation }
+                close(held)
+            }
+        }
+        XCTAssertThrowsError(try service.restoreDormantGrants()) { XCTAssertEqual(($0 as? KeyOtterError)?.outcome, .locked) }
+        wait(for: [locked], timeout: 10)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(try events(.read).last?.result, .locked)
     }
 
     func testARequestDuringTouchIDDoesNotAskAgain() throws {
@@ -321,7 +413,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
     @MainActor private func clickRestore(_ app: AppDelegate) throws {
         let menu = NSMenu()
         app.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
-        let more = try XCTUnwrap(menu.items.first { $0.title == "授权管理与收回" }?.submenu)
+        let more = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("授权管理与收回") || $0.title.hasPrefix("更多授权与收回") }?.submenu)
         let item = try XCTUnwrap(more.items.first { $0.title == "立即恢复已保存授权" })
         XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
     }
@@ -382,6 +474,30 @@ final class StartupRestoreTests: PersistedGrantTestCase {
         XCTAssertEqual(sealer.reasons.values.count - before, 1, "one at a time")
         XCTAssertEqual(dormantKeys(), [])
         XCTAssertEqual(shown.values.count, 1)
+    }
+
+    /// The first master key's vault is broken, and the user refuses the second one.
+    @MainActor func testARefusalDoesNotHideAnEarlierFailure() throws {
+        let shown = Recorder<String>()
+        try assertRead(windows: 1, unseals: 1)
+        try approveOther()
+        for isManual in [false, true] {
+            try restartWithUnusableVault()
+            let app = app(shown)
+            let (reads, before) = (try events(.read).count, sealer.reasons.values.count)
+            sealer.beforeOpening = { [sealer] in sealer.mode = .refuse }
+            if isManual { try clickRestore(app) } else { app.restoreGrantsOnLaunch() }
+            finish(app)
+            (sealer.mode, sealer.beforeOpening) = (.open, {})
+            XCTAssertEqual(sealer.reasons.values.count - before, 2)
+            XCTAssertEqual(dormantKeys(), ["BAD", "KEY"])
+            let events = try events(.read).dropFirst(reads)
+            XCTAssertEqual(events.map(\.result), [.error, .allowed, .cancelled])
+            XCTAssertEqual(events.map(\.vault), ["work:web/a.json", "work:web/dev.yaml", nil])
+            XCTAssertEqual(shown.values, isManual ? ["无法恢复已保存授权\n密钥值包含 NUL，无法注入"] : [])
+            XCTAssertEqual(unlink(directory + "/vault/web/a.json"), 0)
+            try restart { try write(JSONSerialization.data(withJSONObject: ["version": 1, "records": records().filter { $0["key"] as? String != "BAD" }])) }
+        }
     }
 
     func testWhatIsWorthTelling() {

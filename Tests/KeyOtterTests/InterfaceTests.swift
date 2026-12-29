@@ -227,6 +227,7 @@ final class MenuTests: XCTestCase {
             fill(.locked, grants: grants, config: demoConfig)
             XCTAssertEqual(titles(try submenu(title)).suffix(2), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
             XCTAssertFalse(titles(menu).contains("立即恢复已保存授权"))
+            XCTAssertTrue(try item("整个 Orca", in: menu).toolTip?.hasSuffix("\n重启前批准，可从菜单或首次读取时用 Touch ID 恢复") == true)
             assertIsTidy(menu)
         }
     }
