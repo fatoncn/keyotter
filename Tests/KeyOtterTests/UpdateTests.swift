@@ -289,7 +289,8 @@ final class UpdateReminderTests: XCTestCase {
         XCTAssertTrue(panel.downloadButton.acceptsFirstMouse(for: nil))
         XCTAssertTrue(panel.laterButton.acceptsFirstMouse(for: nil))
         let allLabels = panel.contentView?.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n") ?? ""
-        XCTAssertTrue(allLabels.contains("内存中的免弹授权会清空"))
+        XCTAssertTrue(allLabels.contains("更新会重启 KeyOtter。已保存的普通读取授权可在首次读取时用 Touch ID 恢复，其他授权需重新批准。"))
+        XCTAssertTrue(allLabels.contains("可能需重新允许辅助功能"))
         XCTAssertTrue(allLabels.contains("主密钥与密钥库配置不受影响"))
         XCTAssertTrue(allLabels.contains("辅助功能"))
         let size = try XCTUnwrap(panel.contentView).fittingSize

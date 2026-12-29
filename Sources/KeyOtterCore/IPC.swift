@@ -103,6 +103,9 @@ public struct AgentStatus: Codable, Equatable, Sendable {
     public let grants: [Grant]
     /// Every vault directory, in the order of `KeyOtterConfig.allVaults`.
     public var syncs: [VaultSyncStatus] = []
+    /// Only in the answer to a request: whether every grant was just compared with the preferences and `grants.json` holds
+    /// the result. Anything but true means that it may still hold more than that.
+    public var areGrantsSaved: Bool?
 }
 
 /// Length-prefixed frames (4-byte big-endian length, then the body).
@@ -187,8 +190,22 @@ enum UnixSocket {
         return fd
     }
 
-    private static func attempt(_ path: String) throws -> (fd: Int32?, error: Int32) {
+    /// Whether something listens there. Throws unless the answer is certain. Never waits, so it may be asked with a lock held.
+    static func isListening(_ path: String) throws -> Bool {
+        let (fd, error) = try attempt(path, waits: false)
+        if let fd {
+            close(fd)
+            return true
+        }
+        guard error == ENOENT || error == ECONNREFUSED else {
+            throw KeyOtterError("无法确认 KeyOtter.app 是否在运行（\(String(cString: strerror(error)))），没有改动已保存的授权")
+        }
+        return false
+    }
+
+    private static func attempt(_ path: String, waits: Bool = true) throws -> (fd: Int32?, error: Int32) {
         let fd = try make()
+        if !waits { _ = fcntl(fd, F_SETFL, O_NONBLOCK) }
         let error = try withAddress(path) { Darwin.connect(fd, $0, $1) == 0 ? 0 : errno }
         if error == 0 { return (fd, 0) }
         close(fd)
@@ -251,9 +268,18 @@ final class SocketServer: @unchecked Sendable {
     private var connections = 0
     private var stopped = false
 
-    init(path: String, handler: @escaping @Sendable (Int32) -> Void) throws {
+    /// Listens, but leaves everyone who connects waiting until `start`.
+    init(path: String) throws {
         self.path = path
         fd = try UnixSocket.listen(path)
+    }
+
+    convenience init(path: String, handler: @escaping @Sendable (Int32) -> Void) throws {
+        try self.init(path: path)
+        start(handler)
+    }
+
+    func start(_ handler: @escaping @Sendable (Int32) -> Void) {
         Thread.detachNewThread { [self] in accept(handler) }
     }
 

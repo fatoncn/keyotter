@@ -193,7 +193,7 @@ final class MenuTests: XCTestCase {
             let rows = (0..<count).map { "整个 Orca · app\($0) / staging（3 项） · 剩 6 天" }
             XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle, "云同步：检查中…"] + bottom)
             let more = try submenu(submenuTitle)
-            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（清内存）"], "nothing from the first level again")
+            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（含已保存）"], "nothing from the first level again")
             XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])
             let ids = { (menu: NSMenu) in menu.items.compactMap { $0.representedObject as? String } }
             XCTAssertEqual(ids(menu), (0..<min(count, 2)).map { "\($0)" })

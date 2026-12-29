@@ -1,6 +1,8 @@
+import AppKit
 import CryptoKit
 import Darwin
 import XCTest
+@testable import KeyOtterApp
 @testable import KeyOtterCore
 
 /// A real service over a real socket with the real CLI, "restarted" by replacing the service: its memory is gone and its
@@ -40,6 +42,9 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
     private(set) var clock = TestClock()
     let wall = TestClock()
     nonisolated(unsafe) var host: ProcessNode!
+    /// Run once each: the next time the service looks at the wall clock, and the next time somebody connects to it.
+    nonisolated(unsafe) var onWallClock: (() -> Void)?
+    nonisolated(unsafe) var onConnection: (() -> Void)?
     private var processes: [Process] = []
     var store: KeyStore { KeyStore(directory: directory) }
     var grantsPath: String { directory + "/grants.json" }
@@ -48,7 +53,8 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        wall.advance(1_800_000_000)
+        // The CLI goes by the real one.
+        wall.advance(Date().timeIntervalSince1970.rounded())
         _ = try store.createVault(name: "work", directory: directory + "/vault", sealer: sealer, sops: SopsAdapter())
         for name in ["projects/web/sub", "projects/other", "vault/web"] {
             try FileManager.default.createDirectory(atPath: directory + "/" + name, withIntermediateDirectories: true)
@@ -101,7 +107,19 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
         clock = TestClock()
         service = AgentService(
             store: store, sealer: sealer, sops: SopsAdapter(helperPath: Self.cliPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
-            trust: { cli.matches($0) }, approvalTimeout: 20, now: { [clock] in clock.now }, wallNow: { [wall] in wall.now },
+            trust: { [unowned self] in
+                let action = onConnection
+                onConnection = nil
+                action?()
+                return cli.matches($0)
+            },
+            approvalTimeout: 20, now: { [clock] in clock.now },
+            wallNow: { [unowned self] in
+                let action = onWallClock
+                onWallClock = nil
+                action?()
+                return wall.now
+            },
             readChain: { [unowned self] pid in
                 let chain = ProcessInspector.chain(from: pid)
                 guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
@@ -493,7 +511,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         try service.updateConfig { $0.maxGrantDuration = .always }
         service.approvals.onPresent = { [service = service!] in
             guard let request = $0 else { return }
-            try? service.updateConfig { $0.maxGrantDuration = .ninetyDays }
+            _ = try? service.updateConfig { $0.maxGrantDuration = .ninetyDays }
             service.approvals.decide(request.id, .allow(.project, .always))
         }
         XCTAssertTrue(try read().stderr.contains("当前偏好限制普通读取最长 90 天"))
@@ -512,6 +530,356 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         try assertRead(windows: 0, unseals: 1, "nor for the first use after a start")
         try restart()
         XCTAssertEqual(service.status.grants, [])
+    }
+}
+
+/// The app and the CLI take turns with `grants.json`, and neither claims more than what happened.
+final class GrantHandoverTests: PersistedGrantTestCase {
+    /// Takes a lock file as another process would. Closing the descriptor lets go of it.
+    private func hold(_ name: String) throws -> Int32 {
+        let fd = open(directory + "/" + name, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        return fd
+    }
+
+    /// Keeps `grants.json` from being replaced or deleted, whoever tries.
+    private func freeze(_ isFrozen: Bool) { XCTAssertEqual(chflags(grantsPath, isFrozen ? UInt32(UF_IMMUTABLE) : 0), 0) }
+
+    private func startInBackground() -> XCTestExpectation {
+        let started = expectation(description: "started")
+        DispatchQueue.global().async { [self] in
+            do { try startService() } catch { XCTFail("\(error)") }
+            started.fulfill()
+        }
+        return started
+    }
+
+    private func approveAlways(_ keys: String = "ONE") throws {
+        XCTAssertEqual(try cli("config", "--max-grant-ttl", "always").status, 0)
+        decide(.allow(.project, .always))
+        XCTAssertEqual(try cli("run", "--file", file, "--only", keys, "--", "/usr/bin/true", in: project).status, 0)
+    }
+
+    override func tearDownWithError() throws {
+        _ = chflags(grantsPath, 0)
+        try super.tearDownWithError()
+    }
+
+    func testRevokingWhileTheAppReadsTheFile() throws {
+        try assertRead(windows: 1, unseals: 1)
+        service.stop()
+        var finish: (() -> Output)?
+        // The file has been read, and nobody is served yet.
+        onWallClock = { [self] in
+            finish = try? start(Self.cliPath, ["revoke", "--all"])
+            usleep(500_000)
+        }
+        try startService()
+        let output = try XCTUnwrap(finish)()
+        XCTAssertEqual([output.status == 0, output.stdout == "已撤销\n"], [true, true], output.stderr)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+        XCTAssertEqual(try events(.revoke).last?.source, .agent)
+        try assertRead(windows: 1, unseals: 1)
+    }
+
+    func testTheAppWaitsForAnOfflineChange() throws {
+        try assertRead(windows: 1, unseals: 1)
+        service.stop()
+        let lock = try hold(".grants.lock")
+        let started = startInBackground()
+        usleep(300_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.socketPath), "until then the CLI takes the app for stopped")
+        XCTAssertEqual(unlink(grantsPath), 0)
+        close(lock)
+        wait(for: [started], timeout: 10)
+        XCTAssertEqual(service.status.grants, [])
+
+        // Whoever is first: once the CLI has said so, nothing is left.
+        for _ in 0..<5 {
+            try assertRead(windows: 1, unseals: 1)
+            service.stop()
+            let lock = try hold(".grants.lock")
+            let finish = try start(Self.cliPath, ["revoke", "--all"])
+            let started = startInBackground()
+            usleep(200_000)
+            close(lock)
+            let output = finish()
+            XCTAssertEqual(output.status, 0, output.stderr)
+            wait(for: [started], timeout: 10)
+            XCTAssertEqual(service.status.grants, [])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+        }
+    }
+
+    /// The CLI found no app, but before its turn came there was one.
+    func testTheCLIAsksAnAppThatHasJustStarted() throws {
+        try assertRead(windows: 1, unseals: 1)
+        service.stop()
+        let lock = try hold(".grants.lock")
+        let finish = try start(Self.cliPath, ["revoke", "--all"])
+        usleep(300_000)
+        let asked = Recorder<String>()
+        let server = try SocketServer(path: store.socketPath) { fd in
+            guard case .revoke? = try? Frame.receive(AgentRequest.self, from: fd) else { return }
+            asked.append("revoke")
+            try? Frame.send(AgentResponse.done, to: fd)
+        }
+        defer { server.stop() }
+        close(lock)
+        XCTAssertEqual(finish().status, 0)
+        XCTAssertEqual(asked.values, ["revoke"])
+        XCTAssertEqual(savedKeys(), ["ONE"], "left to the app")
+    }
+
+    func testOfflineChangesTakeTurns() throws {
+        for _ in 0..<3 {
+            if service.status.grants.isEmpty { try approveAlways() }
+            service.stop()
+            let before = FileManager.default.contents(atPath: grantsPath)
+            let lock = try hold(".grants.lock")
+            let commands = [["config", "--max-grant-ttl", "90d"], ["revoke", "--all"]]
+            let finish = try commands.map { try start(Self.cliPath, $0) }
+            usleep(400_000)
+            XCTAssertEqual(FileManager.default.contents(atPath: grantsPath), before, "neither goes ahead")
+            close(lock)
+            for output in finish.map({ $0() }) { XCTAssertEqual([output.status == 0, output.stderr.isEmpty], [true, true], output.stderr) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), "tightening does not bring back what was revoked")
+            try startService()
+            XCTAssertEqual(service.status.grants, [])
+        }
+        // A lock file of somebody else's making is not trusted.
+        service.stop()
+        XCTAssertEqual(chmod(directory + "/.grants.lock", 0o644), 0)
+        XCTAssertEqual(try cli("revoke", "--all").status, 1)
+        XCTAssertEqual(chmod(directory + "/.grants.lock", 0o600), 0)
+    }
+
+    func testAStoppedAppWritesNothing() throws {
+        try approveAlways()
+        service.stop()
+        XCTAssertEqual(try cli("revoke", "--all").status, 0)
+        let stopped = try XCTUnwrap(service)
+        XCTAssertFalse(try stopped.updateConfig { $0.maxGrantDuration = .ninetyDays }, "and does not claim to")
+        stopped.refresh()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+        XCTAssertEqual(stopped.revoke(id: nil), .notSaved)
+    }
+
+    func testWithoutCertaintyNothingIsChanged() throws {
+        try approveAlways()
+        service.stop()
+        let before = FileManager.default.contents(atPath: grantsPath)
+        let assertRefused = { [self] (note: String) in
+            let revoked = try cli("revoke", "--all")
+            XCTAssertEqual([revoked.status == 1, revoked.stdout.isEmpty, revoked.stderr.hasPrefix("keyotter: ")], [true, true, true], note + revoked.stderr)
+            for change in [["--max-grant-ttl", "90d"], ["--max-grant-ttl", "always"]] {
+                let changed = try start(Self.cliPath, ["config"] + change)()
+                XCTAssertEqual([changed.status == 1, changed.stdout.isEmpty, changed.stderr.contains("设置已保存，但没有确认应用到已有授权")], [true, true, true], note + changed.stderr)
+            }
+            XCTAssertEqual(FileManager.default.contents(atPath: grantsPath), before, note)
+        }
+        let listener = try UnixSocket.listen(store.socketPath)
+        XCTAssertEqual(chmod(store.socketPath, 0), 0)
+        try assertRefused("no permission")
+        close(listener)
+        unlink(store.socketPath)
+        XCTAssertTrue(FileManager.default.createFile(atPath: store.socketPath, contents: nil))
+        try assertRefused("no socket")
+        unlink(store.socketPath)
+        for answer in ["", "rubbish"] {
+            let server = try SocketServer(path: store.socketPath) { fd in
+                _ = try? Frame.receive(from: fd)
+                if !answer.isEmpty { try? Data(answer.utf8).withUnsafeBytes { try Frame.send($0, to: fd) } }
+            }
+            try assertRefused("answer \(answer)")
+            server.stop()
+        }
+        // One that crashed leaves its socket behind.
+        close(try UnixSocket.listen(store.socketPath))
+        XCTAssertEqual(try cli("revoke", "--all").status, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+    }
+
+    /// Day 0 `ONE` always, day 100 `ONE` and `TWO` always: both layers count from day 100 when the limit is lowered.
+    func testTheLatestOfTwoEqualApprovalsCounts() throws {
+        try approveAlways()
+        advance(100 * 86400)
+        try approveAlways("ONE,TWO")
+        XCTAssertEqual(try cli("config", "--max-grant-ttl", "90d").status, 0)
+        XCTAssertEqual(savedKeys(), ["ONE", "TWO"])
+        XCTAssertEqual(service.status.grants.map(\.keys), [["ONE", "TWO"]])
+        let grant = try XCTUnwrap(service.status.grants.first)
+        XCTAssertEqual([grant.isDormant == true, grant.hasMixedExpiries, grant.secondsLeft == 90 * 86400], [false, false, true])
+        XCTAssertEqual(service.revoke(id: grant.id), .done)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(savedKeys(), [])
+        XCTAssertEqual(try events(.revoke).last?.keys, ["ONE", "TWO"])
+        XCTAssertEqual(service.revoke(id: grant.id), .notFound)
+    }
+
+    func testRevokingPutsRestoredAndSavedVariablesOnRecord() throws {
+        decide(.once)
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", file, "THREE", input: "canary-3", in: project).status, 0)
+        try approveAlways("ONE,TWO")
+        try restart()
+        decide(.allow(.project, .always))
+        XCTAssertEqual(try cli("run", "--file", file, "--only", "THREE", "--", "/usr/bin/true", in: project).status, 0)
+        let grants = service.status.grants
+        XCTAssertEqual(grants.map(\.keys), [["THREE"], ["ONE", "TWO"]])
+        XCTAssertEqual(Set(grants.map(\.id)).count, 1)
+        XCTAssertEqual(try cli("revoke", "--id", grants[0].id).status, 0)
+        XCTAssertEqual(service.status.grants, [])
+        XCTAssertEqual(try events(.revoke).last?.keys, ["ONE", "THREE", "TWO"])
+    }
+
+    func testLoweringTheLimitOfflineDropsWhatIsOver() throws {
+        wall.advance(-100 * 86400)
+        try approveAlways()
+        service.stop()
+        XCTAssertEqual(savedKeys(), ["ONE"])
+        let output = try cli("config", "--max-grant-ttl", "90d")
+        XCTAssertEqual([output.status == 0, output.stderr.isEmpty, output.stdout.contains("同步收紧")], [true, true, true], output.stderr)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), "before the app starts again")
+
+        // Only what is over, by the given clock.
+        try startService()
+        try approveAlways()
+        wall.advance(50 * 86400)
+        try approveAlways("TWO")
+        service.stop()
+        XCTAssertEqual(savedKeys(), ["ONE", "TWO"])
+        try store.updateConfig { $0.maxGrantDuration = .ninetyDays }
+        XCTAssertTrue(try store.applyConfigToSavedGrants(wall: wall.now + 40 * 86400 - 1))
+        XCTAssertEqual(savedKeys(), ["ONE", "TWO"])
+        XCTAssertTrue(try store.applyConfigToSavedGrants(wall: wall.now + 40 * 86400))
+        XCTAssertEqual(savedKeys(), ["TWO"])
+    }
+
+    func testAFileThatCannotBeChangedIsReported() throws {
+        for isRunning in [true, false] {
+            try approveAlways()
+            if !isRunning { service.stop() }
+            freeze(true)
+            let output = try cli("config", "--max-grant-ttl", "90d", "--grant-ttl", "8h")
+            XCTAssertEqual(output.status, 1)
+            XCTAssertTrue(output.stderr.contains("设置已保存，但没有确认应用到已有授权"), output.stderr)
+            XCTAssertFalse(output.stdout.contains("收紧"), output.stdout)
+            XCTAssertTrue(output.stdout.contains("默认预选时长：8 小时"), "what did work is still said")
+            XCTAssertEqual(try store.loadConfig().grantLimit, .ninetyDays)
+            let revoked = try cli("revoke", "--all")
+            XCTAssertEqual([revoked.status == 1, revoked.stdout.isEmpty], [true, true], revoked.stderr)
+            XCTAssertEqual(try events(.revoke).last?.result, .error)
+            XCTAssertEqual(savedKeys(), ["ONE"])
+            if isRunning {
+                XCTAssertEqual(service.status.grants, [], "gone from memory all the same")
+                XCTAssertEqual(service.lockNow(), .notSaved)
+                XCTAssertEqual(try events(.lock).last?.result, .error)
+            }
+            freeze(false)
+            if isRunning {
+                service.refresh()
+                XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath), "tried again by itself")
+            }
+            let again = try cli("config", "--max-grant-ttl", "90d")
+            XCTAssertEqual([again.status == 0, again.stdout.contains("同步收紧")], [true, true], again.stderr)
+        }
+    }
+
+    @MainActor func testTheMenuReportsAFileThatCannotBeChanged() throws {
+        let app = AppDelegate(service: service, pasteboard: NSPasteboard(name: .init("keyotter-test-\(UUID().uuidString)")))
+        let shown = Recorder<String>()
+        app.showError = { shown.append($0 + "\n" + $1) }
+        let click = { [self] (path: [String]) in
+            var menu = NSMenu()
+            app.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
+            for title in path.dropLast() { menu = try XCTUnwrap(menu.items.first { $0.title.hasPrefix(title) }?.submenu, title) }
+            let item = try XCTUnwrap(menu.items.first { $0.title.hasPrefix(path[path.count - 1]) }, path[path.count - 1])
+            XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+        }
+        let label = { [self] in service.status.grants[0].compactSummary(in: service.config.allVaults) }
+        for (isFrozen, count) in [(false, 0), (true, 3)] {
+            for action in ["one", "all", "limit"] {
+                try approveAlways()
+                if isFrozen { freeze(true) }
+                switch action {
+                case "one": try click([label()])
+                case "all": try click(["授权管理与收回", "收回全部免弹授权（含已保存）"])
+                default: try click(["偏好设置", "最长授权上限", "90 天"])
+                }
+                if action != "limit" { XCTAssertEqual(service.status.grants, []) }
+                if isFrozen {
+                    XCTAssertTrue(shown.values.last?.contains("磁盘记录未能更新/删除") == true, action)
+                    XCTAssertTrue(shown.values.last?.contains("keyotter revoke --all") == true, action)
+                    freeze(false)
+                }
+                XCTAssertEqual(service.revoke(id: nil), .done)
+            }
+            XCTAssertEqual(shown.values.count, count)
+        }
+    }
+
+    /// Between Touch ID and the moment the values are back in memory, sops runs and the call log may be busy.
+    func testWhatIsRestoredGoesByTheLimitOfThatMoment() throws {
+        for isLogBusy in [false, true] {
+            // What happens while the log is busy happens after sops has finished.
+            let during = { [self] (change: @escaping () -> Void) in
+                sealer.beforeOpening = { [self] in
+                    onConnection = { [self] in
+                        guard isLogBusy, let lock = try? hold(".audit.lock") else { return change() }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) {
+                            change()
+                            close(lock)
+                        }
+                    }
+                }
+            }
+            for isOver in [false, true] {
+                try approveAlways()
+                try restart(after: (isOver ? 100 : 30) * 86400)
+                during { [self] in _ = try? service.updateConfig { $0.maxGrantDuration = .ninetyDays } }
+                let output = try read()
+                sealer.beforeOpening = {}
+                XCTAssertEqual(output.stdout, isOver ? "" : "canary-1", output.stderr)
+                let grants = service.status.grants
+                XCTAssertEqual(grants.map(\.secondsLeft), isOver ? [] : [60 * 86400])
+                XCTAssertTrue(grants.allSatisfy { $0.isDormant != true && $0.isUnlimited != true })
+                if isOver { XCTAssertTrue(output.stderr.contains("已到期"), output.stderr) }
+                XCTAssertEqual(service.revoke(id: nil), .done)
+            }
+
+            decide(.allow(.project, .halfHour))
+            try assertRead(windows: 1, unseals: 1)
+            try restart(after: 1790)
+            during { [self] in advance(10) }
+            let output = try read()
+            sealer.beforeOpening = {}
+            XCTAssertEqual([output.status == 1, output.stdout.isEmpty, output.stderr.contains("已到期")], [true, true, true], output.stderr)
+            XCTAssertEqual(service.status.grants, [])
+            XCTAssertEqual(try events(.read).last?.result, .cancelled)
+        }
+    }
+
+    func testACallerThatIsGoneIsNotTheSame() throws {
+        let path = directory + "/peer.sock"
+        let listener = try UnixSocket.listen(path)
+        defer { close(listener) }
+        let client = try spawn("/usr/bin/nc", ["nc", "-U", path])
+        let connection = accept(listener, nil, nil)
+        defer { close(connection) }
+        let gone = try Peer(socket: connection)
+        XCTAssertTrue(gone.isCurrent)
+        kill(client, SIGKILL)
+        waitpid(client, nil, 0)
+        XCTAssertFalse(gone.isCurrent)
+        let other = try UnixSocket.connect(path)
+        defer { close(other) }
+        let own = accept(listener, nil, nil)
+        defer { close(own) }
+        let chain = [try XCTUnwrap(ProcessInspector.node(getpid()))]
+        XCTAssertTrue(AgentService.isSame(chain, chain, nil))
+        XCTAssertTrue(AgentService.isSame(chain, chain, try Peer(socket: own)))
+        XCTAssertFalse(AgentService.isSame(chain, chain, gone))
     }
 }
 

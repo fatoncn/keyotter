@@ -235,18 +235,33 @@ struct GrantFile {
     }
 }
 
-/// For the CLI, and only while the app is not running: otherwise the app has the last word.
+/// For the CLI, and only while the app is not running: otherwise the app has the last word. Each returns false, without having
+/// done anything, when the app runs after all, and throws when that cannot be told.
 extension KeyStore {
-    public func deleteSavedGrants() throws { try GrantFile(store: self).delete() }
+    /// The app takes the lock before it listens and reads the file, so it cannot start while `body` runs.
+    private func whileAppIsOff(_ body: () throws -> Void) throws -> Bool {
+        try withGrantsLock {
+            guard try !UnixSocket.isListening(socketPath) else { return false }
+            try body()
+            return true
+        }
+    }
 
-    /// Applies the limit and the bindings to what the app will find when it starts.
-    public func applyConfigToSavedGrants() throws {
-        let file = GrantFile(store: self)
-        guard let records = try? file.load() else { return try file.delete() }
-        let config = try loadConfig()
-        var grants = PersistedGrants(records)
-        grants.tighten(to: config.grantLimit.duration)
-        grants.remove { !$0.isBound(in: config) }
-        if grants.revision > 0 { try file.save(grants.records) }
+    public func deleteSavedGrants() throws -> Bool { try whileAppIsOff { try GrantFile(store: self).delete() } }
+
+    /// Applies the limit and the bindings to what the app will find when it starts, and drops what is over by then.
+    /// - Parameter wall: seconds since 1970.
+    public func applyConfigToSavedGrants(wall: TimeInterval = Date().timeIntervalSince1970) throws -> Bool {
+        try whileAppIsOff {
+            let file = GrantFile(store: self)
+            guard let records = try? file.load() else { return try file.delete() }
+            let config = try loadConfig()
+            var grants = PersistedGrants(records)
+            grants.tighten(to: config.grantLimit.duration)
+            grants.remove { !$0.isBound(in: config) }
+            // `approvedAt` is 0 for all of them, so only the wall clock counts.
+            grants.removeExpired(now: 0, wall: wall)
+            if grants.revision > 0 { try file.save(grants.records) }
+        }
     }
 }

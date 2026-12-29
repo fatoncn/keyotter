@@ -234,7 +234,7 @@ final class UpdatePanel: NSPanel {
 
         let headline = NSTextField(labelWithString: "发现 KeyOtter 新版本 v\(update.version)")
         headline.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
-        let text = NSTextField(wrappingLabelWithString: "当前版本 v\(current)。更新会重启 KeyOtter，当前内存中的免弹授权会清空（主密钥与密钥库配置不受影响，快速填密的自动粘贴可能需重新允许辅助功能）。")
+        let text = NSTextField(wrappingLabelWithString: "当前版本 v\(current)。更新会重启 KeyOtter。已保存的普通读取授权可在首次读取时用 Touch ID 恢复，其他授权需重新批准。主密钥与密钥库配置不受影响，快速填密的自动粘贴可能需重新允许辅助功能。")
         text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         text.textColor = .secondaryLabelColor
 

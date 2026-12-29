@@ -142,7 +142,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
-While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（清内存）」 (revoke everything) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
+While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
 
 ## Best Practices
 
@@ -314,7 +314,7 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 - **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
 - Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.
 - Any change to a vault file, including `git pull` and `keyotter set`, ends its read grants, and the next use asks again.
-- To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（清内存）」), or run `keyotter revoke --all`, which also works while the app is not running. `keyotter lock` does the same as locking the screen and keeps `standard` reads.
+- To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（含已保存）」), or run `keyotter revoke --all`, which also works while the app is not running. If the saved grants on disk cannot be updated, both say so: check the permissions of the data directory and try again. `keyotter lock` does the same as locking the screen and keeps `standard` reads.
 - Without Touch ID, or when it fails, macOS asks for your login password instead.
 
 ### 7. More devices and other platforms
@@ -411,7 +411,7 @@ Local data lives in `~/Library/Application Support/KeyOtter/`:
 
 - `keys/<name>.json`: one file per master key, sealed by this Mac's Secure Enclave and useless on any other machine.
 - `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
-- `grants.json`: `project` and `host` grants for reading `standard` variables, with vault paths and digests, variable names, the application's signing requirement, project directories, approval times and signatures. No values, master keys or derived keys. Only your user can read it (`0600`), and the app reads it once, when it starts. Deleting it revokes what could be restored after a restart.
+- `grants.json`: `project` and `host` grants for reading `standard` variables, with vault paths and digests, variable names, the application's signing requirement, project directories, approval times and signatures. No values, master keys or derived keys. Only your user can read it (`0600`), and the app reads it once, when it starts. To revoke grants, use `keyotter revoke --all`. Deleting this file by hand is reliable only while the app is stopped: while it runs, its memory counts, and the next change to a grant writes the file again.
 - `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
 
 `audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. A sync that deletes something gets a second line once it is confirmed. When the log cannot be written, `keyotter sync` and pushing from the menu are refused; the automatic push after a write goes on. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.

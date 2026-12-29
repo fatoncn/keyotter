@@ -491,7 +491,8 @@ func setRisk(of file: String, _ change: RiskChange, reason: String?, pushes: Boo
             guard let value else {
                 try vault.levels.apply(change)
                 // Without the app, the next start finds the new level by itself.
-                return applyToGrants()
+                do { try applyToGrants { true } } catch { fputs("keyotter: 等级已保存，但没有确认应用到已有授权：\(error.localizedDescription)\n", stderr) }
+                return
             }
             let recipient = try store.key(toCreate: vault.path, requested: nil).recipient
             try vault.encryptIntoNewFile(value, change, recipient: recipient, sops: SopsAdapter())
@@ -724,12 +725,25 @@ func limitNote(_ config: KeyOtterConfig) -> String {
     config.grantDuration <= .strictLimit ? "" : "；资产类密钥和写入最长 \(GrantDuration.strictLimit.title)"
 }
 
+/// Leaves it to the app, or does it here when the app is not running.
+/// - Parameter offline: returns false, without having done anything, when the app has been started in the meantime.
+/// - Returns: the app's answer, or nil when it was done here.
+func askOrDo(_ request: AgentRequest, offline: () throws -> Bool) throws -> AgentResponse? {
+    for _ in 0..<3 {
+        do { return try ask(request) } catch let error as KeyOtterError where error == AgentClient.notRunning {
+            if try offline() { return nil }
+        }
+    }
+    throw KeyOtterError("KeyOtter.app 正在启动或退出，请稍后重试")
+}
+
 /// Lets the running app apply what this process has just changed to its grants, or does it for the next start. The change
-/// itself is done, and the app also looks for it by itself before every use.
-func applyToGrants(offline: () throws -> Void = {}) {
-    do {
-        do { _ = try ask(.status) } catch let error as KeyOtterError where error == AgentClient.notRunning { try offline() }
-    } catch { fputs("keyotter: 设置已保存，但没有立即应用到已有授权：\(error.localizedDescription)\n", stderr) }
+/// itself is done, and the app also looks for it by itself before every use. Throws unless memory and `grants.json` both follow it.
+func applyToGrants(offline: () throws -> Bool) throws {
+    guard let answer = try askOrDo(.status, offline: offline) else { return }
+    guard case .status(let status) = answer, status.areGrantsSaved == true else {
+        throw KeyOtterError("磁盘上的授权记录未能更新，请检查数据目录权限并重试，或执行 keyotter revoke --all")
+    }
 }
 
 func configure(_ options: inout Options) throws {
@@ -775,17 +789,21 @@ func configure(_ options: inout Options) throws {
         if let limit { $0.maxGrantDuration = limit }
         if let scope { $0.defaultScope = scope }
     }
-    if limit != nil || unbound != nil { applyToGrants { try KeyStore.standard.applyConfigToSavedGrants() } }
+    var failure: Error?
+    if limit != nil || unbound != nil {
+        do { try applyToGrants { try KeyStore.standard.applyConfigToSavedGrants() } } catch { failure = error }
+    }
     if let bound { try describeBinding(of: bound) }
     if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
     if preferred != nil, let vault = saved.effectiveDefaultVault {
         print("默认密钥库：\(vault.name)（\(DisplayText.plain(vault.path))），读取和运行不写 -v 时使用")
     }
     if duration != nil { print("默认预选时长：\(saved.grantDurationTitle)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
-    if limit != nil { print("最长授权上限：\(saved.grantLimit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧") }
+    if limit != nil, failure == nil { print("最长授权上限：\(saved.grantLimit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧") }
     if scope != nil {
         print("默认预选范围：\(saved.preselectedScope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用")
     }
+    if let failure { throw KeyOtterError("设置已保存，但没有确认应用到已有授权：\(failure.localizedDescription)") }
 }
 
 func showStatus() throws {
@@ -869,9 +887,13 @@ func main(_ arguments: [String]) throws {
         let id = try options.value("--id")
         guard options.flag("--all") != (id != nil) else { throw UsageError(message: "revoke 需要 --all 或 --id 之一") }
         try options.finish()
-        do { _ = try ask(.revoke(id: id)) } catch let error as KeyOtterError where error == AgentClient.notRunning && id == nil {
+        _ = try askOrDo(.revoke(id: id)) {
+            guard id == nil else { throw AgentClient.notRunning }
             // Without the app nothing is in memory, only in the file.
-            try recorded(.revoke) { _ in try KeyStore.standard.deleteSavedGrants() }
+            let result = Result { try KeyStore.standard.deleteSavedGrants() }
+            if case .success(false) = result { return false }
+            try recorded(.revoke) { _ in _ = try result.get() }
+            return true
         }
         print("已撤销")
     case "lock":

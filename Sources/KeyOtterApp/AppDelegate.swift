@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     /// Replaceable so that tests show nothing.
     lazy var confirmPush: @MainActor (PendingPush) -> Bool = { [weak self] in self?.askToPush($0) ?? false }
+    lazy var showError: @MainActor (_ title: String, _ text: String) -> Void = { [weak self] in self?.showAlert($0, $1) }
     /// Lazy, so that building a menu in a test does not put an icon into the menu bar.
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -184,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for grant in remainingGrants { addGrant(grant, in: vaults, to: more) }
             more.addItem(.separator())
         }
-        add("收回全部免弹授权（清内存）", #selector(lockNow), key: "l", to: more)
+        add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: more)
     }
 
     private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
@@ -326,10 +327,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showAuditLog() { auditLogWindow.show() }
     @objc private func showCreateVault() { setupWindow.show(.create) }
     @objc private func showAttachVault() { setupWindow.show(.attach) }
-    @objc private func revokeGrant(_ sender: NSMenuItem) { service.revoke(id: sender.representedObject as? String) }
-    @objc private func lockNow() { service.lockNow() }
+    @objc private func revokeGrant(_ sender: NSMenuItem) { report(service.revoke(id: sender.representedObject as? String)) }
+    @objc private func lockNow() { report(service.lockNow()) }
     @objc private func lockForScreenSleep() { service.lockForScreenSleep() }
     @objc private func checkForUpdates() { updateReminder.checkManually() }
+
+    /// Otherwise the menu would look as if everything were gone.
+    private func report(_ result: AgentService.Revocation) {
+        guard result == .notSaved else { return }
+        showError("磁盘上的授权记录没有更新", "内存中授权已收回，但磁盘记录未能更新/删除，重启后可能恢复。请检查数据目录权限并重试，或执行 keyotter revoke --all。")
+    }
 
     /// The public half of a master key: anyone may see it, and it can only encrypt.
     @objc private func copyRecipient(_ sender: NSMenuItem) {
@@ -407,7 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) {
-        do { try service.updateConfig(change) } catch { showError("无法保存设置", error.localizedDescription) }
+        do {
+            guard try !service.updateConfig(change) else { return }
+            showError("磁盘上的授权记录没有更新", "设置已保存，并已应用到内存中的授权，但磁盘记录未能更新/删除。请检查数据目录权限并重试，或执行 keyotter revoke --all。")
+        } catch { showError("无法保存设置", error.localizedDescription) }
     }
 
     @objc private func toggleLoginItem() {
@@ -422,7 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showError(_ title: String, _ text: String) {
+    private func showAlert(_ title: String, _ text: String) {
         updateReminder.dismiss()
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()

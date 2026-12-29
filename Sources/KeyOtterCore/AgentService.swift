@@ -28,9 +28,12 @@ public final class AgentService: @unchecked Sendable {
     private var policy: SessionPolicyStore
     /// What `grants.json` holds, or will as soon as `saveGrants` has run.
     private var persisted = PersistedGrants()
-    /// Held while the file is written, and never together with a wait for anything else.
+    /// Held while the file is written. Always taken in this order: `saveLock`, the lock file of `withGrantsLock`, `lock`.
+    /// Nothing else is waited for in between, and neither of the first two is ever taken with `lock` held.
     private let saveLock = NSLock()
     private var savedRevision = 0
+    /// Set with `saveLock` held once `grants.json` belongs to the CLI and the next start.
+    private var hasHandedOver = false
     /// The master keys seen last, by name, to notice when that changes.
     private var knownKeys: [String: String] = [:]
     /// By the name of the master key.
@@ -75,8 +78,12 @@ public final class AgentService: @unchecked Sendable {
     public func start() throws {
         try store.prepareDirectory()
         gitSync.onChange = { [weak self] in self?.onChange?() }
-        loadGrants()
-        server = try SocketServer(path: store.socketPath) { [weak self] in self?.serve($0) }
+        // From one moment to the next, for the CLI: before, it changes the file and this waits; afterwards it finds the socket
+        // and waits for an answer, which it gets once the file has been read.
+        let (server, loadError) = try store.withGrantsLock { (try SocketServer(path: store.socketPath), loadGrants()) }
+        self.server = server
+        if let loadError { appRecord(.integrity).fail(loadError) }
+        server.start { [weak self] in self?.serve($0) }
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 15, repeating: 15)
         timer.setEventHandler { [weak self] in self?.refresh() }
@@ -89,8 +96,20 @@ public final class AgentService: @unchecked Sendable {
 
     public func stop() {
         expiryTimer?.cancel()
-        server?.stop()
-        // `grants.json` stays for the next start.
+        // `grants.json` stays for the next start. Once the socket is gone the CLI may change it, so nothing is written any more.
+        saveLock.withLock {
+            hasHandedOver = true
+            guard let server else { return }
+            do {
+                try store.withGrantsLock {
+                    writeGrants()
+                    server.stop()
+                }
+            } catch {
+                Self.logger.error("handover failed: \(error.localizedDescription, privacy: .public)")
+                server.stop()
+            }
+        }
         lockDown { policy, _ in policy.removeAll() }
     }
 
@@ -144,9 +163,12 @@ public final class AgentService: @unchecked Sendable {
     /// Read afresh every time, because the CLI may change it. An unreadable file means defaults.
     public var config: KeyOtterConfig { (try? store.loadConfig()) ?? KeyOtterConfig() }
 
-    public func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) throws {
-        applyPreferences(try store.updateConfig(change))
+    /// - Returns: false when the change is saved and in force, but `grants.json` still holds more than it allows.
+    @discardableResult
+    public func updateConfig(_ change: (inout KeyOtterConfig) throws -> Void) throws -> Bool {
+        let isSaved = applyPreferences(try store.updateConfig(change))
         onChange?()
+        return isSaved
     }
 
     /// - Returns: the recovery code of the new master key, to be shown once.
@@ -171,27 +193,41 @@ public final class AgentService: @unchecked Sendable {
 
     /// Drops every grant, saved ones included, and every master key, withdraws a pending Touch ID prompt, cancels waiting requests and
     /// stops decryptions in progress.
-    public func lockNow() {
-        lockDown { policy, persisted in
+    @discardableResult
+    public func lockNow() -> Revocation {
+        let isSaved = lockDown { policy, persisted in
             policy.removeAll()
             persisted.remove { _ in true }
-        }
-        appRecord(.lock).save()
+        }.isSaved
+        let record = appRecord(.lock)
+        if isSaved { record.save() } else { record.fail(unsavedError) }
+        return isSaved ? .done : .notSaved
+    }
+
+    /// What came of taking back grants.
+    public enum Revocation: Sendable {
+        case done, notFound
+        /// Gone from memory, but `grants.json` could be neither updated nor deleted. Every later change tries again.
+        case notSaved
+    }
+
+    private var unsavedError: KeyOtterError {
+        KeyOtterError("内存中授权已收回，但磁盘记录未能更新/删除（\(DisplayText.plain(store.grantsPath))），重启后可能恢复。请检查数据目录权限并重试，或执行 keyotter revoke --all")
     }
 
     /// For a locked or sleeping screen and a switch to another user: like `lockNow()`, but approved `standard` reads
     /// stay valid. They need no master key, so every one of those is wiped all the same.
     public func lockForScreenSleep() {
         // One lock of the screen arrives as several events. Only the one that took something away is worth a line.
-        guard lockDown({ policy, _ in policy.removeForScreenLock() }) else { return }
+        guard lockDown({ policy, _ in policy.removeForScreenLock() }).isChanged else { return }
         let record = appRecord(.lock)
         record.event.target = "screen_lock"
         record.save()
     }
 
-    /// - Returns: whether there was a grant or a master key to drop.
+    /// - Returns: whether there was a grant or a master key to drop, and whether `grants.json` is up to date.
     @discardableResult
-    private func lockDown(_ removeGrants: (inout SessionPolicyStore, inout PersistedGrants) -> Void) -> Bool {
+    private func lockDown(_ removeGrants: (inout SessionPolicyStore, inout PersistedGrants) -> Void) -> (isChanged: Bool, isSaved: Bool) {
         let (unseals, isChanged) = lock.withLock {
             lockGeneration += 1
             let (grants, hadKeys) = (policy.active.count, !unlockedKeys.isEmpty)
@@ -204,27 +240,28 @@ public final class AgentService: @unchecked Sendable {
         unseals.forEach { $0.cancel() }
         broker.invalidateAll()
         approvals.cancelAll()
-        saveGrants()
+        // Before the file, which may have to wait for the CLI.
         onLock?()
+        let isSaved = saveGrants()
         onChange?()
-        return isChanged
+        return (isChanged, isSaved)
     }
 
     /// Revokes one grant, or all of them when `id` is nil.
     @discardableResult
-    public func revoke(id: String?) -> Bool { (try? revoke(id: id, appRecord(.revoke))) != nil }
+    public func revoke(id: String?) -> Revocation { revoke(id: id, appRecord(.revoke)).result }
 
-    private func revoke(id: String?, _ record: AuditRecord) throws {
+    private func revoke(id: String?, _ record: AuditRecord) -> (result: Revocation, error: KeyOtterError?) {
         let config = config
         let found = lock.withLock {
             defer { wipeIfIdle() }
-            if let grant = policy.active.first(where: { $0.id == id }) {
-                (record.event.vault, record.event.keys) = (config.label(ofVault: grant.vaultPath), grant.allowedKeys.sorted())
-                (record.event.risk, record.event.scope) = (grant.risk, grant.target.scope)
-            } else if let saved = persisted.records.first(where: { $0.grantID == id }) {
-                record.event.vault = config.label(ofVault: saved.vaultPath)
-                record.event.keys = persisted.records.filter { $0.grantID == id }.map(\.key).sorted()
-                (record.event.risk, record.event.scope) = (.standard, saved.scope)
+            let saved = persisted.records.filter { $0.grantID == id }
+            let grant = policy.active.first { $0.id == id }
+            if let path = grant?.vaultPath ?? saved.first?.vaultPath {
+                record.event.vault = config.label(ofVault: path)
+                // Some of its variables may be in memory and others not restored yet.
+                record.event.keys = Set(saved.map(\.key)).union(grant?.allowedKeys ?? []).sorted()
+                (record.event.risk, record.event.scope) = (grant?.risk ?? .standard, grant?.target.scope ?? saved.first?.scope)
             }
             guard let id else {
                 policy.removeAll()
@@ -236,14 +273,9 @@ public final class AgentService: @unchecked Sendable {
         }
         let isSaved = saveGrants()
         onChange?()
-        do {
-            guard found else { throw KeyOtterError("没有这条授权：\(id ?? "")") }
-            guard isSaved else { throw KeyOtterError("授权已从内存收回，但无法更新 \(DisplayText.plain(store.grantsPath))，请手动删除这个文件，否则重启后授权可能恢复") }
-        } catch {
-            record.fail(error)
-            throw error
-        }
-        record.save()
+        let error = !found ? KeyOtterError("没有这条授权：\(id ?? "")") : isSaved ? nil : unsavedError
+        if let error { record.fail(error) } else { record.save() }
+        return (!found ? .notFound : isSaved ? .done : .notSaved, error)
     }
 
     /// Runs periodically: drops grants that expired or whose process is gone, and notices a master key created by the CLI.
@@ -261,7 +293,8 @@ public final class AgentService: @unchecked Sendable {
 
     // MARK: Saved grants
 
-    private func loadGrants() {
+    /// - Returns: why the file was deleted instead, for the call log, which is not to be waited for in here.
+    private func loadGrants() -> Error? {
         do {
             let (records, now, wall) = (try GrantFile(store: store).load(), now(), wallNow())
             let loaded = records.map { record in
@@ -270,32 +303,48 @@ public final class AgentService: @unchecked Sendable {
                 return record
             }
             lock.withLock { persisted = PersistedGrants(loaded) }
+            return nil
         } catch {
             try? GrantFile(store: store).delete()
-            appRecord(.integrity).fail(error)
+            return error
         }
     }
 
+    private static let logger = Logger(subsystem: "com.fatoncn.keyotter", category: "grants")
+
     /// Writes `grants.json` if something changed. Never with `lock` held.
-    /// - Returns: false when the file still holds something that is no longer approved. The next call tries again.
+    /// - Returns: false when the file may still hold something that is no longer approved. The next call tries again.
     @discardableResult
     private func saveGrants() -> Bool {
         saveLock.withLock {
-            let (records, revision) = lock.withLock { (persisted.records, persisted.revision) }
-            guard revision != savedRevision else { return true }
-            let file = GrantFile(store: store)
-            do { try file.save(records) } catch {
-                Logger(subsystem: "com.fatoncn.keyotter", category: "grants").error("save failed: \(error.localizedDescription, privacy: .public)")
-                // Asking again after a restart is better than allowing what was revoked.
-                guard (try? file.delete()) != nil else { return false }
+            guard lock.withLock({ persisted.revision }) != savedRevision else { return true }
+            guard !hasHandedOver else { return false }
+            do { return try store.withGrantsLock(writeGrants) } catch {
+                Self.logger.error("lock failed: \(error.localizedDescription, privacy: .public)")
+                return false
             }
-            savedRevision = revision
-            return true
         }
     }
 
+    /// Call with `saveLock` and the lock file held.
+    @discardableResult
+    private func writeGrants() -> Bool {
+        let (records, revision) = lock.withLock { (persisted.records, persisted.revision) }
+        guard revision != savedRevision else { return true }
+        let file = GrantFile(store: store)
+        do { try file.save(records) } catch {
+            Self.logger.error("save failed: \(error.localizedDescription, privacy: .public)")
+            // Asking again after a restart is better than allowing what was revoked.
+            guard (try? file.delete()) != nil else { return false }
+        }
+        savedRevision = revision
+        return true
+    }
+
     /// Applies the limit and the bindings to every grant there is, and drops what has expired.
-    private func applyPreferences(_ config: KeyOtterConfig) {
+    /// - Returns: whether `grants.json` is up to date.
+    @discardableResult
+    private func applyPreferences(_ config: KeyOtterConfig) -> Bool {
         let isChanged = lock.withLock {
             let limit = config.grantLimit.duration
             let changes = [
@@ -304,14 +353,17 @@ public final class AgentService: @unchecked Sendable {
             ]
             return wipeIfIdle() || changes.contains(true)
         }
-        saveGrants()
+        let isSaved = saveGrants()
         if isChanged { onChange?() }
+        return isSaved
     }
 
     /// Compares every grant with the preferences, the master keys and the vaults as they are now: the CLI changes some of
     /// them by itself. A vault that cannot be read right now may be on a volume that is not mounted yet.
-    private func revalidateGrants() {
-        guard let config = try? store.loadConfig() else { return }
+    /// - Returns: whether the preferences were applied and `grants.json` is up to date.
+    @discardableResult
+    private func revalidateGrants() -> Bool {
+        guard let config = try? store.loadConfig() else { return false }
         applyPreferences(config)
         if let keys = try? store.loadKeys() {
             let seals = Dictionary(uniqueKeysWithValues: keys.map { ($0.name, $0.sealed.digest) })
@@ -319,7 +371,7 @@ public final class AgentService: @unchecked Sendable {
         }
         let paths = lock.withLock { Set(policy.active.map(\.vaultPath) + persisted.records.map(\.vaultPath)) }
         for path in paths where (try? VaultFile(path: path)) != nil { dropOutdatedGrants(for: path, config: config) }
-        saveGrants()
+        return saveGrants()
     }
 
     /// Wipes each master key that no grant needs any more. Call with `lock` held.
@@ -419,8 +471,10 @@ public final class AgentService: @unchecked Sendable {
         switch request {
         case .status, .sopsKey:
             // The CLI also asks this to announce that it changed something.
-            revalidateGrants()
+            let areGrantsSaved = revalidateGrants()
             gitSync.refresh(config)
+            var status = status
+            status.areGrantsSaved = areGrantsSaved
             try? Frame.send(AgentResponse.status(status), to: fd)
             return
         case .sync(let change):
@@ -454,7 +508,7 @@ public final class AgentService: @unchecked Sendable {
         case .lock:
             lockDown { policy, _ in policy.removeForScreenLock() }
             record.save()
-        case .revoke(let id): try revoke(id: id, record)
+        case .revoke(let id): if let error = revoke(id: id, record).error { throw error }
         case .run(let files, let only, let executable, let pristine, let hints):
             return .environment(try run(
                 files, only: only, executable: executable, pristine: pristine, hints: hints, peer: peer, fd: fd, record
@@ -521,7 +575,7 @@ public final class AgentService: @unchecked Sendable {
             }
             return result
         }
-        let values = try withApproval(request, of: vaults, sealed: key.sealed, fd: fd, record, needsLog: selection.hasConfigs, restoring: decrypt) {
+        let values = try withApproval(request, of: vaults, sealed: key.sealed, peer: peer, fd: fd, record, needsLog: selection.hasConfigs, restoring: decrypt) {
             try decrypt($0, Dictionary(uniqueKeysWithValues: encrypted.map { ($0.file.path, Set($0.keys)) }))
         }
         // A restored grant is on record already.
@@ -569,7 +623,7 @@ public final class AgentService: @unchecked Sendable {
                 push.record(VaultChange(.set, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings), config, gitSync)
             }
         }
-        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             if storesPlainText {
                 try moveToConfig(key, meta, in: path, levels, masterKey, secret, config) { _ in value }
                 isStored = true
@@ -724,7 +778,7 @@ public final class AgentService: @unchecked Sendable {
                 keyName: masterKey.name, recipient: masterKey.recipient,
                 grantDuration: config.grantDuration, defaultScope: config.preselectedScope
             )
-            _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+            _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
                 try moveFromConfig(change, value, in: vault.path, levels, masterKey, secret, config)
                 isStored = true
                 return [:]
@@ -738,7 +792,7 @@ public final class AgentService: @unchecked Sendable {
             risk: toConfig ? shown.map(levels.level).max() : .asset, lowersRisk: true, storesPlainText: toConfig, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
-        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             if toConfig, let key = change.key {
                 try moveToConfig(key, in: vault.path, levels, masterKey, secret, config) {
                     try sops.decryptSingleKey($0, key: key, secret: secret, broker: broker)
@@ -771,7 +825,7 @@ public final class AgentService: @unchecked Sendable {
             let checkGit = { [gitSync] in try gitSync.requireNotMissing(path, config) }
             try checkGit()
             if known.takesApproval(toRemove: key) {
-                try removeAssetSettings(of: known, keys, chain, config, hints: hints, fd: fd, record, check: checkGit)
+                try removeAssetSettings(of: known, keys, chain, config, hints: hints, peer: peer, fd: fd, record, check: checkGit)
             } else {
                 try levels.removeConfig(key, check: checkGit) {
                     try record.requireConfigAccess(requireCaller)
@@ -795,7 +849,7 @@ public final class AgentService: @unchecked Sendable {
         )
         var change: VaultChange?
         defer { if let change { push.record(change, config, gitSync) } }
-        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
+        _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             try writeLock.withLock {
                 let (current, currentLevels) = try reload(path, config, masterKey)
                 // Exactly what was shown: a whole file must not have changed, and a variable must not have become the last one.
@@ -826,8 +880,8 @@ public final class AgentService: @unchecked Sendable {
     /// Forgets the settings of an encrypted file that is gone. Should it come back, from a backup or another branch, its
     /// `asset` variables would be `standard`, so this takes the same approval as lowering them.
     private func removeAssetSettings(
-        of vault: Vault, _ keys: [String], _ chain: [ProcessNode], _ config: KeyOtterConfig, hints: RequestHints, fd: Int32, _ record: AuditRecord,
-        check: () throws -> Void
+        of vault: Vault, _ keys: [String], _ chain: [ProcessNode], _ config: KeyOtterConfig, hints: RequestHints, peer: Peer, fd: Int32,
+        _ record: AuditRecord, check: () throws -> Void
     ) throws {
         guard let binding = config.vault(containing: vault.path) else { throw KeyOtterError("找不到保险库：\(DisplayText.plain(vault.path))") }
         let masterKey = try store.key(named: binding.key)
@@ -840,7 +894,7 @@ public final class AgentService: @unchecked Sendable {
             facts: ["\(DisplayText.plain(config.label(ofVault: vault.path))) 的全部设置，加密文件已不在磁盘上", "一并清除资产类标记：\(marked)。文件以后恢复时，这些标记不会回来"],
             command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
         )
-        _ = try withApproval(request, of: [], sealed: masterKey.sealed, fd: fd, record) { secret in
+        _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             let proceed = {
                 try secret.withBytes { _ in }
                 if Self.isDisconnected(fd) { throw Self.abandonedError }
@@ -873,7 +927,7 @@ public final class AgentService: @unchecked Sendable {
                 command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
             )
             // The key itself has no part in this, so it is gone before the network comes in.
-            _ = try withApproval(request, of: [], sealed: masterKey.sealed, fd: fd, record) { _ in [:] }
+            _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { _ in [:] }
             try record.require { if Self.isDisconnected(fd) { throw Self.abandonedError } }
         }
         return try gitSync.push(pending, of: vault, isConfirmed: isConfirmed)
@@ -961,14 +1015,14 @@ public final class AgentService: @unchecked Sendable {
     ///   - needsLog: writes `record` itself, and gives neither values nor a grant when that fails.
     ///   - decrypt: some variables of `vaults`, by path. Set for what a saved grant may cover.
     private func withApproval(
-        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, fd: Int32, _ record: AuditRecord, needsLog: Bool = false,
+        _ request: ApprovalRequest, of vaults: [VaultFile], sealed: SealedKey, peer: Peer, fd: Int32, _ record: AuditRecord, needsLog: Bool = false,
         restoring decrypt: ((SecretBuffer, [String: Set<String>]) throws -> VaultValues)? = nil,
         _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues {
         let generation = lock.withLock { lockGeneration }
         let isAbandoned: @Sendable () -> Bool = { Self.isDisconnected(fd) }
         func reuse() throws -> VaultValues? {
-            let values = try reuseGrants(for: request, of: vaults, body)
+            let values = try reuseGrants(for: request, of: vaults, peer, body)
             guard let values else { return nil }
             record.event.auth = .grant
             if needsLog { try record.require() }
@@ -979,7 +1033,7 @@ public final class AgentService: @unchecked Sendable {
             shortcut: {
                 if let values = try reuse() { return values }
                 guard let decrypt else { return nil }
-                return try restoreGrants(for: request, of: vaults, sealed, generation: generation, isAbandoned: isAbandoned, record, decrypt)
+                return try restoreGrants(for: request, of: vaults, sealed, peer, generation: generation, isAbandoned: isAbandoned, record, decrypt)
             },
             authorize: { scope, duration, remaining in
                 let reason = ApprovalSummary(request).authenticationReason
@@ -995,7 +1049,7 @@ public final class AgentService: @unchecked Sendable {
                 let values = try body(secret)
                 if needsLog { try record.require() }
                 if let target {
-                    let requirement = persistentRequirement(for: target, request)
+                    let requirement = persistentRequirement(for: target, request, peer)
                     try addGrants(to: target, for: request, of: vaults, values, lasting: duration, secret, sealed, requirement, generation: generation)
                 }
                 return values
@@ -1034,7 +1088,7 @@ public final class AgentService: @unchecked Sendable {
 
     /// Nil when the user has to be asked. Compares everything with how it is now: the caller, the vaults and the levels.
     private func reuseGrants(
-        for request: ApprovalRequest, of vaults: [VaultFile], _ body: (SecretBuffer) throws -> VaultValues
+        for request: ApprovalRequest, of vaults: [VaultFile], _ peer: Peer?, _ body: (SecretBuffer) throws -> VaultValues
     ) throws -> VaultValues? {
         guard !request.isOneTime, lock.withLock({ !policy.active.isEmpty }) else { return nil }
         let config = try store.loadConfig()
@@ -1044,7 +1098,7 @@ public final class AgentService: @unchecked Sendable {
         let requirements = lock.withLock {
             Set(policy.active.filter { paths.contains($0.vaultPath) && $0.target.owner != request.caller.host?.identity }.compactMap(\.requirement))
         }
-        guard let caller = currentCaller(request, requirements) else { return nil }
+        guard let caller = currentCaller(request, peer, requirements) else { return nil }
         let files = try currentFiles(request, vaults, config)
         let isRead = request.operation == .read
         let (values, secret, isChanged) = lock.withLock { () -> (VaultValues?, SecretBuffer?, Bool) in
@@ -1079,19 +1133,20 @@ public final class AgentService: @unchecked Sendable {
 
     /// The caller as it is now: the chain may have been read minutes ago if the request was queued. Nil when it is gone.
     /// - Parameter requirements: to check the host against, which must be the same process before and after.
-    private func currentCaller(_ request: ApprovalRequest, _ requirements: Set<Data>) -> CallerContext? {
+    private func currentCaller(_ request: ApprovalRequest, _ peer: Peer?, _ requirements: Set<Data>) -> CallerContext? {
         let client = request.chain[0].identity
         let chain = readChain(client.pid)
-        guard chain.first?.identity == client else { return nil }
+        guard chain.first?.identity == client, peer?.isCurrent != false else { return nil }
         var caller = CallerContext(chain: chain, home: request.home)
         guard let host = caller.host, !requirements.isEmpty else { return caller }
         caller.hostRequirements = requirements.filter { HostSignature.isSatisfied($0, by: host) }
-        return caller.hostRequirements.isEmpty || Self.isSame(chain, readChain(client.pid)) ? caller : nil
+        return caller.hostRequirements.isEmpty || Self.isSame(chain, readChain(client.pid), peer) ? caller : nil
     }
 
-    /// Whether two looks at a caller saw the same processes, programs and working directory.
-    private static func isSame(_ first: [ProcessNode], _ second: [ProcessNode]) -> Bool {
-        first.count == second.count && first.first?.cwd == second.first?.cwd
+    /// Whether two looks at a caller saw the same processes, programs and working directory, and none of it can have been
+    /// another process than the one that is connected.
+    static func isSame(_ first: [ProcessNode], _ second: [ProcessNode], _ peer: Peer?) -> Bool {
+        peer?.isCurrent != false && first.count == second.count && first.first?.cwd == second.first?.cwd
             && zip(first, second).allSatisfy { ($0.identity, $0.ppid, $0.path) == ($1.identity, $1.ppid, $1.path) }
     }
 
@@ -1115,14 +1170,14 @@ public final class AgentService: @unchecked Sendable {
     /// The saved grants that this caller may use for the vaults of its request, or nil unless they cover all of it.
     /// - Returns: also which of them it takes. The others would spare the next request another Touch ID.
     private func usableRecords(
-        for request: ApprovalRequest, of vaults: [VaultFile], _ sealed: SealedKey
+        for request: ApprovalRequest, of vaults: [VaultFile], _ sealed: SealedKey, _ peer: Peer?
     ) throws -> (records: [GrantRecord], needed: Set<String>, caller: CallerContext)? {
         let paths = Set(vaults.map(\.path))
         let hosts = lock.withLock { Set(persisted.records.filter { paths.contains($0.vaultPath) }.map(\.host)) }
         guard !hosts.isEmpty else { return nil }
         let config = try store.loadConfig()
         applyPreferences(config)
-        guard let caller = currentCaller(request, hosts), let host = caller.host, !caller.hostRequirements.isEmpty else { return nil }
+        guard let caller = currentCaller(request, peer, hosts), let host = caller.host, !caller.hostRequirements.isEmpty else { return nil }
         let (files, seal) = (try currentFiles(request, vaults, config), sealed.digest)
         for file in files {
             guard file.isCurrent, try store.key(toOpen: file.file, config: config).key == MasterKey(name: request.keyName, sealed: sealed) else { return nil }
@@ -1154,10 +1209,10 @@ public final class AgentService: @unchecked Sendable {
     /// Brings back what was approved before the app was restarted: one Touch ID, no approval window. Nil when the user has to be
     /// asked as if nothing had been saved. A refused or abandoned Touch ID is an error instead, and changes nothing.
     private func restoreGrants(
-        for request: ApprovalRequest, of vaults: [VaultFile], _ sealed: SealedKey, generation: Int, isAbandoned: @escaping @Sendable () -> Bool,
+        for request: ApprovalRequest, of vaults: [VaultFile], _ sealed: SealedKey, _ peer: Peer?, generation: Int, isAbandoned: @escaping @Sendable () -> Bool,
         _ record: AuditRecord, _ decrypt: (SecretBuffer, [String: Set<String>]) throws -> VaultValues
     ) throws -> VaultValues? {
-        guard request.operation == .read, request.risk < .asset, let found = try usableRecords(for: request, of: vaults, sealed) else { return nil }
+        guard request.operation == .read, request.risk < .asset, let found = try usableRecords(for: request, of: vaults, sealed, peer) else { return nil }
         record.event.auth = .restored
         // Spares the user a Touch ID for something that could not be put on record.
         try record.verify()
@@ -1188,18 +1243,20 @@ public final class AgentService: @unchecked Sendable {
         }
         // Touch ID took a while.
         let verified = Set(found.records.map(\.recordID)).subtracting(forgedIDs)
-        guard let current = try usableRecords(for: request, of: vaults, sealed), current.needed.isSubset(of: verified), let host = current.caller.host else {
+        guard let current = try usableRecords(for: request, of: vaults, sealed, peer), current.needed.isSubset(of: verified), let host = current.caller.host else {
             record.event.auth = .none
             return nil
         }
         let records = current.records.filter { verified.contains($0.recordID) }
         let values = try decrypt(secret, Dictionary(grouping: records, by: \.vaultPath).mapValues { Set($0.map(\.key)) })
         if isAbandoned() { throw Self.abandonedError }
-        try requireValid(current.needed, generation)
-        try record.require()
-        try requireValid(current.needed, generation) {
-            let (now, wall, saved) = (now(), wallNow(), Set(persisted.records.map(\.recordID)))
-            for record in records where saved.contains(record.recordID) {
+        // Decrypting and waiting for the log both take time, in which the limit may be lowered or a grant run out.
+        applyPreferences(try store.loadConfig())
+        try record.require { try withValid(current.needed, generation) { _, _, _ in } }
+        applyPreferences(try store.loadConfig())
+        let usable = Set(records.map(\.recordID))
+        try withValid(current.needed, generation) { valid, now, wall in
+            for record in valid where usable.contains(record.recordID) {
                 guard let value = values[record.vaultPath]?[record.key] else { continue }
                 let target = record.target(owner: host.identity)
                 policy.add(
@@ -1213,12 +1270,15 @@ public final class AgentService: @unchecked Sendable {
         return Dictionary(uniqueKeysWithValues: request.vaults.map { vault in (vault.path, (values[vault.path] ?? [:]).filter { vault.keys.contains($0.key) }) })
     }
 
-    /// Runs `body` with `lock` held if KeyOtter was not locked and none of these grants revoked in the meantime.
-    private func requireValid(_ records: Set<String>, _ generation: Int, _ body: () -> Void = {}) throws {
+    /// Runs `body` with `lock` held if KeyOtter was not locked and none of the needed grants revoked or over in the meantime.
+    /// - Parameter body: gets every record that is still good, as it is now, and the time on both clocks.
+    private func withValid(_ needed: Set<String>, _ generation: Int, _ body: ([GrantRecord], TimeInterval, TimeInterval) -> Void) throws {
         try lock.withLock {
             guard generation == lockGeneration else { throw Self.lockedError }
-            guard records.isSubset(of: persisted.records.map(\.recordID)) else { throw KeyOtterError("授权在恢复期间被收回，请重试", outcome: .cancelled) }
-            body()
+            let (now, wall) = (now(), wallNow())
+            let valid = persisted.records.filter { $0.remaining(now: now, wall: wall) > 0 }
+            guard needed.isSubset(of: valid.map(\.recordID)) else { throw KeyOtterError("授权在恢复期间被收回或已到期，请重试", outcome: .cancelled) }
+            body(valid, now, wall)
         }
     }
 
@@ -1238,13 +1298,13 @@ public final class AgentService: @unchecked Sendable {
     /// The code requirement by which later instances of the host may use this grant, or nil for one that stays in memory and
     /// ends with its owner: everything but `project` and `host` reads of `standard` variables, a host whose signature proves nothing,
     /// and the `host` scope of a program that runs just any script.
-    private func persistentRequirement(for target: GrantTarget, _ request: ApprovalRequest) -> Data? {
+    private func persistentRequirement(for target: GrantTarget, _ request: ApprovalRequest, _ peer: Peer?) -> Data? {
         guard request.operation == .read, request.risk < .asset, target.scope == .project || target.scope == .host else { return nil }
         let pid = request.chain[0].identity.pid
         let chain = readChain(pid)
         let caller = CallerContext(chain: chain, home: request.home)
         guard let host = caller.host, host.identity == target.owner, caller.target(for: target.scope) == target,
-              let requirement = HostSignature.requirement(of: host), Self.isSame(chain, readChain(pid))
+              let requirement = HostSignature.requirement(of: host), Self.isSame(chain, readChain(pid), peer)
         else { return nil }
         let isGeneric = SessionAnchor.isGeneric(host.name) || SessionAnchor.isGeneric(HostSignature.name(of: requirement))
         return target.scope == .host && isGeneric ? nil : requirement

@@ -324,7 +324,8 @@ public struct SessionPolicyStore {
     public init(now: @escaping () -> TimeInterval = monotonicNow) { self.now = now }
 
     /// Approving more keys for the same target, master key, vault, operation and level adds them to the existing grant.
-    /// Approving a key again never shortens it. A grant for other contents of the vault is replaced.
+    /// Approving a key again never shortens it, and with the same end the latest approval counts, as in `PersistedGrants`.
+    /// A grant for other contents of the vault is replaced.
     /// - Parameters:
     ///   - lifetime: from now on, infinite for one without an end.
     ///   - age: how long ago it was approved.
@@ -348,8 +349,11 @@ public struct SessionPolicyStore {
         remove { isSame($0) && $0.vaultDigest != vaultDigest }
         if let index = grants.firstIndex(where: isSame) {
             grants[index].target = target
-            for key in keys where grants[index].keyExpiries[key].map({ $0 < expiresAt }) ?? true {
-                (grants[index].keyExpiries[key], grants[index].keyApprovals[key]) = (expiresAt, now() - age)
+            for key in keys {
+                let (expiry, approval) = (grants[index].keyExpiries[key] ?? -.infinity, now() - age)
+                guard expiry <= expiresAt else { continue }
+                let latest = expiry == expiresAt ? max(approval, grants[index].keyApprovals[key] ?? approval) : approval
+                (grants[index].keyExpiries[key], grants[index].keyApprovals[key]) = (expiresAt, latest)
             }
             for (key, value) in values { grants[index].cachedValues.updateValue(value, forKey: key)?.wipe() }
             return grants[index].id
