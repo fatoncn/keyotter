@@ -372,7 +372,7 @@ final class VaultGitSyncTests: GitTestCase {
     }
 
     /// What the menu does once the user has agreed.
-    private func confirmPush() throws { service.push(try XCTUnwrap(service.pushToConfirm(vaultName: "work"))) }
+    private func confirmPush() throws { try service.push(XCTUnwrap(service.pushToConfirm(vaultName: "work"))) }
 
     /// Every write, with and without the app. Each is one commit of exactly the files it touched, here and at the remote.
     private func writeEverything() throws {

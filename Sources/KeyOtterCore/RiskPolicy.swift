@@ -414,26 +414,50 @@ public struct FileRisk: Sendable {
         return after != policy
     }
 
-    /// Deletes one variable, or with nil the whole vault, along with its settings.
+    /// What must stay with an encrypted file that may come back: without it, the file's variables would be `standard`.
+    /// In the order in which to show it. Nil stands for the file itself.
+    var assetSettings: [String?] {
+        (policy.files[path] == .asset ? [nil] : []) + (policy.keys[path] ?? [:]).filter { $0.value == .asset }.keys.sorted()
+    }
+
+    static let outdated = KeyOtterError("保险库或危险等级刚刚有变动，没有删除，请重新执行 keyotter rm 确认最新状态")
+
+    /// Deletes one variable, or with nil the whole vault, along with its settings. Refuses when what goes is no longer what
+    /// these levels say, because that is what the user has agreed to.
     /// - Parameters:
+    ///   - keys: every variable that goes.
     ///   - log: puts the deletion on record once it is sure to be allowed. When that fails, nothing is deleted.
     ///   - delete: takes what is encrypted out of the vault. When it fails, the settings are put back.
-    func remove(_ key: String?, log: () throws -> Void, delete: () throws -> Void) throws {
+    func remove(_ key: String?, keys: [String], log: () throws -> Void, delete: () throws -> Void) throws {
         guard isConfigurable else {
             try log()
             return try delete()
         }
-        try RiskPolicy.update(in: directory, { $0.forget(key, in: path) }, prepare: log, finish: delete)
+        try RiskPolicy.update(in: directory, { policy in
+            var current = self
+            current.policy = policy
+            let isAsShown = key.map { current.configs[$0] == nil && current.level(of: $0) <= level(of: $0) }
+                ?? (Set(current.configs.keys) == Set(configs.keys) && keys.allSatisfy { current.level(of: $0) == level(of: $0) })
+            guard isAsShown else { throw Self.outdated }
+            policy.forget(key, in: path)
+        }, prepare: log, finish: delete)
     }
 
     /// Deletes a `config` variable, or with nil the settings of a vault without a file. Refuses when something encrypted has
     /// come up meanwhile, which only the app may delete.
-    public func removeConfig(_ key: String?, log: () throws -> Void) throws {
+    /// - Parameters:
+    ///   - isApproved: whether the user has agreed to lose `assetSettings`. Without that, there must be none.
+    ///   - check: refuses while the encrypted file is only missing, see `VaultRepository.requireNotMissing`.
+    public func removeConfig(_ key: String?, isApproved: Bool = false, check: () throws -> Void, log: () throws -> Void) throws {
         try requireConfigurable()
         try RiskPolicy.update(in: directory, { policy in
+            try check()
+            var current = self
+            current.policy = policy
+            if key == nil { guard current.assetSettings == (isApproved ? assetSettings : []) else { throw Self.outdated } }
             let left = policy.configs[path] ?? [:]
             guard try key.map({ try left[$0] != nil && !encryptedKeys().contains($0) })
-                ?? (!RiskPolicy.exists(directory + "/" + path) && Set(left.keys) == Set(configs.keys)) else { throw Self.changed }
+                ?? (!RiskPolicy.exists(directory + "/" + path) && Set(left.keys) == Set(configs.keys)) else { throw Self.outdated }
             policy.forget(key, in: path)
         }, prepare: log)
     }

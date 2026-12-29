@@ -79,10 +79,14 @@ struct Options {
     private var arguments: [String]
     init(_ arguments: [String]) { self.arguments = arguments }
 
+    /// None of them is ever meant as a value. In the place of one, the value was forgotten, e.g. by a script with an empty
+    /// variable, and taking `--no-push` for it would push. Read values before flags, or this goes unnoticed.
+    private static let flags: Set = ["--no-push", "--all", "--allow-delete", "--pristine", "--clear-desc", "--json", "--help"]
+
     mutating func values(_ names: String...) throws -> [String] {
         var result: [String] = []
         while let index = arguments.firstIndex(where: names.contains) {
-            guard index + 1 < arguments.count else { throw UsageError(message: "\(arguments[index]) 缺少取值") }
+            guard index + 1 < arguments.count, !Self.flags.contains(arguments[index + 1]) else { throw UsageError(message: "\(arguments[index]) 缺少取值") }
             result.append(arguments[index + 1])
             arguments.removeSubrange(index...(index + 1))
         }
@@ -533,8 +537,9 @@ func showOrSetRisk(_ options: inout Options) throws {
 /// Neither changes a vault nor needs a key, so neither the agent nor an approval is involved.
 func showOrSetMeta(_ options: inout Options) throws {
     let argument = try options.vault()
+    let given = try options.meta()
     let clearsDescription = options.flag("--clear-desc")
-    let change = MetaChange(try options.meta(), clearsDescription: clearsDescription)
+    let change = MetaChange(given, clearsDescription: clearsDescription)
     let pushes = try options.pushes()
     let key = try options.positional("键名")
     try options.finish()
@@ -562,18 +567,21 @@ func showOrSetMeta(_ options: inout Options) throws {
 /// Deletes a variable, or with `--all` the whole vault. Only `config` variables can go without the app.
 func removeValue(_ options: inout Options) throws {
     let argument = try options.vault()
-    let (removesAll, pushes, reason) = (options.flag("--all"), try options.pushes(), try options.reason())
+    let (reason, removesAll, pushes) = (try options.reason(), options.flag("--all"), try options.pushes())
     let key = try options.positionals(atMost: 1).first
     try options.finish()
     guard removesAll == (key == nil) else { throw UsageError(message: "rm 需要 <键名> 或 --all 之一") }
     let file = try argument.resolve(forWriting: "rm").path
-    let vault = try Vault(path: file, config: KeyStore.standard.loadConfig(), isNew: true)
+    let config = try KeyStore.standard.loadConfig()
+    let vault = try Vault(path: file, config: config, isNew: true)
     let keys = try vault.keysToRemove(key)
+    let checkGit = { try VaultRepository.requireNotMissing(vault.path, config) }
+    try checkGit()
     do {
         try write(.remove(file: file, key: key, hints: RequestHints(reason: reason)), pushes: pushes)
-    } catch let error as KeyOtterError where error == AgentClient.notRunning && !vault.isEncrypted(key) {
+    } catch let error as KeyOtterError where error == AgentClient.notRunning && !vault.takesApproval(toRemove: key) {
         try recorded(.remove, keys, in: vault, keys.isEmpty ? nil : .config, isConfigAccess: true) {
-            try vault.levels.removeConfig(key, log: $0.requireConfigAccess)
+            try vault.levels.removeConfig(key, check: checkGit, log: $0.requireConfigAccess)
         }
         syncGit(VaultChange(.rm, vault: vault.path, key: key, touchesFile: false, touchesSettings: true), pushes: pushes)
     }
@@ -582,8 +590,8 @@ func removeValue(_ options: inout Options) throws {
 
 /// Pushes now and waits for it, whatever `KEYOTTER_NO_PUSH` says.
 func syncVaults(_ options: inout Options) throws {
-    let (name, syncsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
-    let (allowsDeletions, reason) = (options.flag("--allow-delete"), try options.reason())
+    let (name, reason) = (try options.value("--vault", short: "-v"), try options.reason())
+    let (syncsAll, allowsDeletions) = (options.flag("--all"), options.flag("--allow-delete"))
     try options.finish()
     guard name == nil || !syncsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
     let config = try KeyStore.standard.loadConfig()
@@ -622,13 +630,17 @@ func sync(_ vault: VaultBinding, allowsDeletions: Bool, reason: String?, skipsLo
         guard case .pushed(let pushed) = answer else { throw KeyOtterError("响应异常") }
         count = pushed
     } catch let error as KeyOtterError where error == AgentClient.notRunning {
-        let git = VaultGitSync()
-        let pending = try git.pending(vault)
-        try pending.requireAllowed(deletions: allowsDeletions)
-        // Only the app can ask for the confirmation.
-        guard !pending.deletions.needsConfirmation else { throw error }
-        try git.push(pending, of: vault, isConfirmed: false)
-        count = pending.count
+        try recorded(.sync, isConfigAccess: true) { record in
+            record.event.vault = vault.name
+            // Before anything happens: `pending` commits what failed to be committed earlier.
+            try record.require()
+            let git = VaultGitSync()
+            let pending = try git.pending(vault)
+            try pending.requireAllowed(deletions: allowsDeletions)
+            // Only the app can ask for the confirmation.
+            guard !pending.deletions.needsConfirmation else { throw error }
+            count = try git.push(pending, of: vault, isConfirmed: false)
+        }
     }
     print("\(vault.name)：" + (count == 0 ? "已与远端同步" : "已推送 \(count) 个提交"))
 }
@@ -771,7 +783,9 @@ func configure(_ options: inout Options) throws {
     }
     if duration != nil { print("默认预选时长：\(saved.grantDurationTitle)，对之后的批准生效，已有授权不变\(limitNote(saved))") }
     if limit != nil { print("最长授权上限：\(saved.grantLimit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧") }
-    if scope != nil { print("默认预选范围：\(saved.preselectedScope.title)，资产类密钥仍预选仅本次") }
+    if scope != nil {
+        print("默认预选范围：\(saved.preselectedScope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用")
+    }
 }
 
 func showStatus() throws {

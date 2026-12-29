@@ -397,7 +397,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let store = KeyStore(directory: directory)
         for scope in KeyOtterConfig.selectableScopes {
             let output = try cli("config", "--default-scope", scope.rawValue)
-            XCTAssertEqual(output.stdout, "默认预选范围：\(scope.title)，资产类密钥仍预选仅本次\n", output.stderr)
+            XCTAssertEqual(output.stdout, "默认预选范围：\(scope.title)。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用\n", output.stderr)
             XCTAssertEqual(try store.loadConfig().defaultScope, scope)
             XCTAssertEqual(try store.loadConfig().preselectedScope, scope)
         }
@@ -461,7 +461,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(combined.stdout, """
         密钥库 default：\(vaults) · 主密钥 default
         默认预选时长：30 分钟，对之后的批准生效，已有授权不变
-        默认预选范围：仅本次，资产类密钥仍预选仅本次
+        默认预选范围：仅本次。普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次，资产类密钥始终预选仅本次且不可选整个应用
 
         """, combined.stderr)
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int

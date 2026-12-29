@@ -234,9 +234,10 @@ public struct SopsAdapter: Sendable {
     }
 
     /// Deletes a variable with the comments that describe it, and the file along with its last one: an empty vault would only be in the way of a new one.
-    func remove(_ vault: VaultFile, key: String, secret: SecretBuffer, broker: SopsKeyBroker) throws {
+    /// - Parameter proceed: the last chance to stop, right before the vault changes.
+    func remove(_ vault: VaultFile, key: String, secret: SecretBuffer, broker: SopsKeyBroker, proceed: () throws -> Void = {}) throws {
         let data = try SopsKeyParser.removingMeta(of: key, from: vault.data, format: vault.format)
-        try edit(vault, data, "unset", [], key: key, input: SecretBuffer(text: ""), secret: secret, broker: broker) {
+        try edit(vault, data, "unset", [], key: key, input: SecretBuffer(text: ""), secret: secret, broker: broker, proceed: proceed) {
             let left = try SopsKeyParser.contents(of: $0, format: vault.format).entries.map(\.name)
             guard left == vault.keys.filter({ $0 != key }) else { throw KeyOtterError("sops 没有正确删除「\(key)」，已放弃写入") }
             return !left.isEmpty
@@ -244,8 +245,9 @@ public struct SopsAdapter: Sendable {
     }
 
     /// Deletes a whole vault, provided that it still is what was read.
-    static func delete(_ vault: VaultFile) throws {
+    static func delete(_ vault: VaultFile, proceed: () throws -> Void) throws {
         try requireUnchanged(vault)
+        try proceed()
         guard unlink(vault.path) == 0 else { throw KeyOtterError.posix("删除保险库") }
     }
 
@@ -257,7 +259,7 @@ public struct SopsAdapter: Sendable {
     /// returns false.
     private func edit(
         _ vault: VaultFile, _ data: Data, _ command: String, _ options: [String], key: String, input: SecretBuffer, secret: SecretBuffer,
-        broker: SopsKeyBroker, check: (Data) throws -> Bool
+        broker: SopsKeyBroker, proceed: () throws -> Void = {}, check: (Data) throws -> Bool
     ) throws {
         let copy = AtomicFile.temporarySibling(of: vault.path)
         try AtomicFile.write(data, to: copy, mode: 0o600, replacing: false)
@@ -271,9 +273,10 @@ public struct SopsAdapter: Sendable {
             throw KeyOtterError("sops 没有生成结果文件")
         }
         let isKept = try check(updated.data)
-        guard isKept else { return try Self.delete(vault) }
+        guard isKept else { return try Self.delete(vault, proceed: proceed) }
         try Self.requireUnchanged(vault)
         try updated.setMode(vault.mode)
+        try proceed()
         try AtomicFile.move(copy, to: vault.path, replacing: true)
     }
 

@@ -58,6 +58,82 @@ final class ManualPushTests: RemovalTestCase {
         XCTAssertEqual(try settings(), before)
     }
 
+    /// `--reason $EMPTY --no-push`, as a script may put it together, must not turn into a push.
+    func testAForgottenValueDoesNotSwallowTheSwitch() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        for key in ["ONE", "TWO"] { try set("a.yaml", key, "--risk", "config") }
+        try waitForPush()
+        let (saved, count) = (try settings(), try subjects().count)
+        let vault = ["-v", "work", "--file", "a.yaml"]
+        for (option, arguments) in [
+            ("--reason", ["set"] + vault + ["--name", "x", "--reason", "--no-push", "ONE"]),
+            ("--scope", ["set"] + vault + ["--name", "x", "--scope", "--no-push", "ONE"]),
+            ("--risk", ["set"] + vault + ["--name", "x", "--risk", "--no-push", "ONE"]),
+            ("--name", ["set"] + vault + ["--name", "--no-push", "ONE"]),
+            ("--file", ["set", "-v", "work", "--file", "--no-push", "--name", "x", "ONE"]),
+            ("-v", ["set", "-v", "--no-push", "--file", "a.yaml", "--name", "x", "ONE"]),
+            ("-p", ["set", "-v", "work", "-p", "--no-push", "-e", "dev", "--name", "x", "ONE"]),
+            ("-e", ["set", "-v", "work", "-p", "web", "-e", "--no-push", "--name", "x", "ONE"]),
+            ("--reason", ["risk"] + vault + ["ONE", "asset", "--reason", "--no-push"]),
+            ("--reason", ["rm"] + vault + ["ONE", "--reason", "--no-push"]),
+            ("--reason", ["rm"] + vault + ["--reason", "--no-push", "ONE", "--all"]),
+            ("--reason", ["rm"] + vault + ["--reason", "--all", "ONE"]),
+            ("--desc", ["meta"] + vault + ["ONE", "--desc", "--no-push"]),
+            ("--name", ["meta"] + vault + ["ONE", "--name", "--clear-desc", "x"]),
+            ("--reason", ["sync", "-v", "work", "--reason", "--allow-delete", "x"]),
+            ("-v", ["sync", "-v", "--all"]),
+            ("--reason", ["run"] + vault + ["--reason", "--pristine", "--", "/usr/bin/true"])
+        ] {
+            let output = try start(Self.cliPath, arguments, input: "v", environment: environment)()
+            XCTAssertEqual(output.status, 2, "\(arguments)")
+            XCTAssertTrue(output.stderr.hasPrefix("keyotter: \(option) 缺少取值\n"), "\(arguments) \(output.stderr.prefix(100))")
+        }
+        XCTAssertEqual(try settings(), saved)
+        XCTAssertEqual(try subjects().count, count)
+    }
+
+    /// Unlike the pushes that follow a write, which go on without the log.
+    func testNothingIsSyncedWithoutTheLog() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        let syncs = { [store] () throws -> [AuditEvent] in try store.auditLog.entries(limit: 100).events.filter { $0.action == .sync } }
+        for isRunning in [false, true] {
+            if isRunning { try startService() }
+            try set("a.yaml", "ONE", "--no-push")
+            if isRunning {
+                // A commit to make up for, which must not happen either.
+                try write("", to: work + "/.git/MERGE_HEAD")
+                try keyotter("meta", "-v", "work", "--file", "a.yaml", "ONE", "--desc", "d")
+                XCTAssertEqual(unlink(work + "/.git/MERGE_HEAD"), 0)
+            }
+            let (pushed, committed, logged) = (try subjects(bare).count, try subjects().count, try syncs().count)
+            XCTAssertEqual(chmod(store.auditLog.path, 0o644), 0)
+            let refused = try keyotter("sync", "-v", "work", expecting: 1)
+            XCTAssertTrue(refused.stderr.contains("无法写入调用日志，已拒绝同步"), refused.stderr)
+            if isRunning { XCTAssertThrowsError(try service.pushToConfirm(vaultName: "work")) }
+            XCTAssertEqual(try subjects(bare).count, pushed)
+            XCTAssertEqual(try subjects().count, committed)
+            XCTAssertEqual(chmod(store.auditLog.path, 0o600), 0)
+            try keyotter("sync", "-v", "work")
+            XCTAssertEqual(try subjects(bare), try subjects())
+            XCTAssertEqual(try syncs().dropFirst(logged).map(\.source), [isRunning ? .agent : .cli])
+            XCTAssertEqual(try syncs().last?.vault, "work")
+        }
+
+        // Broken while the user is asked, by the CLI and in the menu.
+        try keyotter("rm", "-v", "work", "--file", "a.yaml", "--all")
+        let count = try subjects(bare).count
+        let pending = try XCTUnwrap(service.pushToConfirm(vaultName: "work"))
+        whileAsked { [store] in chmod(store.auditLog.path, 0o644) }
+        XCTAssertTrue(try keyotter("sync", "-v", "work", "--allow-delete", expecting: 1).stderr.contains("已拒绝同步"))
+        XCTAssertThrowsError(try service.push(pending))
+        XCTAssertEqual(try subjects(bare).count, count)
+        try git("push", "--quiet", "origin", "main")
+        try set("b.yaml", "ONE")
+        try waitForPush()
+    }
+
     /// An app from before 1.2.0 ignores fields it does not know. It must not push all the same, so it must not understand the request.
     func testAnEarlierAppRefusesInsteadOfPushing() throws {
         enum EarlierRequest: Codable {
@@ -262,14 +338,39 @@ final class PushGuardTests: RemovalTestCase {
         let pending = try XCTUnwrap(service.pushToConfirm(vaultName: "work"))
         let count = try subjects(bare).count
         XCTAssertEqual(unlink(work + "/a.yaml"), 0)
-        service.push(pending)
+        XCTAssertThrowsError(try service.push(pending))
         XCTAssertEqual(try subjects(bare).count, count)
         try git("restore", "a.yaml")
         try git("rm", "--quiet", "a.yaml")
         try commitByHand("more")
-        service.push(pending)
+        try service.push(pending)
         XCTAssertEqual(try git("rev-parse", "main", in: bare), try git("rev-parse", "HEAD~1"), "without the later commit")
         XCTAssertEqual(sync.state, .held)
+    }
+
+    /// Not having pushed must not pass for having pushed.
+    func testATargetThatGoesWhileTheUserIsAskedIsAnError() throws {
+        try setUpVaults()
+        try keyotter("rm", "-v", "work", "--file", "b.yaml", "--all")
+        let (count, pending) = (try subjects(bare).count, try XCTUnwrap(service.pushToConfirm(vaultName: "work")))
+        let git = { [self] (arguments: [String]) in _ = try? start("/usr/bin/git", ["-C", work] + arguments, environment: environment)() }
+        for (change, undo) in [
+            (["remote", "rename", "origin", "gone"], ["remote", "rename", "gone", "origin"]),
+            (["config", "branch.main.remote", "."], ["config", "--unset", "branch.main.remote"])
+        ] {
+            whileAsked { git(change) }
+            let output = try keyotter("sync", "-v", "work", "--allow-delete", expecting: 1)
+            XCTAssertEqual(output.stdout, "")
+            XCTAssertTrue(output.stderr.contains("没有推送"), output.stderr)
+            XCTAssertThrowsError(try service.push(pending), "the menu says so as well")
+            XCTAssertEqual(try store.auditLog.entries(limit: 1).events.map(\.result), [.error])
+            XCTAssertEqual(try subjects(bare).count, count)
+            git(undo)
+        }
+        // Pushed by hand meanwhile: nothing is left to do, and that is fine.
+        whileAsked { git(["push", "--quiet", "origin", "main"]) }
+        XCTAssertEqual(try keyotter("sync", "-v", "work", "--allow-delete").stdout, "work：已与远端同步\n")
+        XCTAssertEqual(try subjects(bare), try subjects())
     }
 
     /// With nothing known of the remote branch, every deletion on the way counts.

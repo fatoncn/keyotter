@@ -359,19 +359,30 @@ public final class AgentService: @unchecked Sendable {
     /// Commits and pushes what failed before. Returns at once. What deletes something stays until `push(_:)`.
     public func retrySync(vaultName: String) { gitSync.retry(vaultName, config) }
 
+    /// Puts on record that the person at the app wants a vault directory pushed. Without that, nothing happens.
+    private func requireSyncRecord(_ vaultName: String) throws -> AuditRecord {
+        let record = appRecord(.sync)
+        record.event.vault = vaultName
+        try record.require()
+        return record
+    }
+
     /// What to show the person at the app before pushing a vault directory. Nil when nothing needs to be confirmed. Runs git.
-    public func pushToConfirm(vaultName: String) -> PendingPush? {
+    /// Throws when the log cannot be written, before earlier writes are committed.
+    public func pushToConfirm(vaultName: String) throws -> PendingPush? {
+        _ = try requireSyncRecord(vaultName)
         guard let vault = try? config.vault(named: vaultName), let pending = try? gitSync.pending(vault) else { return nil }
         return pending.push != nil && pending.deletions.needsConfirmation ? pending : nil
     }
 
-    /// Pushes what the person at the app has confirmed. How it went is in `status`.
-    public func push(_ confirmed: PendingPush) {
-        guard let vault = try? config.vault(named: confirmed.vaultName) else { return }
-        let record = appRecord(.sync)
-        record.event.vault = vault.name
-        record.save()
-        do { try gitSync.push(confirmed, of: vault, isConfirmed: true) } catch { record.fail(error) }
+    /// Pushes what the person at the app has confirmed.
+    public func push(_ confirmed: PendingPush) throws {
+        let vault = try config.vault(named: confirmed.vaultName)
+        let record = try requireSyncRecord(vault.name)
+        do { _ = try gitSync.push(confirmed, of: vault, isConfirmed: true) } catch {
+            record.fail(error)
+            throw error
+        }
     }
 
     /// Goes along with one write: whether it may push, and what came of that.
@@ -747,14 +758,26 @@ public final class AgentService: @unchecked Sendable {
     ) throws {
         (record.event.vault, record.event.keys) = (file, [key].compactMap { $0 })
         let config = try store.loadConfig()
-        let known = try Vault(path: file, config: config, isNew: true)
+        var known = try Vault(path: file, config: config, isNew: true)
+        // A link from elsewhere says nothing about the settings that the file it leads to has in its own vault directory.
+        if !known.levels.isConfigurable, config.vault(containing: known.path) != nil { known = try Vault(path: known.path, config: config) }
         let (path, levels) = (known.path, known.levels)
         record.event.vault = config.label(ofVault: path)
         let keys = try known.keysToRemove(key)
         (record.event.keys, record.event.risk) = (keys, keys.map(levels.level).max())
         let chain = try callerChain(peer)
+        let requireCaller = { if Self.isDisconnected(fd) { throw Self.abandonedError } }
         guard let vault = known.file, known.isEncrypted(key) else {
-            try levels.removeConfig(key, log: record.requireConfigAccess)
+            let checkGit = { [gitSync] in try gitSync.requireNotMissing(path, config) }
+            try checkGit()
+            if known.takesApproval(toRemove: key) {
+                try removeAssetSettings(of: known, keys, chain, config, hints: hints, fd: fd, record, check: checkGit)
+            } else {
+                try levels.removeConfig(key, check: checkGit) {
+                    try record.requireConfigAccess(requireCaller)
+                    try requireCaller()
+                }
+            }
             return push.record(VaultChange(.rm, vault: path, key: key, touchesFile: false, touchesSettings: true), config, gitSync)
         }
         let (masterKey, binding) = try store.key(toOpen: vault, config: config)
@@ -774,22 +797,60 @@ public final class AgentService: @unchecked Sendable {
         defer { if let change { push.record(change, config, gitSync) } }
         _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, fd: fd, record) { secret in
             try writeLock.withLock {
-                let (current, levels) = try reload(path, config, masterKey)
+                let (current, currentLevels) = try reload(path, config, masterKey)
                 // Exactly what was shown: a whole file must not have changed, and a variable must not have become the last one.
-                let isAsShown = key.map { current.keys.contains($0) && (current.keys == [$0]) == removesFile }
-                    ?? (current.data == vault.data && Set(levels.configs.keys) == Set(known.configs.keys))
-                guard isAsShown else { throw KeyOtterError("保险库在等待确认期间被修改，没有删除，请重试") }
-                let touchesSettings = levels.hasSettings(of: key)
-                // Not everything below needs the key, but a lock stops all of it. The same goes for a caller that has left.
-                try secret.withBytes { _ in }
-                if Self.isDisconnected(fd) { throw Self.abandonedError }
-                try levels.remove(key, log: record.require) {
-                    guard let key else { return try SopsAdapter.delete(current) }
-                    try sops.remove(current, key: key, secret: secret, broker: broker)
+                // `levels`, which were shown as well, are compared once the settings are locked.
+                let isAsShown = key.map { current.keys.contains($0) && (current.keys == [$0]) == removesFile } ?? (current.data == vault.data)
+                guard isAsShown else { throw FileRisk.outdated }
+                let touchesSettings = currentLevels.hasSettings(of: key)
+                // Not everything below needs the key, but a lock stops all of it. The same goes for a caller that has left,
+                // which may happen while this waits for the settings, for the log or for sops.
+                let proceed = {
+                    try secret.withBytes { _ in }
+                    try requireCaller()
+                }
+                try levels.remove(key, keys: keys) {
+                    try record.require(proceed)
+                    try proceed()
+                } delete: {
+                    guard let key else { return try SopsAdapter.delete(current, proceed: proceed) }
+                    try sops.remove(current, key: key, secret: secret, broker: broker, proceed: proceed)
                 }
                 change = VaultChange(.rm, vault: path, key: key, touchesFile: true, touchesSettings: touchesSettings)
             }
             dropOutdatedGrants(for: path, config: config)
+            return [:]
+        }
+    }
+
+    /// Forgets the settings of an encrypted file that is gone. Should it come back, from a backup or another branch, its
+    /// `asset` variables would be `standard`, so this takes the same approval as lowering them.
+    private func removeAssetSettings(
+        of vault: Vault, _ keys: [String], _ chain: [ProcessNode], _ config: KeyOtterConfig, hints: RequestHints, fd: Int32, _ record: AuditRecord,
+        check: () throws -> Void
+    ) throws {
+        guard let binding = config.vault(containing: vault.path) else { throw KeyOtterError("找不到保险库：\(DisplayText.plain(vault.path))") }
+        let masterKey = try store.key(named: binding.key)
+        record.event.risk = .asset
+        let marked = VaultDeletions.list(vault.levels.assetSettings.map { $0 ?? "整个文件" })
+        let meta = keys.map { ($0, vault.meta(of: $0)) }.filter { !$0.1.isEmpty }
+        let request = ApprovalRequest(
+            operation: .remove, vaults: [VaultSummary(path: vault.path, keys: keys, vaultName: binding.name, meta: Dictionary(uniqueKeysWithValues: meta))],
+            tier: EnvironmentTier(vaultPath: vault.path), risk: .asset, removesFile: true,
+            facts: ["\(DisplayText.plain(config.label(ofVault: vault.path))) 的全部设置，加密文件已不在磁盘上", "一并清除资产类标记：\(marked)。文件以后恢复时，这些标记不会回来"],
+            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient
+        )
+        _ = try withApproval(request, of: [], sealed: masterKey.sealed, fd: fd, record) { secret in
+            let proceed = {
+                try secret.withBytes { _ in }
+                if Self.isDisconnected(fd) { throw Self.abandonedError }
+            }
+            try writeLock.withLock {
+                try vault.levels.removeConfig(nil, isApproved: true, check: check) {
+                    try record.require(proceed)
+                    try proceed()
+                }
+            }
             return [:]
         }
     }
@@ -800,6 +861,8 @@ public final class AgentService: @unchecked Sendable {
         record.event.vault = name
         let config = try store.loadConfig()
         let vault = try config.vault(named: name)
+        // Before anything happens: `pending` commits what failed to be committed earlier.
+        try record.require()
         let pending = try gitSync.pending(vault)
         try pending.requireAllowed(deletions: allowsDeletions)
         let isConfirmed = pending.push != nil && pending.deletions.needsConfirmation
@@ -811,11 +874,9 @@ public final class AgentService: @unchecked Sendable {
             )
             // The key itself has no part in this, so it is gone before the network comes in.
             _ = try withApproval(request, of: [], sealed: masterKey.sealed, fd: fd, record) { _ in [:] }
-            if Self.isDisconnected(fd) { throw Self.abandonedError }
+            try record.require { if Self.isDisconnected(fd) { throw Self.abandonedError } }
         }
-        record.save()
-        try gitSync.push(pending, of: vault, isConfirmed: isConfirmed)
-        return pending.count
+        return try gitSync.push(pending, of: vault, isConfirmed: isConfirmed)
     }
 
     private func callerChain(_ peer: Peer) throws -> [ProcessNode] {
