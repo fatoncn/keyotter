@@ -371,7 +371,7 @@ final class UpdateReminderTests: XCTestCase {
 
     private func approvalRequest() -> ApprovalRequest {
         ApprovalRequest(
-            operation: .read, vaults: [.init(path: "/v", keys: ["A"])], tier: .general, command: ["/x"], chain: [processNode(9, 8, "/x")]
+            operation: .read, vaults: [.init(path: "/v", keys: ["A"])], tier: .general, command: ["/x"], chain: [processNode(9, 8, "/x")], keyName: "default"
         )
     }
 

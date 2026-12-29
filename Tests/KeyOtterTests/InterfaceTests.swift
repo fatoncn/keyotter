@@ -22,7 +22,7 @@ final class InterfaceTests: XCTestCase {
                 processNode(812, 1, "/Applications/Orca.app/Contents/MacOS/Orca", ["Orca"], cwd: "/"),
                 processNode(1, 0, "/sbin/launchd", ["/sbin/launchd"])
             ],
-            hints: RequestHints(scope: scope, reason: reason), bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")], home: "/Users/demo"
+            hints: RequestHints(scope: scope, reason: reason), bindings: [VaultBinding("default", "/Users/demo/vaults")], keyName: "default", home: "/Users/demo"
         )
     }
 
@@ -96,7 +96,7 @@ final class InterfaceTests: XCTestCase {
         let request = ApprovalRequest(
             operation: .read, vaults: vaults, tier: .prod, command: ["/usr/bin/\(long)"] + Array(repeating: long, count: 50),
             chain: [processNode(9, 8, "/x/keyotter", cwd: "/Users/demo/\(long)"), processNode(8, 7, "/x/\(long)")],
-            hints: RequestHints(reason: long), home: "/Users/demo"
+            hints: RequestHints(reason: long), keyName: "default", home: "/Users/demo"
         )
         let size = self.size(ApprovalView(request: request, showsDetails: false) { _ in })
         XCTAssertEqual(size.width, 520)
@@ -156,7 +156,7 @@ final class MenuTests: XCTestCase {
 
     private let demoConfig = {
         var config = KeyOtterConfig()
-        config.defaultVaultDir = "/Users/demo/vaults"
+        try! config.bind(VaultBinding("default", "/Users/demo/vaults"))
         return config
     }()
     private let setup = ["新建密钥库…", "接入已有密钥库…"]
@@ -282,7 +282,7 @@ final class MenuTests: XCTestCase {
         fill()
         XCTAssertEqual(titles(try vaults()), ["未绑定主密钥 default（复制公钥）"] + setup)
         XCTAssertEqual(try item("未绑定", in: vaults()).representedObject as? String, "age1demo")
-        XCTAssertTrue(try XCTUnwrap(item("未绑定", in: vaults()).toolTip).contains("keyotter config --vault-dir <目录>"))
+        XCTAssertTrue(try XCTUnwrap(item("未绑定", in: vaults()).toolTip).contains("keyotter config --bind-vault default --vault-dir <目录>"))
         assertIsTidy(menu)
     }
 
@@ -393,7 +393,8 @@ final class MenuTests: XCTestCase {
         let directory = String(cString: try XCTUnwrap(mkdtemp(&template)))
         defer { try? FileManager.default.removeItem(atPath: directory) }
         let store = KeyStore(directory: directory)
-        try store.updateConfig { $0.defaultVaultDir = directory }
+        for name in ["/own", "/work"] { try FileManager.default.createDirectory(atPath: directory + name, withIntermediateDirectories: false) }
+        try store.bind("default", directory + "/own")
         let service = AgentService(store: store, sealer: InMemoryKeySealer(), sops: SopsAdapter(), trust: { _ in false })
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
@@ -417,7 +418,7 @@ final class MenuTests: XCTestCase {
         try perform(item("整个应用", in: submenu("默认预选范围", in: preferences())))
         XCTAssertEqual(try store.loadConfig().preselectedScope, .host)
         XCTAssertEqual(checked(try submenu("默认预选范围", in: preferences())), ["整个应用"])
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, directory, "other preferences stay")
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("default", directory + "/own")], "other preferences stay")
         try perform(item("启用全局快捷键", in: preferences()))
         XCTAssertFalse(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertEqual(hotKey.state, .off)
@@ -425,11 +426,7 @@ final class MenuTests: XCTestCase {
         XCTAssertTrue(try store.loadConfig().usesQuickFillHotKey)
         XCTAssertNotEqual(hotKey.state, .off, "takes effect without a restart")
         // Neither the directory nor the binding of any vault changes, so nothing can conflict.
-        for name in ["/own", "/work"] { try FileManager.default.createDirectory(atPath: directory + name, withIntermediateDirectories: false) }
-        try store.updateConfig {
-            $0.defaultVaultDir = directory + "/own"
-            try $0.bind(VaultBinding(name: "work", path: directory + "/work", key: "work"))
-        }
+        try store.bind("work", directory + "/work")
         let before = try store.loadConfig()
         fill(config: service.config, delegate: delegate)
         try perform(item("work：", in: submenu("默认密钥库：default", in: vaults())))

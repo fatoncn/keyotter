@@ -4,6 +4,49 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-29
+
+**清理旧格式。** 主密钥统一存放在 `keys/<名称>.json`，密钥库统一记录在 `config.json` 的 `vaults` 里，不再特殊对待名为 `default` 的主密钥和密钥库。
+
+- 数据目录（`~/Library/Application Support/KeyOtter`）里**没有** `keystore.json`：直接升级，不用处理。
+- **有** `keystore.json`：这一版不会自动迁移，**请在升级前**完成下面两步，否则启动后会找不到这把主密钥。
+- 从 v0.10.0 或更早版本升级：请先装 [v1.0.0](#100---2026-12-29) 并启动一次，再装这一版。这一版不再接管 NanoKey 的数据目录。
+
+先退出 KeyOtter，并确认恢复码已离线备份，然后：
+
+1. 移动主密钥文件，内容不用改：
+
+   ```sh
+   cd ~/Library/Application\ Support/KeyOtter
+   mkdir -p -m 700 keys
+   mv -n keystore.json keys/default.json
+   ```
+
+2. 编辑同一目录的 `config.json`：删掉 `defaultVaultDir`，把它的值作为 `path` 写进 `vaults` 数组的最前面，已有的其他条目保留。没有 `defaultVaultDir` 时跳过这一步。
+
+   ```json
+   "vaults": [
+     { "name": "default", "path": "<原 defaultVaultDir 的值>", "key": "default" }
+   ]
+   ```
+
+再安装并启动新版，用 `keyotter status` 核对主密钥和密钥库。两步都要在新版保存任何设置之前完成：新版保存 `config.json` 时不会保留 `defaultVaultDir`。如果已经保存过，密钥库文件和主密钥都不受影响，移动主密钥文件后执行 `keyotter config --bind-vault default --vault-dir <目录>` 即可。
+
+### 变更
+
+- 没有选定默认密钥库时，使用最先绑定的那个。
+- 有多把主密钥时，`keyotter recipient` 必须用 `-v <密钥库>` 或 `--key <主密钥>` 指定，不再默认输出 `default` 的公钥。
+- 只有一把主密钥、最多一个密钥库时，在密钥库以外新建文件不需要 `--key`，不论这把主密钥叫什么。
+- 有多个密钥库时，审批弹窗和快速填密在每个保险库名前都加上密钥库名称，包括 `default`；只有一个时都不加。
+- 快速填密的「最近使用」改为记录完整路径。旧记录里的相对路径会被忽略，重新使用一次即可恢复。
+- 重新截取三张审批弹窗配图，并修正中英文 README 中过时的说明。
+
+### 移除
+
+- `keyotter config --clear-vault-dir`，以及单独使用的 `keyotter config --vault-dir <目录>`。请改用 `--bind-vault <名称> --vault-dir <目录>` 和 `--unbind-vault <名称>`。
+- `keyotter init` 和 `keyotter import` 里 `--key` 作为 `-v` 的旧写法。
+- v1.0.0 的更名过渡代码：数据目录自动改名，以及安装包对旧版 App 和 `nanokey` 软链接的处理。对旧设置文件 `.nanokey.json` 的检查保留，避免资产类变量被降为普通。
+
 ## [1.0.0] - 2026-12-29
 
 **NanoKey 更名为 KeyOtter。** 主密钥、恢复码、已加密的保险库和偏好设置都原样可用，不需要重新封存或重新加密。旧版不能在应用内直接更新到这一版，请按下面的步骤手动安装一次，之后恢复一键更新：

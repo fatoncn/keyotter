@@ -13,13 +13,16 @@ public struct VaultKeyEntry: Equatable, Hashable, Sendable {
     /// What people call it, and what it is for.
     public let displayName: String?
     public let description: String?
+    /// Found through a link to `fullPath`, and not there itself.
+    public let isLink: Bool
 
     public init(
         vaultRelativePath: String, fullPath: String, keyName: String, tier: EnvironmentTier, risk: RiskLevel = .standard,
-        vaultName: String = KeyStore.defaultName, displayName: String? = nil, description: String? = nil
+        vaultName: String, displayName: String? = nil, description: String? = nil, isLink: Bool = false
     ) {
         self.displayName = displayName
         self.description = description
+        self.isLink = isLink
         self.vaultName = vaultName
         self.vaultRelativePath = vaultRelativePath
         self.fullPath = fullPath
@@ -32,8 +35,7 @@ public struct VaultKeyEntry: Equatable, Hashable, Sendable {
 /// A variable that was filled in before. Never holds its value.
 public struct RecentKeyRecord: Codable, Equatable, Sendable {
     public static let maximumCount = 5
-    /// Relative to the default vault directory, or canonical when the vault lies elsewhere, so that equal
-    /// paths in two vault directories stay apart.
+    /// Canonical, so that equal paths in two vault directories stay apart.
     public let vaultPath: String
     public let key: String
     public let usedAt: Date
@@ -41,22 +43,18 @@ public struct RecentKeyRecord: Codable, Equatable, Sendable {
 
 /// Every variable name in the bound vault directories. Building it needs neither the master key nor Touch ID.
 public struct VaultIndex: Sendable {
-    /// The default directory in canonical form; nil when none is set.
-    public let directory: String?
     /// The names of all bound directories.
     public let vaultNames: [String]
     public let entries: [VaultKeyEntry]
     private let searchable: [(key: String, name: String, path: String, description: String)]
 
     /// Whether an entry has to say which directory it is from.
-    public var showsVaultNames: Bool { vaultNames.contains { $0 != KeyStore.defaultName } }
+    public var showsVaultNames: Bool { vaultNames.count > 1 }
 
-    public init(directory: String?, entries: [VaultKeyEntry], vaultNames: [String]? = nil) {
-        self.directory = directory
+    public init(entries: [VaultKeyEntry], vaultNames: [String]) {
         self.entries = entries
-        let vaultNames = vaultNames ?? (directory == nil ? [] : [KeyStore.defaultName])
         self.vaultNames = vaultNames
-        let showsVaultNames = vaultNames.contains { $0 != KeyStore.defaultName }
+        let showsVaultNames = vaultNames.count > 1
         searchable = entries.map {
             (
                 Self.folded($0.keyName), Self.folded($0.displayName ?? ""),
@@ -86,7 +84,8 @@ public struct VaultIndex: Sendable {
                     let meta = risk.meta(of: $0, in: vault)
                     return VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),
-                        vaultName: binding.name, displayName: meta.name, description: meta.description
+                        vaultName: binding.name, displayName: meta.name, description: meta.description,
+                        isLink: vault.path != directory + "/" + relative
                     )
                 }
             }
@@ -101,21 +100,16 @@ public struct VaultIndex: Sendable {
                 }
             }
         }
-        let directory = config.defaultVaultDir.map { canonicalPath($0) ?? $0 }
-        return VaultIndex(directory: directory, entries: entries, vaultNames: bindings.map(\.name))
+        return VaultIndex(entries: entries, vaultNames: bindings.map(\.name))
     }
 
     /// The recorded variables that still exist, in the order of the records.
     public func recent(_ records: [RecentKeyRecord]) -> [VaultKeyEntry] {
         var result: [VaultKeyEntry] = []
         for record in records {
-            let path = record.vaultPath.hasPrefix("/") ? record.vaultPath : (directory ?? "") + "/" + record.vaultPath
-            // Links inside the directory give one vault several names, so the recorded one goes first.
-            guard let entry = entries.first(where: {
-                          $0.vaultName == KeyStore.defaultName && $0.vaultRelativePath == record.vaultPath && $0.keyName == record.key
-                      })
-                      ?? entries.first(where: { $0.fullPath == path && $0.keyName == record.key }),
-                  !result.contains(entry) else { continue }
+            // Links inside the directory give one vault several names, so its own goes first.
+            let matching = entries.filter { $0.fullPath == record.vaultPath && $0.keyName == record.key }
+            guard let entry = matching.first(where: { !$0.isLink }) ?? matching.first, !result.contains(entry) else { continue }
             result.append(entry)
         }
         return Array(result.prefix(RecentKeyRecord.maximumCount))

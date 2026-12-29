@@ -89,12 +89,10 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
     public static let selectableScopes = GrantScope.allCases
     public static let standardScope = GrantScope.project
 
-    /// The vault directory named "default", which belongs to the master key named "default".
-    public var defaultVaultDir: String? { didSet { forgetMissingDefaultVault() } }
-    /// Further vault directories. Use `allVaults` to read them together with the default one.
+    /// Every vault directory. Use `allVaults` to read them.
     public private(set) var vaults: [VaultBinding]?
-    /// The name of the vault directory to read from and run with when nothing else says which. Any of them, not only the
-    /// one named "default". Use `effectiveDefaultVault` to read it.
+    /// The name of the vault directory to read from and run with when nothing else says which.
+    /// Use `effectiveDefaultVault` to read it.
     public var defaultVault: String?
     /// The duration preselected in the approval window. Use `grantDuration` to read it.
     public var grantDurationSeconds: Int?
@@ -109,7 +107,6 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
     /// the whole file unreadable.
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        defaultVaultDir = try values.decodeIfPresent(String.self, forKey: .defaultVaultDir)
         // Unlike a preference, a lost binding could send a secret to the wrong key, so damage is an error.
         vaults = try values.decodeIfPresent([VaultBinding].self, forKey: .vaults)
         defaultVault = try? values.decode(String.self, forKey: .defaultVault)
@@ -127,16 +124,11 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
 
     // MARK: Vault directories
 
-    public var allVaults: [VaultBinding] {
-        let standard = defaultVaultDir.map { VaultBinding(name: KeyStore.defaultName, path: $0, key: KeyStore.defaultName) }
-        return [standard].compactMap { $0 } + (vaults ?? [])
-    }
+    /// In the order in which they were bound.
+    public var allVaults: [VaultBinding] { vaults ?? [] }
 
-    /// The chosen one, or else the one named "default", or else the first. Nil only when there is none at all.
-    public var effectiveDefaultVault: VaultBinding? {
-        let all = allVaults
-        return all.first { $0.name == defaultVault } ?? all.first { $0.name == KeyStore.defaultName } ?? all.first
-    }
+    /// The chosen one, or else the first. Nil only when there is none at all.
+    public var effectiveDefaultVault: VaultBinding? { allVaults.first { $0.name == defaultVault } ?? allVaults.first }
 
     public mutating func chooseDefaultVault(_ name: String) throws {
         let names = allVaults.map(\.name)
@@ -146,15 +138,9 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
         defaultVault = name
     }
 
-    private mutating func forgetMissingDefaultVault() {
-        if !allVaults.contains(where: { $0.name == defaultVault }) { defaultVault = nil }
-    }
-
     public func vault(named name: String) throws -> VaultBinding {
         if let vault = allVaults.first(where: { $0.name == name }) { return vault }
-        throw KeyOtterError(name == KeyStore.defaultName
-            ? "还没有设置 default 密钥库目录：keyotter config --vault-dir <目录>"
-            : "没有名为「\(DisplayText.plain(name))」的密钥库，可用 keyotter status 查看已绑定的密钥库")
+        throw KeyOtterError("没有名为「\(DisplayText.plain(name))」的密钥库，可用 keyotter status 查看已绑定的密钥库")
     }
 
     /// The vault directory that holds `path`, which must be canonical.
@@ -164,12 +150,11 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
 
     /// Never changes an existing binding: its files would suddenly belong to another key.
     public mutating func bind(_ vault: VaultBinding) throws {
-        guard vault.name != KeyStore.defaultName else { throw KeyOtterError("「default」是保留的密钥库名称，请用 keyotter config --vault-dir <目录> 设置") }
-        if let existing = vaults?.first(where: { $0.name == vault.name }) {
+        if let existing = allVaults.first(where: { $0.name == vault.name }) {
             guard existing != vault else { return }
             throw KeyOtterError("密钥库「\(vault.name)」已绑定到 \(DisplayText.plain(existing.path))（主密钥 \(existing.key)），请先解除：keyotter config --unbind-vault \(vault.name)")
         }
-        vaults = (vaults ?? []) + [vault]
+        vaults = allVaults + [vault]
     }
 
     /// `<vault directory>:<relative path>` as in `keyotter list --all`, or the path itself.
@@ -181,19 +166,18 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
     }
 
     public mutating func unbind(_ name: String) throws {
-        guard name != KeyStore.defaultName else { throw KeyOtterError("default 密钥库请用 keyotter config --clear-vault-dir 清除") }
         _ = try vault(named: name)
         vaults?.removeAll { $0.name == name }
         if vaults?.isEmpty == true { vaults = nil }
-        forgetMissingDefaultVault()
+        if !allVaults.contains(where: { $0.name == defaultVault }) { defaultVault = nil }
     }
 
     func validate() throws {
-        for vault in vaults ?? [] {
+        let all = allVaults
+        for vault in all {
             try KeyStore.validate(name: vault.name)
             try KeyStore.validate(name: vault.key)
         }
-        let all = allVaults
         for (index, vault) in all.enumerated() {
             for other in all[(index + 1)...] {
                 guard vault.name != other.name else { throw KeyOtterError("密钥库名称重复：\(vault.name)") }

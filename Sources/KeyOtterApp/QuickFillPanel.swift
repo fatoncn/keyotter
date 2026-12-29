@@ -93,7 +93,7 @@ final class QuickFillController: NSObject, NSWindowDelegate {
             let content: QuickFillModel.Content
             do {
                 let index = try service.quickFillIndex()
-                let configs = VaultIndex(directory: index.directory, entries: index.entries.filter { $0.risk == .config }, vaultNames: index.vaultNames)
+                let configs = VaultIndex(entries: index.entries.filter { $0.risk == .config }, vaultNames: index.vaultNames)
                 content = !onlyConfigs || index.vaultNames.isEmpty ? .index(index, recent: service.recentKeys)
                     : configs.entries.isEmpty ? .failure("密钥库的主密钥还没有导入本机。\n请在 KeyOtter 菜单栏的「密钥库 → 接入已有密钥库…」里导入。")
                     : .index(configs, recent: service.recentKeys)

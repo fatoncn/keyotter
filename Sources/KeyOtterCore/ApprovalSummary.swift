@@ -56,12 +56,12 @@ public struct ApprovalSummary {
         Self.label(forVault: vault.path, in: request.bindings, home: request.home)
     }
 
-    /// `<default>/project/dev.yaml` becomes "project / dev", and "work · project / dev" in a directory bound as
-    /// "work"; anything elsewhere keeps its path.
+    /// `project/dev.yaml` in a vault directory becomes "project / dev", or "work · project / dev" when "work" is not the
+    /// only one; anything elsewhere keeps its path.
     public static func label(forVault path: String, in bindings: [VaultBinding], home: String = userHomeDirectory()) -> VaultLabel {
         for binding in bindings {
             guard let relative = VaultBinding.relativePath(of: path, below: binding.path) else { continue }
-            return VaultLabel(name: name(ofVault: relative, in: binding.name == KeyStore.defaultName ? nil : binding.name), isExternal: false)
+            return VaultLabel(name: name(ofVault: relative, in: bindings.count > 1 ? binding.name : nil), isExternal: false)
         }
         return VaultLabel(name: DisplayText.path(path, home: home), isExternal: true)
     }

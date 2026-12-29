@@ -4,7 +4,7 @@ import Foundation
 import LocalAuthentication
 import Security
 
-/// The on-disk form of the master key (`keystore.json`). Nothing in it is usable without the
+/// The on-disk form of a master key (`keys/<name>.json`). Nothing in it is usable without the
 /// Secure Enclave of the machine that created it.
 public struct SealedKey: Codable, Equatable, Sendable {
     public var recipient: String

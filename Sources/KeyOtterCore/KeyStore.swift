@@ -8,14 +8,11 @@ public struct MasterKey: Equatable, Sendable {
     public var recipient: String { sealed.recipient }
 }
 
-/// The KeyOtter data directory: `keystore.json`, `keys/`, `config.json`, `recent.json`, the call log and the agent socket.
+/// The KeyOtter data directory: `keys/`, `config.json`, `recent.json`, the call log and the agent socket.
 public struct KeyStore: Sendable {
-    /// The master key in `keystore.json`, and the vault directory in `defaultVaultDir`.
-    public static let defaultName = "default"
     public let directory: String
-    /// Every other master key, as `<name>.json`.
+    /// Every master key, as `<name>.json`.
     public var keysDirectory: String { directory + "/keys" }
-    public var keystorePath: String { directory + "/keystore.json" }
     public var configPath: String { directory + "/config.json" }
     public var recentKeysPath: String { directory + "/recent.json" }
     public var socketPath: String { directory + "/agent.sock" }
@@ -24,37 +21,11 @@ public struct KeyStore: Sendable {
     public init(directory: String) { self.directory = directory }
 
     /// Uses the password database rather than `$HOME`, so a caller's environment cannot redirect it.
-    /// Takes over the data of NanoKey first, and is an error while that has to wait.
     public static var standard: KeyStore {
-        get throws {
-            #if DEBUG
-            if let override = getenv("KEYOTTER_DATA_DIR") { return KeyStore(directory: String(cString: override)) }
-            #endif
-            return try migrated(in: userHomeDirectory() + "/Library/Application Support")
-        }
-    }
-
-    /// The store in `parent`. Before v1.0.0 the app was called NanoKey, and so was its data directory. That one is renamed
-    /// as a whole: no file in it is opened or written, so the sealed master keys stay valid byte for byte.
-    static func migrated(in parent: String) throws -> KeyStore {
-        let (current, legacy) = (parent + "/KeyOtter", parent + "/NanoKey")
-        let store = KeyStore(directory: current)
-        if try RiskPolicy.isPresent(current) { return store }
-        do {
-            guard try store.exists(legacy) else { return store }
-            // The new name is longer. Found out after the move, the app could not start under either name.
-            try UnixSocket.requireFitting(store.socketPath)
-            try UnixSocket.removeStale(
-                legacy + "/agent.sock", whenRunning: "检测到旧版 NanoKey 仍在运行，请先退出 NanoKey 后再启动 KeyOtter"
-            )
-            guard renameatx_np(AT_FDCWD, legacy, AT_FDCWD, current, UInt32(RENAME_EXCL)) == 0 else {
-                throw KeyOtterError.posix("迁移旧版数据目录")
-            }
-        } catch {
-            // The app and the CLI may both have started. Whoever comes second finds the work done.
-            guard try RiskPolicy.isPresent(current) else { throw error }
-        }
-        return store
+        #if DEBUG
+        if let override = getenv("KEYOTTER_DATA_DIR") { return KeyStore(directory: String(cString: override)) }
+        #endif
+        return KeyStore(directory: userHomeDirectory() + "/Library/Application Support/KeyOtter")
     }
 
     public func prepareDirectory() throws { try prepare(directory) }
@@ -121,39 +92,32 @@ public struct KeyStore: Sendable {
         }
     }
 
-    func path(ofKey name: String) -> String {
-        name == Self.defaultName ? keystorePath : keysDirectory + "/" + name + ".json"
-    }
+    func path(ofKey name: String) -> String { keysDirectory + "/\(name).json" }
 
-    public func load(_ name: String = KeyStore.defaultName) throws -> SealedKey? {
+    public func load(_ name: String) throws -> SealedKey? {
         try Self.validate(name: name)
-        guard try exists(directory) else { return nil }
-        if name != Self.defaultName, try !exists(keysDirectory) { return nil }
+        guard try exists(directory), try exists(keysDirectory) else { return nil }
         return try read(SealedKey.self, from: path(ofKey: name))
     }
 
     public func key(named name: String) throws -> MasterKey {
         if let sealed = try load(name) { return MasterKey(name: name, sealed: sealed) }
-        throw KeyOtterError(name == Self.defaultName
-            ? "没有名为「default」的主密钥，\(Self.setupHint)"
-            : "没有名为「\(name)」的主密钥，请先执行 keyotter init -v \(name) --vault-dir <目录> 或 keyotter import -v \(name) --vault-dir <目录>")
+        throw KeyOtterError("没有名为「\(name)」的主密钥，请先执行 keyotter init -v \(name) --vault-dir <目录> 或 keyotter import -v \(name) --vault-dir <目录>")
     }
 
-    private static let setupHint = "请先执行 keyotter init -v <密钥库> --vault-dir <目录>，或在 KeyOtter 菜单栏里选择「新建密钥库…」或「接入已有密钥库…」"
+    public static let noKeys = KeyOtterError("还没有主密钥，请先执行 keyotter init -v <密钥库> --vault-dir <目录>，或在 KeyOtter 菜单栏里选择「新建密钥库…」或「接入已有密钥库…」")
 
     /// How to give a directory to a master key that has none.
-    public static func bindingCommand(forKey name: String) -> String {
-        "keyotter config \(name == defaultName ? "" : "--bind-vault \(name) ")--vault-dir <目录>"
-    }
+    public static func bindingCommand(forKey name: String) -> String { "keyotter config --bind-vault \(name) --vault-dir <目录>" }
 
-    /// Every master key, the default one first. An unreadable one is an error, unless it is only about showing them.
+    /// Every master key, by name. An unreadable one is an error, unless it is only about showing them.
     public func loadKeys(skippingUnreadable: Bool = false) throws -> [MasterKey] {
-        var names = [Self.defaultName]
+        var names: [String] = []
         do {
             if try exists(directory), try exists(keysDirectory) {
-                names += try FileManager.default.contentsOfDirectory(atPath: keysDirectory).sorted().compactMap {
+                names = try FileManager.default.contentsOfDirectory(atPath: keysDirectory).sorted().compactMap {
                     let name = String($0.dropLast(5))
-                    return $0.hasSuffix(".json") && name != Self.defaultName && (try? Self.validate(name: name)) != nil ? name : nil
+                    return $0.hasSuffix(".json") && (try? Self.validate(name: name)) != nil ? name : nil
                 }
             }
         } catch where skippingUnreadable {}
@@ -182,7 +146,7 @@ public struct KeyStore: Sendable {
             } ?? "文件位于密钥库「\(binding.name)」，但不是加密给它的主密钥「\(binding.key)」的，收件人是 \(shown)：\(DisplayText.plain(vault.path))")
         }
         let keys = try loadKeys(skippingUnreadable: true)
-        guard !keys.isEmpty else { throw KeyOtterError("还没有主密钥，\(Self.setupHint)") }
+        guard !keys.isEmpty else { throw Self.noKeys }
         let matching = keys.filter { vault.recipients.contains($0.recipient) }
         guard let key = matching.first else {
             throw KeyOtterError("本机没有能打开这个保险库的主密钥，它的收件人是 \(shown)：\(DisplayText.plain(vault.path))")
@@ -194,7 +158,7 @@ public struct KeyStore: Sendable {
     }
 
     /// The key to encrypt a new vault to. A bound directory allows no other key than its own, and elsewhere the
-    /// choice has to be explicit as soon as there is one.
+    /// choice has to be explicit as soon as there is more than one key or vault directory.
     public func key(toCreate path: String, requested: String?) throws -> MasterKey {
         // The directory of a new project does not exist yet.
         let parent = Self.canonicalAncestor(of: (path as NSString).deletingLastPathComponent)
@@ -206,8 +170,8 @@ public struct KeyStore: Sendable {
         }
         if let requested { return try key(named: requested) }
         let keys = try loadKeys()
-        guard !keys.isEmpty else { throw KeyOtterError("还没有主密钥，\(Self.setupHint)") }
-        guard keys.map(\.name) == [Self.defaultName], try loadConfig().allVaults.count <= 1 else {
+        guard !keys.isEmpty else { throw Self.noKeys }
+        guard keys.count == 1, try loadConfig().allVaults.count <= 1 else {
             throw KeyOtterError("本机主密钥有 \(keys.map(\.name).joined(separator: "、"))，而目标不在任何已绑定的密钥库里：请用 --key <名称> 指定主密钥，或用 -v <密钥库> 写入对应的密钥库")
         }
         return keys[0]
@@ -343,7 +307,7 @@ public struct KeyStore: Sendable {
             throw KeyOtterError("项目名和环境名只能包含字母、数字、_ 和 -，且不能以 - 开头：\(DisplayText.plain(name))")
         }
         guard let vault else {
-            throw KeyOtterError("使用 -p/-e 前，请先新建密钥库：keyotter init -v <密钥库> --vault-dir <目录>；default 主密钥已在本机时，用 keyotter config --vault-dir <目录> 绑定目录")
+            throw KeyOtterError("使用 -p/-e 前，请先新建密钥库：keyotter init -v <密钥库> --vault-dir <目录>；主密钥已在本机时，用 keyotter config --bind-vault <密钥库> --vault-dir <目录> --key <主密钥> 绑定目录")
         }
         let candidates = try Self.vaultExtensions.map { try Self.path("\(project)/\(environment).\($0)", inside: vault) }
         if let existing = candidates.first(where: { access($0, F_OK) == 0 }) { return existing }
@@ -458,12 +422,8 @@ public struct KeyStore: Sendable {
     /// Puts a variable at the top of the list. `vaultPath` must be canonical.
     public func recordRecentKey(vaultPath: String, key: String, now: Date = Date()) throws {
         try withConfigLock {
-            var path = vaultPath
-            if let root = try loadConfig().defaultVaultDir.flatMap(canonicalPath), root != "/", DisplayText.isPath(path, inside: root) {
-                path = String(path.dropFirst(root.count + 1))
-            }
-            let others = loadRecentKeys().filter { $0.vaultPath != path || $0.key != key }
-            let records = [RecentKeyRecord(vaultPath: path, key: key, usedAt: now)] + others
+            let others = loadRecentKeys().filter { $0.vaultPath != vaultPath || $0.key != key }
+            let records = [RecentKeyRecord(vaultPath: vaultPath, key: key, usedAt: now)] + others
             try AtomicFile.write(
                 JSONEncoder().encode(Array(records.prefix(RecentKeyRecord.maximumCount))), to: recentKeysPath, mode: 0o600, replacing: true
             )
@@ -533,20 +493,11 @@ public struct KeyStore: Sendable {
 
     // MARK: New master keys
 
-    /// Seals a master key and, with `vaultDirectory`, binds that directory to it, under the same name. Either all of
-    /// it happens or nothing does. Never overwrites: losing the old key would strand every vault encrypted to it.
-    @discardableResult
-    public func create(
-        secret: SecretBuffer, sealer: KeySealer, sops: SopsAdapter, name: String = KeyStore.defaultName, vaultDirectory: String? = nil
-    ) throws -> SealedKey {
-        try add(name, secret: secret, directory: vaultDirectory, nil, sealer: sealer, sops: sops).key
-    }
-
-    /// - Parameters:
-    ///   - setup: nil for the key alone, without a look at what the directory holds.
-    ///   - secret: nil to generate one, once nothing speaks against the name and the directory.
+    /// Seals a master key and binds the directory to it, under the same name. Either all of it happens or nothing does.
+    /// Never overwrites: losing the old key would strand every vault encrypted to it.
+    /// - Parameter given: nil to generate one, once nothing speaks against the name and the directory.
     private func add(
-        _ name: String, secret given: SecretBuffer?, directory vaultDirectory: String?, _ setup: VaultSetup?, sealer: KeySealer, sops: SopsAdapter
+        _ name: String, secret given: SecretBuffer?, directory requested: String, _ setup: VaultSetup, sealer: KeySealer, sops: SopsAdapter
     ) throws -> (key: SealedKey, secret: SecretBuffer) {
         try Self.validate(name: name)
         return try withConfigLock {
@@ -565,53 +516,42 @@ public struct KeyStore: Sendable {
                 return recipient
             }
             let known = try given.map { ($0, try recipientOfNewKey($0)) }
-            let isFirstVault = config.allVaults.isEmpty && config.defaultVault == nil
+            let isFirstVault = config.allVaults.isEmpty
             // First of all, because the advice on permissions would only lead on into the wrong form.
-            if let setup, let path = vaultDirectory.flatMap({ try? Self.existingVaultDirectory($0) }) {
+            if let path = try? Self.existingVaultDirectory(requested) {
                 // Hidden, so the look at the vaults passes over it. Bound, a directory with unusable settings would get in everyone's way.
                 _ = try RiskPolicy.load(from: path)
                 if setup == .new { try requireNoVaults(in: path) }
             }
-            let directory = try vaultDirectory.map(Self.newVaultDirectory)
-            if let directory {
-                guard setup != .existing || !directory.isMissing else {
-                    throw KeyOtterError("目录不存在：\(DisplayText.plain(directory.path))。请先把密钥库克隆或复制到本机")
-                }
-                if name == Self.defaultName {
-                    if setup != nil, let bound = config.defaultVaultDir, (canonicalPath(bound) ?? bound) != directory.path {
-                        throw KeyOtterError("密钥库「default」已绑定到 \(DisplayText.plain(bound))，请选择这个目录或换一个名称")
-                    }
-                    config.defaultVaultDir = directory.path
-                } else {
-                    try config.bind(VaultBinding(name: name, path: directory.path, key: name))
-                }
-                if setup != nil, isFirstVault { try config.chooseDefaultVault(name) }
-                try config.validate()
+            let directory = try Self.newVaultDirectory(requested)
+            guard setup == .new || !directory.isMissing else {
+                throw KeyOtterError("目录不存在：\(DisplayText.plain(directory.path))。请先把密钥库克隆或复制到本机")
             }
+            try config.bind(VaultBinding(name: name, path: directory.path, key: name))
+            if isFirstVault { try config.chooseDefaultVault(name) }
+            try config.validate()
 
             let (secret, recipient) = try known ?? {
                 let secret = try sops.generateMasterKey()
                 return (secret, try recipientOfNewKey(secret))
             }()
-            if setup == .existing, let directory { try requireVaults(in: directory.path, encryptedTo: recipient) }
+            if setup == .existing { try requireVaults(in: directory.path, encryptedTo: recipient) }
 
             let sealed = try sealer.seal(secret, recipient: recipient)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if name != Self.defaultName { try prepare(keysDirectory) }
+            try prepare(keysDirectory)
             var undo: [() -> Void] = []
             do {
-                if let directory {
-                    if directory.isMissing {
-                        guard mkdir(directory.path, 0o700) == 0 else { throw KeyOtterError.posix("创建密钥库目录") }
-                        undo.append { rmdir(directory.path) }
-                    }
-                    guard chmod(directory.path, 0o700) == 0 else { throw KeyOtterError.posix("设置密钥库目录权限") }
+                if directory.isMissing {
+                    guard mkdir(directory.path, 0o700) == 0 else { throw KeyOtterError.posix("创建密钥库目录") }
+                    undo.append { rmdir(directory.path) }
                 }
+                guard chmod(directory.path, 0o700) == 0 else { throw KeyOtterError.posix("设置密钥库目录权限") }
                 try AtomicFile.write(encoder.encode(sealed), to: path(ofKey: name), mode: 0o600, replacing: false)
                 // Nobody has seen this key yet, so nothing can depend on it.
                 undo.append { unlink(path(ofKey: name)) }
-                if directory != nil { try save(config) }
+                try save(config)
             } catch {
                 undo.reversed().forEach { $0() }
                 throw error
@@ -628,7 +568,7 @@ public struct KeyStore: Sendable {
             let path = try existingVaultDirectory(expanded)
             var info = stat()
             guard stat(path, &info) == 0 else { throw KeyOtterError.posix("读取密钥库目录") }
-            // An empty one was probably made for this, e.g. in the folder dialog; `create` closes it to others.
+            // An empty one was probably made for this, e.g. in the folder dialog; `add` closes it to others.
             guard try info.st_mode & 0o077 == 0 || FileManager.default.contentsOfDirectory(atPath: path).isEmpty else {
                 throw KeyOtterError("密钥库目录的权限必须是 0700，请先执行：chmod 700 \(DisplayText.argument(path))")
             }

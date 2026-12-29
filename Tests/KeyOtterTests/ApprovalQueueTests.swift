@@ -5,7 +5,7 @@ final class ApprovalQueueTests: XCTestCase {
     private func request(_ path: String = "/v") -> ApprovalRequest {
         ApprovalRequest(
             operation: .read, vaults: [.init(path: path, keys: ["A"])], tier: .general, command: ["/x"],
-            chain: ProcessInspector.chain(from: getpid())
+            chain: ProcessInspector.chain(from: getpid()), keyName: "default"
         )
     }
 

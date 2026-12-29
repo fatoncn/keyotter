@@ -297,7 +297,7 @@ public struct FileRisk: Sendable {
 
     public func requireConfigurable(_ what: String = "危险等级") throws {
         guard isConfigurable else {
-            throw KeyOtterError("\(what)只能用于已绑定密钥库里的文件，请先绑定它所在的目录（keyotter config --vault-dir 或 --bind-vault）：\(DisplayText.plain(path))")
+            throw KeyOtterError("\(what)只能用于已绑定密钥库里的文件，请先绑定它所在的目录（keyotter config --bind-vault <密钥库> --vault-dir <目录>）：\(DisplayText.plain(path))")
         }
     }
 

@@ -116,7 +116,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
     private let demo = "# 名称：旧名\n# 用途：旧用途\n# 轮换：每季度\nONE: v\n# 用途：只有用途\nTWO: w\n"
 
     private func startService(deciding decision: ApprovalDecision = .once, sopsPath: String? = nil) throws {
-        if try store.load() == nil { try addKey("default", vaultDirectory: personal) }
+        if try store.load("default") == nil { try addKey("default", vaultDirectory: personal) }
         service = AgentService(
             store: store, sealer: sealer,
             sops: SopsAdapter(helperPath: Self.cliPath, sopsPath: sopsPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
@@ -389,7 +389,7 @@ final class KeyMetaWindowTests: XCTestCase {
     private func request(_ vaults: [VaultSummary]) -> ApprovalRequest {
         ApprovalRequest(
             operation: .read, vaults: vaults, tier: .staging, command: ["/usr/bin/true"],
-            chain: [processNode(9, 8, "/x/keyotter"), processNode(8, 1, "/x/claude", ["claude"])], home: "/Users/demo"
+            chain: [processNode(9, 8, "/x/keyotter"), processNode(8, 1, "/x/claude", ["claude"])], keyName: "default", home: "/Users/demo"
         )
     }
 
@@ -527,7 +527,7 @@ final class KeyMetaWindowTests: XCTestCase {
             VaultKeyEntry(vaultRelativePath: "web/dev.yaml", fullPath: "/v/web/dev.yaml", keyName: key, tier: .dev, displayName: name, description: description)
         }
         let entries = [entry("ALPHA", "接口令牌", "只读权限"), entry("BETA", nil, "令牌的备份"), entry("GAMMA", nil, nil)]
-        let index = VaultIndex(directory: "/v", entries: entries)
+        let index = VaultIndex(entries: entries, vaultNames: ["default"])
         XCTAssertEqual(index.search("令牌").map(\.keyName), ["ALPHA", "BETA"], "names before descriptions")
         XCTAssertEqual(index.search("只读 alpha").map(\.keyName), ["ALPHA"])
         XCTAssertEqual(index.search("web").count, 3)

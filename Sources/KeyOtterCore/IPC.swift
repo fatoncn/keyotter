@@ -74,7 +74,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public let isUnlocked: Bool
     }
     public let state: State
-    /// Every master key, the default one first.
+    /// Every master key, by name.
     public let keys: [Key]
     public let grants: [Grant]
     /// Every vault directory, in the order of `KeyOtterConfig.allVaults`.
@@ -172,7 +172,7 @@ enum UnixSocket {
     }
 
     static func listen(_ path: String) throws -> Int32 {
-        try removeStale(path, whenRunning: "KeyOtter 已在运行")
+        try removeStale(path)
         let fd = try make()
         // The 0700 directory already keeps other users out between bind and chmod.
         guard try withAddress(path, { Darwin.bind(fd, $0, $1) }) == 0, chmod(path, 0o600) == 0, Darwin.listen(fd, 32) == 0
@@ -184,7 +184,7 @@ enum UnixSocket {
     }
 
     /// Only removes a socket that nobody answers on.
-    static func removeStale(_ path: String, whenRunning message: String) throws {
+    private static func removeStale(_ path: String) throws {
         var info = stat()
         guard lstat(path, &info) == 0 else {
             guard errno == ENOENT else { throw KeyOtterError.posix("检查遗留 socket") }
@@ -194,7 +194,7 @@ enum UnixSocket {
         let (fd, error) = try attempt(path)
         if let fd {
             close(fd)
-            throw KeyOtterError(message)
+            throw KeyOtterError("KeyOtter 已在运行")
         }
         // ENOENT: another process that is starting as well has just removed it.
         guard error == ECONNREFUSED || error == ENOENT else {
@@ -203,17 +203,13 @@ enum UnixSocket {
         guard unlink(path) == 0 || errno == ENOENT else { throw KeyOtterError.posix("清理遗留 socket") }
     }
 
-    static func requireFitting(_ path: String) throws {
-        guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { throw KeyOtterError("socket 路径过长") }
-    }
-
     private static func withAddress(
         _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32
     ) throws -> Int32 {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
-        try requireFitting(path)
         let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { throw KeyOtterError("socket 路径过长") }
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
         let size = socklen_t(MemoryLayout<sockaddr_un>.size)
         return withUnsafePointer(to: &address) {

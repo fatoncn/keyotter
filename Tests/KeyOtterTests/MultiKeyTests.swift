@@ -34,11 +34,11 @@ class MultiKeyTestCase: TemporaryDirectoryTestCase {
     private(set) var defaultKey = ""
     private(set) var workKey = ""
 
+    /// - Parameter vaultDirectory: nil for a key without one, as after unbinding it.
     @discardableResult
     func addKey(_ name: String, vaultDirectory: String? = nil) throws -> String {
-        try store.create(
-            secret: SopsAdapter().generateMasterKey(), sealer: sealer, sops: SopsAdapter(), name: name, vaultDirectory: vaultDirectory
-        ).recipient
+        guard let vaultDirectory else { return try store.createUnboundKey(name, sealer: sealer).recipient }
+        return try store.createVault(name: name, directory: vaultDirectory, sealer: sealer, sops: SopsAdapter()).key.recipient
     }
 
     func setUpBothKeys() throws {
@@ -70,35 +70,41 @@ class MultiKeyTestCase: TemporaryDirectoryTestCase {
 final class MultiKeyStoreTests: MultiKeyTestCase {
     // MARK: Files
 
-    func testFilesOfEarlierVersionsStayAsTheyAre() throws {
-        // As v0.3 wrote them.
-        let old = try sealer.seal(SopsAdapter().generateMasterKey(), recipient: "age1old")
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let keystore = try encoder.encode(old)
+    /// The two steps in the change log for a vault called "default" from before v1.1.0. The sealed key stays valid byte for byte.
+    func testTheOldLayoutWorksOnceItsFilesAreMoved() throws {
+        let secret = try SopsAdapter().generateMasterKey()
+        let old = try sealer.seal(secret, recipient: SopsAdapter().recipient(for: secret))
+        let keystore = try JSONEncoder().encode(old)
         try makeDirectory(personal)
-        for (name, data) in [
-            ("keystore.json", keystore),
-            ("config.json", Data(#"{"defaultVaultDir":"\#(personal)","grantDurationSeconds":1800,"defaultScope":"once"}"#.utf8)),
-            ("recent.json", Data(#"[{"vaultPath":"web/dev.yaml","key":"ONE","usedAt":788000000}]"#.utf8))
-        ] {
-            XCTAssertTrue(FileManager.default.createFile(atPath: directory + "/" + name, contents: data, attributes: [.posixPermissions: 0o600]))
+        let write = { (name: String, data: Data) in
+            XCTAssertTrue(FileManager.default.createFile(atPath: self.directory + "/" + name, contents: data, attributes: [.posixPermissions: 0o600]))
         }
-        XCTAssertEqual(try store.load(), old)
-        XCTAssertEqual(try store.loadKeys().map(\.name), ["default"])
-        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding(name: "default", path: personal, key: "default")])
+        write("keystore.json", keystore)
+        write("config.json", Data(#"{"defaultVaultDir":"\#(personal)","grantDurationSeconds":1800,"defaultScope":"once"}"#.utf8))
+        write("recent.json", Data(#"[{"vaultPath":"web/dev.yaml","key":"ONE","usedAt":788000000}]"#.utf8))
+        XCTAssertEqual(try store.loadKeys(), [], "nothing reads the old place")
+        XCTAssertEqual(try store.loadConfig().allVaults, [])
 
-        let recipient = try addKey("work", vaultDirectory: work)
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: store.keystorePath)), keystore)
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, personal)
+        try makeDirectory(store.keysDirectory)
+        XCTAssertEqual(rename(directory + "/keystore.json", directory + "/keys/default.json"), 0)
+        write("config.json", Data(
+            #"{"vaults":[{"name":"default","path":"\#(personal)","key":"default"}],"grantDurationSeconds":1800,"defaultScope":"once"}"#.utf8
+        ))
+        XCTAssertEqual(try store.loadKeys(), [MasterKey(name: "default", sealed: old)])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: store.path(ofKey: "default"))), keystore)
+        XCTAssertEqual(try sealer.unseal(XCTUnwrap(store.load("default"))).text, try secret.text)
+        try addKey("work", vaultDirectory: work)
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("default", personal), VaultBinding("work", work)])
         XCTAssertEqual(try store.loadConfig().grantDuration, .halfHour)
         XCTAssertEqual(try store.loadConfig().preselectedScope, .once)
 
-        // The old relative record means the default directory, whatever else has a file of that name.
-        try createVault(personal + "/web/dev.yaml", for: recipient)
-        try createVault(work + "/web/dev.yaml", for: recipient)
-        let recent = try VaultIndex.build(from: store).recent(store.loadRecentKeys())
-        XCTAssertEqual(recent.map(\.fullPath), [personal + "/web/dev.yaml"])
+        // What was recorded relative to the old directory is passed over, and leaves the list in time.
+        try createVault(personal + "/web/dev.yaml", for: old.recipient)
+        let index = try VaultIndex.build(from: store)
+        XCTAssertEqual(store.loadRecentKeys().count, 1)
+        XCTAssertEqual(index.recent(store.loadRecentKeys()), [])
+        try store.recordRecentKey(vaultPath: personal + "/web/dev.yaml", key: "ONE")
+        XCTAssertEqual(index.recent(store.loadRecentKeys()).map(\.fullPath), [personal + "/web/dev.yaml"])
     }
 
     func testNamedKeysAreSealedIntoFilesOfTheirOwn() throws {
@@ -107,9 +113,11 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         XCTAssertEqual(try store.loadKeys().map(\.name), ["default", "work"])
         XCTAssertEqual(try store.load("work")?.recipient, workKey)
         XCTAssertEqual(try mode(directory + "/keys"), 0o700)
-        XCTAssertEqual(try mode(directory + "/keys/work.json"), 0o600)
+        for name in ["default", "work"] { XCTAssertEqual(try mode(directory + "/keys/\(name).json"), 0o600) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory + "/keys").sorted(), ["default.json", "work.json"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/keystore.json"))
         XCTAssertEqual(try mode(work), 0o700, "created on the way")
-        XCTAssertEqual(try store.loadConfig().vaults, [VaultBinding(name: "work", path: work, key: "work")])
+        XCTAssertEqual(try store.loadConfig().vaults, [VaultBinding("default", personal), VaultBinding("work", work)])
 
         for name in ["default", "work"] {
             let before = try Data(contentsOf: URL(fileURLWithPath: store.path(ofKey: name)))
@@ -130,16 +138,17 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
 
     func testTheSameKeyCannotHaveTwoNames() throws {
         let secret = try SopsAdapter().generateMasterKey()
-        let create = { (name: String) in
-            _ = try self.store.create(secret: secret, sealer: self.sealer, sops: SopsAdapter(), name: name, vaultDirectory: self.work)
+        let attach = { (name: String) in
+            _ = try self.store.attachVault(secret: secret, name: name, directory: self.work, sealer: self.sealer, sops: SopsAdapter())
         }
-        try store.create(secret: secret, sealer: sealer, sops: SopsAdapter())
-        assertThrows("已经以「default」的名称保存") { try create("work") }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: work), "nothing is left behind")
+        try makeDirectory(work)
+        try store.createUnboundKey(secret: secret, sealer: sealer)
+        assertThrows("已经以「default」的名称保存") { try attach("work") }
         XCTAssertNil(try store.load("work"))
-        try FileManager.default.removeItem(atPath: store.keystorePath)
-        try create("work")
-        assertThrows("已经以「work」的名称保存") { try create("default") }
+        XCTAssertEqual(try store.loadConfig().allVaults, [], "nothing is left behind")
+        try FileManager.default.removeItem(atPath: store.path(ofKey: "default"))
+        try attach("work")
+        assertThrows("已经以「work」的名称保存") { try attach("default") }
     }
 
     func testCreatingAKeyWithABadDirectoryCreatesNothing() throws {
@@ -172,7 +181,7 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
             _ = try self.store.updateConfig { try $0.bind(self.store.binding(name: name, directory: path, key: key)) }
         }
         let more = directory + "/more"
-        assertThrows("保留的密钥库名称") { try bind("default", more, "work") }
+        assertThrows("「default」已绑定到") { try bind("default", more, "work") }
         assertThrows("没有名为「gone」的主密钥") { try bind("more", more, "gone") }
         assertThrows("名称只能包含") { try bind("More", more, "work") }
         assertThrows("已绑定到") { try bind("work", more, "work") }
@@ -184,15 +193,16 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         if FileManager.default.fileExists(atPath: directory + "/MORE") {
             assertThrows("互相包含") { try bind("x", self.directory + "/MORE/inner", "work") }
         }
-        // The default directory has to keep its distance too.
-        assertThrows("互相包含") { _ = try self.store.updateConfig { $0.defaultVaultDir = more + "/inner" } }
 
         try store.updateConfig { try $0.unbind("more") }
         assertThrows("没有名为") { _ = try self.store.updateConfig { try $0.unbind("more") } }
-        assertThrows("--clear-vault-dir") { _ = try self.store.updateConfig { try $0.unbind("default") } }
-        XCTAssertEqual(try store.loadConfig().allVaults.map(\.name), ["default", "work"])
-        try store.updateConfig { try $0.unbind("work") }
-        XCTAssertFalse(try String(contentsOfFile: store.configPath, encoding: .utf8).contains("vaults"), "as an earlier version wrote it")
+        // "default" is a name like any other.
+        try store.updateConfig { try $0.unbind("default") }
+        XCTAssertEqual(try store.loadConfig().allVaults.map(\.name), ["work"])
+        try bind("default", personal, "default")
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("work", work), VaultBinding("default", personal)])
+        for name in ["work", "default"] { try store.updateConfig { try $0.unbind(name) } }
+        XCTAssertFalse(try String(contentsOfFile: store.configPath, encoding: .utf8).contains("vaults"))
     }
 
     func testSharedPlacesCannotBeBound() throws {
@@ -206,25 +216,26 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         }
     }
 
-    /// The default directory is bound to a key like any other. `config` and the folder dialog share this check.
-    func testSharedPlacesCannotBeTheDefaultDirectory() throws {
+    /// `config` and the folder dialog share this check.
+    func testSharedPlacesCannotBeBoundFromTheCommandLine() throws {
+        try addKey("work")
         let home = userHomeDirectory()
         let temporary = try XCTUnwrap(canonicalPath(NSTemporaryDirectory()))
         for path in ["/", home, "~", "/tmp", "/private/tmp", "/private/var/tmp", temporary, home + "/Downloads", home + "/Desktop"]
         where canonicalPath(KeyStore.expandingHome(path)) != nil {
             assertThrows("不能用作密钥库目录") { _ = try KeyStore.existingVaultDirectory(path) }
-            let output = try cli("config", "--vault-dir", path)
+            let output = try cli("config", "--bind-vault", "work", "--vault-dir", path)
             XCTAssertEqual(output.status, 1, path)
             XCTAssertTrue(output.stderr.contains("不能用作密钥库目录"), output.stderr)
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
+        XCTAssertEqual(try store.loadConfig().allVaults, [])
         try makeDirectory(personal)
         XCTAssertEqual(try KeyStore.existingVaultDirectory(personal), personal)
 
         // One that an earlier version accepted stays, and other preferences can still be changed.
-        try store.updateConfig { $0.defaultVaultDir = home + "/Downloads" }
+        try store.bind("work", home + "/Downloads")
         XCTAssertEqual(try cli("config", "--grant-ttl", "8h").status, 0)
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, home + "/Downloads")
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("work", home + "/Downloads")])
     }
 
     func testQuotedTildeMeansTheHomeDirectory() throws {
@@ -322,8 +333,10 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
             XCTAssertEqual(try choose(directory + "/WORK-secrets/x.yaml", nil), "work")
         }
 
-        // One named key alone is a choice as well.
-        try FileManager.default.removeItem(atPath: store.keystorePath)
+        // One key alone is no choice, whatever it is called, unless there are several vault directories.
+        try FileManager.default.removeItem(atPath: store.path(ofKey: "default"))
+        XCTAssertEqual(try choose(directory + "/x.yaml", nil), "work")
+        try store.updateConfig { try $0.bind(VaultBinding(name: "more", path: self.directory + "/more", key: "work")) }
         assertThrows("--key <名称>") { _ = try choose(self.directory + "/x.yaml", nil) }
     }
 
@@ -339,7 +352,7 @@ final class MultiKeyStoreTests: MultiKeyTestCase {
         XCTAssertEqual(index.search("default web").map(\.fullPath), [personal + "/web/dev.yaml"])
 
         for path in [personal, work] { try store.recordRecentKey(vaultPath: path + "/web/dev.yaml", key: "ONE") }
-        XCTAssertEqual(store.loadRecentKeys().map(\.vaultPath), [work + "/web/dev.yaml", "web/dev.yaml"])
+        XCTAssertEqual(store.loadRecentKeys().map(\.vaultPath), [work + "/web/dev.yaml", personal + "/web/dev.yaml"])
         XCTAssertEqual(index.recent(store.loadRecentKeys()).map(\.vaultName), ["work", "default"])
 
         // A directory on a disk that is not connected does not hide the other one.
@@ -538,12 +551,12 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(try cli("set", "--name", "示例", "-v", "default", "-p", "web", "-e", "dev", "ONE", input: "x").stderr, "")
 
         // Not even a directory to fall back to.
-        try store.updateConfig { $0.defaultVaultDir = nil }
+        try store.updateConfig { try $0.unbind("default") }
         for target in [["-p", "web", "-e", "dev"], ["--file", "new.yaml", "--key", "work"]] {
             let output = try start(Self.cliPath, ["set", "--name", "示例"] + target + ["ONE"], input: "x", directory: personal)()
             XCTAssertEqual(output.status, 1)
             XCTAssertTrue(output.stderr.hasSuffix(
-                "可选的密钥库：无；主密钥 default 还没有绑定密钥库，可用 keyotter config --vault-dir <目录> 绑定"
+                "可选的密钥库：无；主密钥 default 还没有绑定密钥库，可用 keyotter config --bind-vault default --vault-dir <目录> 绑定"
                     + "；主密钥 work 还没有绑定密钥库，可用 keyotter config --bind-vault work --vault-dir <目录> 绑定\n"
             ), output.stderr)
         }
@@ -552,7 +565,7 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         try FileManager.default.removeItem(atPath: store.path(ofKey: "work"))
         try makeDirectory(directory + "/more")
         try store.updateConfig {
-            $0.defaultVaultDir = self.personal
+            try $0.bind(VaultBinding("default", self.personal))
             try $0.bind(self.store.binding(name: "more", directory: self.directory + "/more", key: "default"))
         }
         let shared = try cli("set", "--name", "示例", "-p", "api", "-e", "dev", "ONE", input: "x")
@@ -662,7 +675,8 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         let sops = SopsAdapter()
         try startService(deciding: .once, withBothKeys: false)
         for (name, path) in [("default", personal), ("work", work)] {
-            try store.create(secret: sops.generatePostQuantumKey(), sealer: sealer, sops: sops, name: name, vaultDirectory: path)
+            try makeDirectory(path)
+            try store.attachVault(secret: sops.generatePostQuantumKey(), name: name, directory: path, sealer: sealer, sops: sops)
         }
         let recipient = try store.key(named: "work").recipient
         XCTAssertTrue(recipient.hasPrefix("age1pq1"))
@@ -720,12 +734,31 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         let entries = try service.quickFillIndex().entries
         XCTAssertEqual(try entries.map { try service.decryptKeyForQuickFill(vaultPath: $0.fullPath, key: $0.keyName) }, ["mine", "theirs"])
         XCTAssertEqual(sealer.recipients.values, [defaultKey, workKey])
-        XCTAssertEqual(sealer.reasons.values, ["填入密钥 ONE（web / dev · 主密钥 default）", "填入密钥 ONE（work · web / dev · 主密钥 work）"])
+        XCTAssertEqual(sealer.reasons.values, ["填入密钥 ONE（default · web / dev · 主密钥 default）", "填入密钥 ONE（work · web / dev · 主密钥 work）"])
         XCTAssertEqual(try service.quickFillIndex().recent(service.recentKeys).map(\.vaultName), ["work", "default"])
         XCTAssertEqual(unlocked, [])
     }
 
     // MARK: Command line
+
+    /// Without a vault, the only key there is can be shown and used, and no name makes one of several the likely one.
+    func testTheOnlyKeyNeedsNoName() throws {
+        let missing = try cli("recipient")
+        XCTAssertEqual(missing.status, 1)
+        XCTAssertTrue(missing.stderr.hasPrefix("keyotter: 还没有主密钥，请先执行"), missing.stderr)
+        let recipient = try addKey("work")
+        XCTAssertEqual(try cli("recipient").stdout, recipient + "\n")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", directory + "/a.yaml", "ONE", input: "x").stderr, "")
+        XCTAssertEqual(try recipients(directory + "/a.yaml"), [recipient])
+
+        try addKey("default")
+        let several = try cli("recipient")
+        XCTAssertEqual(several.status, 1)
+        XCTAssertEqual(several.stderr, "keyotter: 本机有多把主密钥（default、work），请用 -v <密钥库> 或 --key <主密钥> 指定\n")
+        XCTAssertEqual(try cli("recipient", "--key", "work").stdout, recipient + "\n")
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", directory + "/b.yaml", "ONE", input: "x").status, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/b.yaml"))
+    }
 
     func testListRecipientAndConfig() throws {
         try setUpBothKeys()
@@ -749,15 +782,19 @@ final class MultiKeyEndToEndTests: MultiKeyTestCase {
         try makeDirectory(directory + "/shared")
         let bound = try cli("config", "--bind-vault", "shared", "--vault-dir", directory + "/shared", "--key", "work", "--grant-ttl", "30m")
         XCTAssertTrue(bound.stdout.hasPrefix("密钥库 shared：\(directory)/shared · 主密钥 work\n"), bound.stdout + bound.stderr)
-        XCTAssertEqual(try store.loadConfig().defaultVaultDir, personal, "--vault-dir belongs to the binding")
+        XCTAssertEqual(try store.loadConfig().vault(named: "default").path, personal, "--vault-dir belongs to the binding")
         XCTAssertEqual(try cli("config", "--bind-vault", "x", "--vault-dir", directory + "/shared").status, 1, "no key of that name")
         XCTAssertEqual(try cli("config", "--unbind-vault", "shared").status, 0)
         XCTAssertEqual(try store.loadConfig().allVaults.map(\.name), ["default", "work"])
 
         for arguments in [
             ["recipient", "--key", "work", "-v", "work"], ["list", "--all", "-v", "work"], ["config", "--bind-vault", "x"], ["config", "--key", "work"],
-            ["config", "--bind-vault", "x", "--unbind-vault", "work", "--vault-dir", directory], ["run", "-v", "work", "--", "true"]
+            ["config", "--bind-vault", "x", "--unbind-vault", "work", "--vault-dir", directory], ["config", "--vault-dir", work], ["config", "--unbind-vault", "work", "--vault-dir", work],
+            ["config", "--clear-vault-dir"], ["config", "--clear-vault-dir", "--grant-ttl", "30m"], ["run", "-v", "work", "--", "true"]
         ] { XCTAssertEqual(try start(Self.cliPath, arguments)().status, 2, "\(arguments)") }
+
+        XCTAssertTrue(try cli("config", "--vault-dir", work).stderr.hasPrefix("keyotter: --vault-dir 需要与 --bind-vault <名称> 一起使用\n"))
+        XCTAssertEqual(try store.loadConfig().allVaults, [VaultBinding("default", personal), VaultBinding("work", work)])
 
         XCTAssertEqual(rename(personal, personal + "-away"), 0)
         let partial = try cli("list", "--all")

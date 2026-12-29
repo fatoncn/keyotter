@@ -16,8 +16,8 @@ final class ApprovalSummaryTests: XCTestCase {
         ] + (hasHost ? [processNode(10, 1, "/Applications/Orca.app/Contents/MacOS/Orca")] : [])
         return ApprovalRequest(
             operation: operation, vaults: vaults, tier: tier, command: command, resolvedTarget: target, chain: chain,
-            hints: hints, bindings: [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")],
-            grantDuration: duration, defaultScope: defaultScope, home: home
+            hints: hints, bindings: [VaultBinding("default", "/Users/demo/vaults")],
+            keyName: "default", grantDuration: duration, defaultScope: defaultScope, home: home
         )
     }
 
@@ -34,14 +34,21 @@ final class ApprovalSummaryTests: XCTestCase {
     }
 
     func testVaultNamesCannotBeImitated() {
-        let bindings = [VaultBinding(name: "default", path: "/Users/demo/vaults", key: "default")]
-        let label = { ApprovalSummary.label(forVault: $0, in: bindings, home: "/Users/demo") }
+        var bindings = [VaultBinding("default", "/Users/demo/vaults")]
+        let label = { [bindings] in ApprovalSummary.label(forVault: $0, in: bindings, home: "/Users/demo") }
         XCTAssertEqual(label("/Users/demo/vaults/web/dev.yaml"), .init(name: "web / dev", isExternal: false))
         XCTAssertEqual(label("/Users/demo/vaults/work.env"), .init(name: "work", isExternal: false))
         XCTAssertEqual(label("/Users/demo/web/secrets.yaml"), .init(name: "~/web/secrets.yaml", isExternal: true))
         XCTAssertEqual(label("/Users/demo/vaults2/web/dev.yaml"), .init(name: "~/vaults2/web/dev.yaml", isExternal: true))
         XCTAssertEqual(label("/private/tmp/a/b/c/web/dev.yaml"), .init(name: "/private/…/web/dev.yaml", isExternal: true))
         XCTAssertTrue(ApprovalSummary.label(forVault: "/v/dev.yaml", in: []).isExternal)
+
+        // As soon as there are two, each is named, whatever it is called. One alone never is.
+        XCTAssertEqual(ApprovalSummary.label(forVault: "/w/web/dev.yaml", in: [VaultBinding("work", "/w")]).name, "web / dev")
+        bindings.append(VaultBinding("work", "/w"))
+        XCTAssertEqual(ApprovalSummary.label(forVault: "/w/web/dev.yaml", in: bindings).name, "work · web / dev")
+        XCTAssertEqual(ApprovalSummary.label(forVault: "/Users/demo/vaults/web/dev.yaml", in: bindings).name, "default · web / dev")
+        XCTAssertEqual(ApprovalSummary.label(forVault: "/x/dev.yaml", in: bindings).name, "/x/dev.yaml")
     }
 
     func testCommandIsShortAndUnusualProgramsStandOut() {
@@ -175,7 +182,7 @@ final class ApprovalSummaryTests: XCTestCase {
         }
         // Nothing to bind a session to.
         let lone = ApprovalRequest(
-            operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/keyotter")], home: home
+            operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/keyotter")], keyName: "default", home: home
         )
         XCTAssertEqual(lone.initialScope, .once)
     }
@@ -214,7 +221,7 @@ final class ApprovalSummaryTests: XCTestCase {
             // Only the client itself is left: there is no session, project owner or host to bind a grant to.
             let lone = ApprovalRequest(
                 operation: .read, vaults: [], tier: .dev, command: ["/usr/bin/true"], chain: [processNode(9, 1, "/x/keyotter", cwd: "/Users/demo/web")],
-                defaultScope: preferred, home: home
+                keyName: "default", defaultScope: preferred, home: home
             )
             XCTAssertEqual(lone.initialScope, .once)
         }

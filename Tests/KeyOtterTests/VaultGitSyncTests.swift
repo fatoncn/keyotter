@@ -124,7 +124,7 @@ final class VaultRepositoryTests: GitTestCase {
         try git("add", ".")
         try git("-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "--quiet", "-m", "first")
         var config = KeyOtterConfig()
-        config.defaultVaultDir = work
+        try config.bind(VaultBinding("work", work))
         let message = "检测到旧版 .nanokey.json 改名尚未提交，请先执行 git commit 完成迁移"
         let assertRefused = { [self] (line: UInt) in
             try write("2", to: work + "/a.yaml")
@@ -160,7 +160,7 @@ final class VaultRepositoryTests: GitTestCase {
         XCTAssertEqual(try git("ls-files"), ".nanokey.json\na.yaml")
         try write("2", to: work + "/a.yaml")
         var config = KeyOtterConfig()
-        config.defaultVaultDir = work
+        try config.bind(VaultBinding("work", work))
         let message = "检测到旧版 .nanokey.json 改名尚未提交，请先执行 git commit 完成迁移"
         let before = try git("status", "--short")
         assertThrows(message) { try VaultRepository.requireMovable(self.work + "/a.yaml", config, environment: self.environment) }
@@ -738,7 +738,6 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try cli("risk", "-v", "work", "--file", "b.yaml", "ONE", "standard").status, 0)
     }
 
-    /// Asking for the value can take as long as the user likes.
     func testAWriteDuringTheRenameStaysAndSaysWhatIsLeftToDo() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)
@@ -767,6 +766,7 @@ final class VaultGitSyncTests: GitTestCase {
         XCTAssertEqual(try git("ls-tree", "-r", "--name-only", "main", in: bare), ".keyotter.json")
     }
 
+    /// Asking for the value can take as long as the user likes.
     func testAMoveIsCheckedAgainOnceTheValueIsThere() throws {
         try setUpBothKeys()
         try makeRepository(work, remote: bare)

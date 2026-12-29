@@ -48,7 +48,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
-        keyName: String = KeyStore.defaultName, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
+        keyName: String, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
         home: String = userHomeDirectory()
     ) {
         self.operation = operation

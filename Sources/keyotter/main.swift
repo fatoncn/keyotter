@@ -8,7 +8,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter status
   keyotter init | import -v <密钥库> --vault-dir <目录>              新建密钥库并生成专属主密钥，或用恢复码接入已有密钥库
   keyotter recipient [--key <主密钥> | -v <密钥库>]                 输出公钥 age1…
-  keyotter config [--default-vault <密钥库>] [--vault-dir <目录> | --clear-vault-dir] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
+  keyotter config [--default-vault <密钥库>] [--grant-ttl <30m|2h|8h|24h|7d>] [--default-scope <once|session|project|host>]
   keyotter config --bind-vault <密钥库> --vault-dir <目录> [--key <主密钥>] | --unbind-vault <密钥库>
   keyotter list [-v <密钥库> | --all]
   keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
@@ -24,7 +24,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
 
 -p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
-密钥库是绑定了一把主密钥的目录，如个人的 default 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
+密钥库是绑定了一把主密钥的目录，如个人的 personal 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用默认密钥库（keyotter status 标「（默认）」，用 config --default-vault 切换）。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
 多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file（以 / ./ ../ ~/ 开头），不走默认回退；用 risk、meta 修改时相同。密钥库本身是 Git 仓库时，写入后自动提交，并在后台推送。
 名称（新键必填，最长 60 字符）和描述（选填，最长 200 字符）显示在弹窗里，明文随 Git 同步，不要写入秘密。写人能看懂的名称；
@@ -196,7 +196,7 @@ struct VaultArgument {
     /// Reading may fall back to the vault directory around the working directory or the default one; writing may
     /// not, as soon as there is more than one place to write to.
     func resolve(forWriting command: String? = nil) throws -> (path: String, isProject: Bool) {
-        let store = try KeyStore.standard
+        let store = KeyStore.standard
         if let command, vaultName == nil, file.map(KeyStore.isFileSystemPath) != true { try store.requireOnlyOneDestination(for: command) }
         let vault = try store.selectedVault(vaultName)
         if let project { return (try store.vaultPath(project: project.name, environment: project.environment, in: vault), true) }
@@ -205,7 +205,7 @@ struct VaultArgument {
 }
 
 func client() throws -> AgentClient {
-    let store = try KeyStore.standard
+    let store = KeyStore.standard
     #if DEBUG
     if getenv("KEYOTTER_DATA_DIR") != nil { return AgentClient(socketPath: store.socketPath) { _ in true } }
     #endif
@@ -240,16 +240,14 @@ func readSecret(prompt: String) throws -> Data {
     return buffer.withUnsafeBytes { Data($0.prefix(length)) }
 }
 
-/// The options of `init` and `import`. `--key` is the earlier spelling of `-v`: the two share one name.
+/// The options of `init` and `import`.
 func newVault(_ options: inout Options, _ command: String) throws -> (name: String, directory: String) {
-    let (vault, key) = (try options.value("--vault", short: "-v"), try options.value("--key"))
-    let directory = try options.value("--vault-dir")
+    let (name, directory) = (try options.value("--vault", short: "-v"), try options.value("--vault-dir"))
     // An option in the place of a value means that the value was forgotten.
-    guard ![vault, key].contains(where: { $0?.hasPrefix("-") == true }) else { throw UsageError(message: "-v 缺少取值") }
+    guard name?.hasPrefix("-") != true else { throw UsageError(message: "-v 缺少取值") }
     guard directory?.hasPrefix("-") != true else { throw UsageError(message: "--vault-dir 缺少取值；目录名以 - 开头时，请写成 ./-…") }
     try options.finish()
-    guard vault == nil || key == nil || vault == key else { throw UsageError(message: "-v 和 --key 指定了不同的名称，请只用 -v <密钥库>") }
-    guard let name = vault ?? key, !name.isEmpty, let directory, !directory.isEmpty else {
+    guard let name, !name.isEmpty, let directory, !directory.isEmpty else {
         throw UsageError(message: "\(command) 需要同时给出密钥库名称和目录：keyotter \(command) -v <密钥库> --vault-dir <目录>")
     }
     return (name, directory)
@@ -294,8 +292,14 @@ func showRecipient(_ options: inout Options) throws {
     let (key, vault) = (try options.value("--key"), try options.value("--vault", short: "-v"))
     try options.finish()
     guard key == nil || vault == nil else { throw UsageError(message: "--key 和 -v 不能同时使用") }
-    let name = try key ?? KeyStore.standard.selectedVault(vault)?.key ?? KeyStore.defaultName
-    print(try KeyStore.standard.key(named: name).recipient)
+    let store = KeyStore.standard
+    if let name = try key ?? store.selectedVault(vault)?.key { return print(try store.key(named: name).recipient) }
+    let keys = try store.loadKeys()
+    guard !keys.isEmpty else { throw KeyStore.noKeys }
+    guard keys.count == 1 else {
+        throw KeyOtterError("本机有多把主密钥（\(keys.map(\.name).joined(separator: "、"))），请用 -v <密钥库> 或 --key <主密钥> 指定")
+    }
+    print(keys[0].recipient)
 }
 
 func setValue(_ options: inout Options) throws {
@@ -311,7 +315,7 @@ func setValue(_ options: inout Options) throws {
     try options.finish()
     let (file, isProject) = try argument.resolve(forWriting: "set")
     let directory = (file as NSString).deletingLastPathComponent
-    let store = try KeyStore.standard
+    let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig(), isNew: true)
     try vault.requireName(of: key, with: meta)
     if let risk, risk == .config ? vault.file?.keys.contains(key) == true : vault.configs[key] != nil {
@@ -434,7 +438,7 @@ func recorded(
     _ action: AuditAction, _ keys: [String] = [], in vault: Vault? = nil, _ risk: RiskLevel? = nil, isConfigAccess: Bool = false,
     _ body: (AuditRecord) throws -> Void
 ) throws {
-    let record = try AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
+    let record = AuditRecord(.cli, action, chain: ProcessInspector.chain(from: getpid()), log: KeyStore.standard.auditLog)
     (record.event.keys, record.event.risk) = (keys, risk)
     do {
         if let vault { record.event.vault = try KeyStore.standard.loadConfig().label(ofVault: vault.path) }
@@ -448,7 +452,7 @@ func recorded(
 
 /// Saves a level here, or through the app when that takes the master key.
 func setRisk(of file: String, _ change: RiskChange, reason: String?, syncs: Bool = true) throws {
-    let store = try KeyStore.standard
+    let store = KeyStore.standard
     let vault = try Vault(path: file, config: store.loadConfig())
     let value = change.key.flatMap { vault.configs[$0] }
     if change.level == .config, value != nil { return }
@@ -572,7 +576,7 @@ func run(_ options: inout Options, command: [String]?) throws {
 
 /// The variables of a `run` while the app is not running, which takes that all of them are `config`.
 func readConfigs(_ files: [String], only: [String]?, executable: ResolvedExecutable) throws -> [String: String] {
-    let store = try KeyStore.standard
+    let store = KeyStore.standard
     let record = AuditRecord(.cli, .read, chain: ProcessInspector.chain(from: getpid()), log: store.auditLog)
     record.event.target = (executable.launchPath as NSString).lastPathComponent
     record.event.vault = files.joined(separator: ", ")
@@ -621,7 +625,6 @@ func configure(_ options: inout Options) throws {
         }
         return scope
     }
-    let clearsDirectory = options.flag("--clear-vault-dir")
     let preferred = try options.value("--default-vault")
     let (bound, key, unbound) = (
         try options.value("--bind-vault"), try options.value("--key"), try options.value("--unbind-vault")
@@ -631,28 +634,21 @@ func configure(_ options: inout Options) throws {
         throw UsageError(message: "--bind-vault 需要 --vault-dir <目录>，且不能与 --unbind-vault 同时使用")
     }
     guard key == nil || bound != nil else { throw UsageError(message: "--key 只能与 --bind-vault 一起使用") }
-    guard directory == nil || !clearsDirectory else {
-        throw UsageError(message: "--vault-dir 和 --clear-vault-dir 不能同时使用")
-    }
-    guard directory != nil || clearsDirectory || duration != nil || scope != nil || unbound != nil || preferred != nil else {
+    guard directory == nil || bound != nil else { throw UsageError(message: "--vault-dir 需要与 --bind-vault <名称> 一起使用") }
+    guard bound != nil || duration != nil || scope != nil || unbound != nil || preferred != nil else {
         throw UsageError(message: "config 至少需要一个设置项")
     }
     let saved = try KeyStore.standard.updateConfig {
         if let bound, let directory {
             try $0.bind(KeyStore.standard.binding(name: bound, directory: directory, key: key ?? bound))
-        } else if let directory {
-            $0.defaultVaultDir = try KeyStore.existingVaultDirectory(directory)
         }
         if let unbound { try $0.unbind(unbound) }
-        if clearsDirectory { $0.defaultVaultDir = nil }
         if let preferred { try $0.chooseDefaultVault(preferred) }
         if let duration { $0.grantDurationSeconds = duration.rawValue }
         if let scope { $0.defaultScope = scope }
     }
     if let bound { try describeBinding(of: bound) }
     if let unbound { print("已解除密钥库 \(unbound) 的绑定，目录里的文件和主密钥都保留") }
-    if bound == nil, directory != nil, let path = saved.defaultVaultDir { print("default 密钥库目录：\(DisplayText.plain(path))") }
-    if clearsDirectory { print("已清除 default 密钥库目录") }
     if preferred != nil, let vault = saved.effectiveDefaultVault {
         print("默认密钥库：\(vault.name)（\(DisplayText.plain(vault.path))），读取和运行不写 -v 时使用")
     }
@@ -682,7 +678,7 @@ func listVaults(_ options: inout Options) throws {
     let (name, listsAll) = (try options.value("--vault", short: "-v"), options.flag("--all"))
     try options.finish()
     guard name == nil || !listsAll else { throw UsageError(message: "-v 和 --all 不能同时使用") }
-    let store = try KeyStore.standard
+    let store = KeyStore.standard
     let directories: [VaultBinding?] = try listsAll ? store.loadConfig().allVaults : [store.selectedVault(name)]
     var (isEmpty, failures) = (true, 0)
     for directory in directories {

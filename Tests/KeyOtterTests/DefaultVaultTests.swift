@@ -21,40 +21,42 @@ final class DefaultVaultTests: MultiKeyTestCase {
     func testTheEffectiveVault() throws {
         var config = KeyOtterConfig()
         XCTAssertNil(config.effectiveDefaultVault)
-        try config.bind(VaultBinding(name: "work", path: "/w", key: "work"))
+        try config.bind(VaultBinding("work", "/w"))
         try config.bind(VaultBinding(name: "team", path: "/t", key: "work"))
-        XCTAssertEqual(config.effectiveDefaultVault?.name, "work", "the first, without one named default")
-        config.defaultVaultDir = "/d"
-        XCTAssertEqual(config.effectiveDefaultVault?.name, "default")
+        try config.bind(VaultBinding("default", "/d"))
+        XCTAssertEqual(config.effectiveDefaultVault?.name, "work", "the first, whatever the others are called")
         try config.chooseDefaultVault("team")
         XCTAssertEqual(config.effectiveDefaultVault?.name, "team")
-        assertThrows("可选的密钥库：default、work、team") { try config.chooseDefaultVault("gone") }
+        assertThrows("可选的密钥库：work、team、default") { try config.chooseDefaultVault("gone") }
 
-        config.defaultVaultDir = "/other"
+        try config.unbind("default")
         XCTAssertEqual(config.defaultVault, "team", "only a vault that is gone is forgotten")
-        try config.unbind("work")
-        XCTAssertEqual(config.defaultVault, "team")
         try config.unbind("team")
         XCTAssertNil(config.defaultVault)
-        XCTAssertEqual(config.effectiveDefaultVault?.name, "default")
+        XCTAssertEqual(config.effectiveDefaultVault?.name, "work")
+        try config.bind(VaultBinding("default", "/d"))
         try config.chooseDefaultVault("default")
-        config.defaultVaultDir = nil
+        XCTAssertEqual(config.effectiveDefaultVault?.name, "default")
+        try config.unbind("default")
         XCTAssertNil(config.defaultVault)
+        try config.unbind("work")
         XCTAssertNil(config.effectiveDefaultVault)
         config.defaultVault = "typed by hand"
-        config.defaultVaultDir = "/d"
-        XCTAssertEqual(config.effectiveDefaultVault?.name, "default")
+        try config.bind(VaultBinding("work", "/w"))
+        XCTAssertEqual(config.effectiveDefaultVault?.name, "work")
     }
 
     func testConfigFilesWithAndWithoutTheField() throws {
         let decode = { (json: String) in try JSONDecoder().decode(KeyOtterConfig.self, from: Data(json.utf8)) }
-        let old = try decode(#"{"defaultVaultDir":"/d","vaults":[{"name":"work","path":"/w","key":"work"}]}"#)
+        let vaults = #""vaults":[{"name":"work","path":"/w","key":"work"},{"name":"default","path":"/d","key":"default"}]"#
+        let old = try decode("{\(vaults)}")
         XCTAssertNil(old.defaultVault)
-        XCTAssertEqual(old.effectiveDefaultVault?.name, "default")
+        XCTAssertEqual(old.effectiveDefaultVault?.name, "work")
         for value in ["7", "null", "\"\"", "\"gone\""] {
-            XCTAssertEqual(try decode(#"{"defaultVaultDir":"/d","defaultVault":\#(value)}"#).effectiveDefaultVault?.name, "default", value)
+            XCTAssertEqual(try decode("{\(vaults),\"defaultVault\":\(value)}").effectiveDefaultVault?.name, "work", value)
         }
-        XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("defaultVault\""))
+        XCTAssertEqual(try decode(#"{\#(vaults),"defaultVault":"default"}"#).effectiveDefaultVault?.name, "default")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("defaultVault"))
     }
 
     func testReadingAndRunningUseTheChosenVault() throws {
@@ -126,7 +128,7 @@ final class DefaultVaultTests: MultiKeyTestCase {
         let bound = try cli("config", "--bind-vault", "work", "--vault-dir", work, "--default-vault", "work")
         XCTAssertEqual(bound.status, 0, bound.stderr)
         XCTAssertEqual(try cli("config", "--default-vault", "default").status, 0)
-        XCTAssertEqual(try cli("config", "--clear-vault-dir").status, 0)
+        XCTAssertEqual(try cli("config", "--unbind-vault", "default").status, 0)
         XCTAssertNil(try store.loadConfig().defaultVault)
         XCTAssertEqual(try cli("recipient").stdout, workKey + "\n", "the one that is left")
     }

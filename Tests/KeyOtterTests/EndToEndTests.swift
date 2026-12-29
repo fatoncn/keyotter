@@ -27,7 +27,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         decide(decision)
         let secret = try SopsAdapter().generateMasterKey()
         masterKey = try secret.text
-        try service.initialize(with: secret)
+        try KeyStore(directory: directory).createUnboundKey(secret: secret, sealer: sealer ?? self.sealer)
         try service.start()
     }
 
@@ -339,8 +339,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         try makeDirectories("vaults")
         let vaults = directory + "/vaults"
-        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "ONE", input: "v").status, 1, "needs a default directory")
-        XCTAssertEqual(try cli("config", "--vault-dir", vaults).status, 0)
+        XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "ONE", input: "v").status, 1, "needs a vault directory")
+        XCTAssertEqual(try cli("config", "--bind-vault", "default", "--vault-dir", vaults).status, 0)
 
         XCTAssertEqual(try cli("set", "--name", "示例", "-p", "web", "-e", "dev", "SHARED", input: "from-dev").stderr, "")
         let mode = try FileManager.default.attributesOfItem(atPath: vaults + "/web")[.posixPermissions] as? Int
@@ -396,7 +396,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         service.refresh()
         XCTAssertEqual(service.status.state, .uninitialized)
         XCTAssertEqual(changes.values.count, 0)
-        try store.create(secret: SopsAdapter().generateMasterKey(), sealer: sealer, sops: SopsAdapter())
+        try store.createUnboundKey(sealer: sealer)
         service.refresh()
         XCTAssertEqual(changes.values.count, 1)
         XCTAssertEqual(service.status.state, .locked)

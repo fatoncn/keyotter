@@ -122,14 +122,6 @@ public final class AgentService: @unchecked Sendable {
         onChange?()
     }
 
-    /// Seals a new master key and, with `vaultDirectory`, binds that directory to it.
-    public func initialize(
-        with secret: SecretBuffer, name: String = KeyStore.defaultName, vaultDirectory: String? = nil
-    ) throws {
-        try store.create(secret: secret, sealer: sealer, sops: sops, name: name, vaultDirectory: vaultDirectory)
-        onChange?()
-    }
-
     public var auditLog: AuditLog { store.auditLog }
 
     /// For what the person at the app does. The caller is the app itself.
