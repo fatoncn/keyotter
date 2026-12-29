@@ -289,6 +289,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let tooLong = "keyotter: --reason 最长 120 字符\n"
         let cases: [([String], String)] = [
             ([], missing), (["--reason", ""], missing), (["--reason", "   "], missing), (["--reason", "\n\t "], missing),
+            (["--reason", String(repeating: " ", count: 121)], missing),
             (["--reason", String(repeating: "字", count: 121)], tooLong)
         ]
         for (reason, message) in cases {
@@ -307,8 +308,9 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
     func testOtherCommandsNeedNoReason() throws {
         try KeyStore(directory: directory).bind("default", directory)
         let vault = ["--file", directory + "/a.yaml"]
-        func check(_ arguments: [String], status: Int32 = 0, line: UInt = #line) throws {
+        func check(_ arguments: [String], status: Int32 = 0, saying text: String = "", line: UInt = #line) throws {
             let output = try start(Self.cliPath, arguments, input: "v")()
+            XCTAssertTrue(text.isEmpty || output.stderr.contains(text), "\(arguments) \(output.stderr.prefix(200))", line: line)
             XCTAssertEqual(output.status, status, "\(arguments) \(output.stderr.prefix(200))", line: line)
             XCTAssertFalse(output.stderr.contains("需要 --reason"), "\(arguments)", line: line)
         }
@@ -317,7 +319,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try check(["risk"] + vault + ["asset"])
         try check(["rm"] + vault + ["ONE"])
         // Not a repository, so there is nothing to push; but the arguments are fine.
-        try check(["sync", "-v", "default"], status: 1)
+        try check(["sync", "-v", "default"], status: 1, saying: "仅本地（未初始化 Git）")
     }
 
     func testConfigRejectsBadInput() throws {

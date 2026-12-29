@@ -144,8 +144,11 @@ struct Options {
     }
 
     mutating func reason() throws -> String? {
-        let reason = try value("--reason")
-        guard (reason ?? "").count <= RequestHints.maximumReasonLength else {
+        try value("--reason").map(Self.checkedReason)
+    }
+
+    private static func checkedReason(_ reason: String) throws -> String {
+        guard reason.count <= RequestHints.maximumReasonLength else {
             throw UsageError(message: "--reason 最长 \(RequestHints.maximumReasonLength) 字符")
         }
         return reason
@@ -153,10 +156,10 @@ struct Options {
 
     /// For `run`: whoever approves has to see what the secrets are for.
     mutating func requiredReason() throws -> String {
-        guard let reason = try reason(), !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let reason = try value("--reason"), !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw UsageError(message: "run 需要 --reason <用途> 说明读取密钥的用途")
         }
-        return reason
+        return try Self.checkedReason(reason)
     }
 
     /// Whether a write may push: not with `--no-push`, nor with `KEYOTTER_NO_PUSH`, which covers a whole script.
