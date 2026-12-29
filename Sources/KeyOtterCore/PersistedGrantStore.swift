@@ -251,8 +251,8 @@ extension KeyStore {
     public func deleteSavedGrants() throws -> Bool { try whileAppIsOff { try GrantFile(store: self).delete() } }
 
     /// Applies the limit and the bindings to what the app will find when it starts, and drops what is over by then.
-    /// - Parameter wall: seconds since 1970.
-    public func applyConfigToSavedGrants(wall: TimeInterval = Date().timeIntervalSince1970) throws -> Bool {
+    /// - Parameter wall: seconds since 1970, by default those once it is this one's turn.
+    public func applyConfigToSavedGrants(wall: TimeInterval? = nil) throws -> Bool {
         try whileAppIsOff {
             let file = GrantFile(store: self)
             guard let records = try? file.load() else { return try file.delete() }
@@ -261,7 +261,7 @@ extension KeyStore {
             grants.tighten(to: config.grantLimit.duration)
             grants.remove { !$0.isBound(in: config) }
             // `approvedAt` is 0 for all of them, so only the wall clock counts.
-            grants.removeExpired(now: 0, wall: wall)
+            grants.removeExpired(now: 0, wall: wall ?? Date().timeIntervalSince1970)
             if grants.revision > 0 { try file.save(grants.records) }
         }
     }

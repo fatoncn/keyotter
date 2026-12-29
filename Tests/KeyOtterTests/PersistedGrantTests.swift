@@ -756,6 +756,25 @@ final class GrantHandoverTests: PersistedGrantTestCase {
         XCTAssertEqual(savedKeys(), ["TWO"])
     }
 
+    func testWhatRunsOutWhileWaitingForTheLockIsDropped() throws {
+        let end = Date().timeIntervalSince1970.rounded() + 4
+        let sleep = { (time: TimeInterval) in usleep(useconds_t(max(0, time - Date().timeIntervalSince1970) * 1_000_000)) }
+        wall.advance(end - 90 * 86400 - wall.now)
+        try approveAlways()
+        service.stop()
+        let lock = try hold(".grants.lock")
+        sleep(end - 0.85)
+        let finish = try start(Self.cliPath, ["config", "--max-grant-ttl", "90d"])
+        while try store.loadConfig().grantLimit != .ninetyDays, Date().timeIntervalSince1970 < end { usleep(10_000) }
+        XCTAssertLessThan(Date().timeIntervalSince1970, end, "it began in time")
+        XCTAssertEqual(savedKeys(), ["ONE"])
+        sleep(end + 0.2)
+        close(lock)
+        let output = finish()
+        XCTAssertEqual(output.status, 0, output.stderr)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: grantsPath))
+    }
+
     func testAFileThatCannotBeChangedIsReported() throws {
         for isRunning in [true, false] {
             try approveAlways()
