@@ -45,6 +45,8 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
     /// Run once each: the next time the service looks at the wall clock, and the next time somebody connects to it.
     nonisolated(unsafe) var onWallClock: (() -> Void)?
     nonisolated(unsafe) var onConnection: (() -> Void)?
+    /// What is installed, by bundle identifier.
+    let applications = Recorder<(identifier: String, url: URL)>()
     private var processes: [Process] = []
     var store: KeyStore { KeyStore(directory: directory) }
     var grantsPath: String { directory + "/grants.json" }
@@ -124,7 +126,8 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
                 let chain = ProcessInspector.chain(from: pid)
                 guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
                 return chain[..<end] + [host]
-            }
+            },
+            applicationNames: ApplicationNames { [applications] identifier in applications.values.last { $0.identifier == identifier }?.url }
         )
         decide(decision ?? .allow(.project, .ninetyDays))
         try service.start()
@@ -218,6 +221,33 @@ final class PersistedGrantTests: PersistedGrantTestCase {
 
             let reads = try events(.read)
             XCTAssertEqual(reads.suffix(3).map(\.auth), [.restored, .grant, .grant], "one line each")
+            XCTAssertEqual(try cli("revoke", "--all").status, 0)
+        }
+    }
+
+    /// Until it is used, nothing but the code requirement tells which program a saved grant belongs to.
+    func testAWaitingGrantShowsTheNameOfItsApplication() throws {
+        let labels: [(scope: GrantScope, label: (String) -> String)] = [(.host, { "整个 \($0)" }), (.project, { "项目 web（\($0)）" })]
+        for (scope, label) in labels {
+            let identifier = "com.example.ide-\(scope.rawValue)"
+            var (requirement, data): (SecRequirement?, CFData?)
+            let text = "anchor apple and identifier \"\(identifier)\"" as CFString
+            XCTAssertEqual(SecRequirementCreateWithString(text, [], &requirement), errSecSuccess)
+            XCTAssertEqual(SecRequirementCopyData(try XCTUnwrap(requirement), [], &data), errSecSuccess)
+            let host = try XCTUnwrap(data as Data?).base64EncodedString()
+            decide(.allow(scope, .ninetyDays))
+            try assertRead(windows: 1, unseals: 1)
+            XCTAssertNil(service.status.grants.first?.programIdentifier, "known by its build only")
+            try restart { try edit { $0["host"] = host } }
+            var grant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertEqual([grant.label, grant.programIdentifier, grant.programNote], [label(identifier), identifier, nil])
+
+            // Installed while KeyOtter runs.
+            applications.append((identifier, URL(fileURLWithPath: "/nonexistent/IDE.app")))
+            grant = try XCTUnwrap(service.status.grants.first)
+            XCTAssertEqual([grant.label, grant.programNote], [label("IDE"), "程序标识 \(identifier)"])
+            let status = try cli("status").stdout
+            XCTAssertTrue(status.contains(label("IDE")) && status.contains("程序标识 \(identifier)"), status)
             XCTAssertEqual(try cli("revoke", "--all").status, 0)
         }
     }

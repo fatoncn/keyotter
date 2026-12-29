@@ -91,7 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #endif
         service = AgentService(
             store: store, sealer: SecureEnclaveKeySealer(requireUserPresence: true),
-            sops: SopsAdapter(helperPath: cliPath, helperEnvironment: helperEnvironment), trust: { cli.matches($0) }
+            sops: SopsAdapter(helperPath: cliPath, helperEnvironment: helperEnvironment), trust: { cli.matches($0) },
+            applicationNames: ApplicationNames { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
         )
         _ = approvalWindow  // created now, because it has to be listening before the first request
         service.onChange = { [weak self] in
@@ -193,7 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = add(grant.compactSummary(in: vaults), #selector(revokeGrant), to: menu)
         item.representedObject = grant.id
         let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\n\(grant.ownerNote)"
+        let program = grant.programNote.map { "\n" + $0 } ?? ""
+        item.toolTip = "点按撤销这一条\n\(grant.label)\(program)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\n\(grant.ownerNote)"
     }
 
     private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {

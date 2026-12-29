@@ -149,11 +149,20 @@ enum HostSignature {
 
     /// For showing a grant whose program is not at hand: the signing identifier, or the start of the build's hash.
     static func name(of requirement: Data) -> String {
+        identifier(of: requirement) ?? text(of: requirement)?.firstMatch(of: #/cdhash H"([0-9a-f]{8})/#).map { "构建 \($0.1)" } ?? "未知程序"
+    }
+
+    /// The signing identifier, which for an application is its bundle identifier. Nil for one known by its build only.
+    static func identifier(of requirement: Data) -> String? {
+        guard let text = text(of: requirement) else { return nil }
+        let match = text.firstMatch(of: #/identifier "([^"]+)"/#) ?? text.firstMatch(of: #/identifier ([^ ]+)/#)
+        return match.map { DisplayText.plain(String($0.1)) }
+    }
+
+    private static func text(of requirement: Data) -> String? {
         var text: CFString?
-        guard let compiled = compiled(requirement), SecRequirementCopyString(compiled, [], &text) == errSecSuccess,
-              let text = text as String? else { return "未知程序" }
-        if let match = text.firstMatch(of: #/identifier "([^"]+)"/#) ?? text.firstMatch(of: #/identifier ([^ ]+)/#) { return DisplayText.plain(String(match.1)) }
-        return text.firstMatch(of: #/cdhash H"([0-9a-f]{8})/#).map { "构建 \($0.1)" } ?? "未知程序"
+        guard let compiled = compiled(requirement), SecRequirementCopyString(compiled, [], &text) == errSecSuccess else { return nil }
+        return text as String?
     }
 
     static func compiled(_ data: Data) -> SecRequirement? {
