@@ -17,9 +17,9 @@ class RemovalTestCase: GitTestCase {
     }
 
     /// - Parameter decision: nil leaves every request open.
-    func startService(deciding decision: ApprovalDecision? = .once, sealer: KeySealer? = nil) throws {
+    func startService(deciding decision: ApprovalDecision? = .once, sealer: KeySealer? = nil, sopsPath: String? = nil) throws {
         service = AgentService(
-            store: store, sealer: sealer ?? self.sealer, sops: SopsAdapter(helperPath: Self.cliPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
+            store: store, sealer: sealer ?? self.sealer, sops: SopsAdapter(helperPath: Self.cliPath, sopsPath: sopsPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
             trust: { _ in true }, approvalTimeout: 20, now: monotonicNow,
             readChain: { pid in
                 let chain = ProcessInspector.chain(from: pid)
@@ -69,6 +69,16 @@ class RemovalTestCase: GitTestCase {
     func keys(_ file: String) throws -> [String] { try VaultFile(path: work + "/" + file).keys }
     func exists(_ file: String) -> Bool { FileManager.default.fileExists(atPath: work + "/" + file) }
     func settings() throws -> RiskPolicy { try RiskPolicy.load(from: work).policy }
+    /// Runs `action` while a request is on screen, then approves.
+    func whileAsked(_ action: @escaping () -> Void) {
+        service.approvals.onPresent = { [presented, approvals = service.approvals] in
+            guard let request = $0 else { return }
+            presented.append(request)
+            action()
+            approvals.decide(request.id, .once)
+        }
+    }
+
     func removals() throws -> [AuditEvent] { try store.auditLog.entries(limit: 100).events.filter { $0.action == .remove } }
 }
 
@@ -277,6 +287,66 @@ final class RemovalTests: RemovalTestCase {
         }
     }
 
+    /// Approved, but still waiting for the settings or for the log when the caller goes.
+    func testACallerThatLeavesWhileTheAppWaitsForALockDeletesNothing() throws {
+        try setUpBothKeys()
+        try startService()
+        for key in ["ONE", "TWO"] { try set("a.yaml", key) }
+        try set("a.yaml", "FLAG", "--risk", "config")
+        let (vault, saved) = (try Data(contentsOf: URL(fileURLWithPath: work + "/a.yaml")), try Data(contentsOf: URL(fileURLWithPath: policy)))
+        for path in [store.directory + "/.audit.lock", work] {
+            for target in ["ONE", "--all", "FLAG"] {
+                let (unseals, count) = (sealer.recipients.values.count, try removals().count)
+                let lock = open(path, O_RDONLY | O_CLOEXEC)
+                XCTAssertEqual(flock(lock, LOCK_EX), 0)
+                let caller = try spawn(
+                    Self.cliPath, ["keyotter", "rm", "-v", "work", "--file", "a.yaml", target], environment: ["KEYOTTER_DATA_DIR=" + directory, "HOME=" + home]
+                )
+                if target != "FLAG" { waitUntil("Touch ID") { sealer.recipients.values.count > unseals } }
+                usleep(400_000)
+                kill(caller, SIGKILL)
+                var status: Int32 = 0
+                XCTAssertEqual(waitpid(caller, &status, 0), caller)
+                XCTAssertEqual(status & 0x7f, SIGKILL, "it was still waiting")
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: work + "/a.yaml")), vault)
+                close(lock)
+                waitUntil("the log") { (try? removals().count) ?? 0 > count }
+                usleep(300_000)
+                XCTAssertEqual(try removals().dropFirst(count).map(\.result), [.cancelled], "\(path) \(target)")
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: work + "/a.yaml")), vault, "\(path) \(target)")
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: policy)), saved, "\(path) \(target)")
+            }
+        }
+    }
+
+    /// Everything is settled but the last step, so the settings have to be put back.
+    func testACallerThatLeavesWhileSopsRunsDeletesNothing() throws {
+        try setUpBothKeys()
+        let (slow, started) = (directory + "/sops", directory + "/started")
+        try write("#!/bin/sh\ncase \"$*\" in *unset*) /usr/bin/touch '\(started)'; /bin/sleep 1;; esac\nexec '\(try SopsAdapter.locate("sops"))' \"$@\"\n", to: slow)
+        XCTAssertEqual(chmod(slow, 0o700), 0)
+        try startService(sopsPath: slow)
+        for key in ["ONE", "TWO"] { try set("a.yaml", key, "--risk", "asset") }
+        let saved = try settings()
+        for isLast in [false, true] {
+            if isLast {
+                try keyotter("rm", "-v", "work", "--file", "a.yaml", "TWO")
+                XCTAssertEqual(unlink(started), 0)
+            }
+            let before = isLast ? try settings() : saved
+            let count = try removals().count
+            let finish = try start(Self.cliPath, ["rm", "-v", "work", "--file", "a.yaml", "ONE"], environment: environment)
+            waitUntil("sops") { FileManager.default.fileExists(atPath: started) }
+            XCTAssertNotEqual(try settings(), before)
+            _ = presented.values.last.map { kill($0.chain[0].identity.pid, SIGKILL) }
+            _ = finish()
+            waitUntil("the end") { (try? removals().last?.result) == .cancelled && (try? removals().count) == count + 2 }
+            XCTAssertEqual(try keys("a.yaml"), isLast ? ["ONE"] : ["ONE", "TWO"])
+            XCTAssertEqual(try settings(), before)
+            XCTAssertEqual(unlink(started), 0)
+        }
+    }
+
     private func createOrAdd(_ key: String) throws {
         if service == nil { try startService() }
         try set("a.yaml", key)
@@ -297,9 +367,125 @@ final class RemovalTests: RemovalTestCase {
                 try? late.write(to: URL(fileURLWithPath: path))
                 approvals.decide(request.id, .once)
             }
-            XCTAssertTrue(try keyotter("rm", "-v", "work", "--file", "a.yaml", target, expecting: 1).stderr.contains("没有删除，请重试"))
+            XCTAssertTrue(try keyotter("rm", "-v", "work", "--file", "a.yaml", target, expecting: 1).stderr.contains("没有删除，请重新执行 keyotter rm"))
             XCTAssertEqual(try keys("a.yaml"), ["ONE"])
             try before.write(to: URL(fileURLWithPath: path))
+        }
+    }
+
+    /// Whoever approved deleting a `standard` variable has not agreed to deleting an `asset` one.
+    func testALevelRaisedMeanwhileStopsTheDeletion() throws {
+        try setUpBothKeys()
+        for target in ["ONE", "--all"] {
+            service?.stop()
+            try startService()
+            for key in ["ONE", "TWO"] { try set("a.yaml", key) }
+            try keyotter("risk", "-v", "work", "--file", "a.yaml", "ONE", "default")
+            let vault = try Data(contentsOf: URL(fileURLWithPath: work + "/a.yaml"))
+            whileAsked { [self] in _ = try? start(Self.cliPath, ["risk", "-v", "work", "--file", "a.yaml", "ONE", "asset"], environment: environment)() }
+            let refused = try keyotter("rm", "-v", "work", "--file", "a.yaml", target, expecting: 1)
+            XCTAssertTrue(refused.stderr.contains("请重新执行 keyotter rm 确认最新状态"), refused.stderr)
+            XCTAssertEqual(presented.values.last?.risk, .standard)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: work + "/a.yaml")), vault)
+            XCTAssertEqual(try settings().keys["a.yaml"], ["ONE": .asset])
+            XCTAssertEqual(try removals().last?.result, .error)
+
+            if target == "--all" {
+                whileAsked { [self] in
+                    _ = try? start(Self.cliPath, ["set", "-v", "work", "--file", "a.yaml", "--name", "x", "--risk", "config", "FLAG"], input: "v", environment: environment)()
+                }
+                try keyotter("rm", "-v", "work", "--file", "a.yaml", target, expecting: 1)
+                XCTAssertEqual(try settings().configs["a.yaml"], ["FLAG": "v"])
+                XCTAssertTrue(exists("a.yaml"))
+            }
+            decide(.once)
+            try keyotter("rm", "-v", "work", "--file", "a.yaml", target)
+            XCTAssertEqual(presented.values.last?.vaults[0].assetKeys, ["ONE"])
+            XCTAssertEqual(try removals().last?.risk, .asset)
+        }
+    }
+
+    /// The settings are where the file is, not where a link to it is.
+    func testALinkFromElsewhereShowsTheRealLevel() throws {
+        try setUpBothKeys()
+        try startService()
+        for key in ["ONE", "TWO"] { try set("a.yaml", key, "--risk", "asset") }
+        XCTAssertEqual(symlink(work + "/a.yaml", directory + "/link.yaml"), 0)
+        try keyotter("rm", "--file", directory + "/link.yaml", "ONE")
+        XCTAssertEqual(presented.values.last?.vaults[0].assetKeys, ["ONE"])
+        XCTAssertEqual(try keys("a.yaml"), ["TWO"])
+        XCTAssertEqual(try settings().keys["a.yaml"], ["TWO": .asset])
+    }
+
+    /// Git can bring the file back, and then it must still be `asset`.
+    func testAMissingFileThatGitStillHasKeepsItsLevels() throws {
+        try setUpBothKeys()
+        try makeRepository(work, remote: bare)
+        try startService()
+        try set("a.yaml", "ONE", "--risk", "asset")
+        try set("a.yaml", "FLAG", "--risk", "config")
+        try waitForPush()
+        let (saved, count, asked) = (try settings(), try subjects().count, presented.values.count)
+        for isRunning in [true, false] {
+            if !isRunning { service.stop() }
+            for isStaged in [false, true] {
+                if isStaged { try git("rm", "--quiet", "a.yaml") } else { XCTAssertEqual(unlink(work + "/a.yaml"), 0) }
+                for target in ["--all", "FLAG"] {
+                    let refused = try keyotter("rm", "-v", "work", "--file", "a.yaml", target, expecting: 1)
+                    XCTAssertTrue(refused.stderr.contains("Git 仍跟踪它") && refused.stderr.contains("git restore"), refused.stderr)
+                }
+                if isRunning {
+                    // The app does not rely on the CLI for this.
+                    let answer = try AgentClient(socketPath: store.socketPath) { _ in true }.send(.remove(file: work + "/a.yaml", key: nil, hints: RequestHints()))
+                    guard case .failure(let message) = answer else { return XCTFail("not refused") }
+                    XCTAssertTrue(message.contains("git restore"), message)
+                }
+                XCTAssertEqual(try settings(), saved)
+                try git("restore", "--staged", "--worktree", "a.yaml")
+                XCTAssertTrue(try keyotter("risk", "-v", "work", "--file", "a.yaml", "ONE").stdout.contains("asset 资产类（键设置）"))
+            }
+        }
+        XCTAssertEqual(try subjects().count, count)
+        XCTAssertEqual(presented.values.count, asked)
+    }
+
+    /// Without Git it can still come back from a backup, so losing the mark takes an approval.
+    func testLevelsOfAMissingFileTakeAnApproval() throws {
+        try setUpBothKeys()
+        for isWholeFile in [false, true] {
+            try startService()
+            try set("a.yaml", "ONE")
+            try keyotter("risk", "-v", "work", "--file", "a.yaml", isWholeFile ? "asset" : "ONE", isWholeFile ? "--reason" : "asset", isWholeFile ? "x" : "--no-push")
+            try set("a.yaml", "FLAG", "--risk", "config")
+            XCTAssertEqual(unlink(work + "/a.yaml"), 0)
+            let saved = try settings()
+            service.stop()
+            XCTAssertTrue(try keyotter("rm", "-v", "work", "--file", "a.yaml", "--all", expecting: 1).stderr.contains("KeyOtter.app 没有运行"))
+            XCTAssertEqual(try settings(), saved)
+
+            try startService(deciding: .deny)
+            try keyotter("rm", "-v", "work", "--file", "a.yaml", "--all", expecting: 1)
+            // What came up while the user was asked was not shown.
+            whileAsked { [self] in _ = try? RiskPolicy.update(in: work) { $0.keys["a.yaml", default: [:]]["LATER"] = .asset } }
+            XCTAssertTrue(try keyotter("rm", "-v", "work", "--file", "a.yaml", "--all", expecting: 1).stderr.contains("请重新执行 keyotter rm"))
+            try RiskPolicy.update(in: work) { $0 = saved }
+            decide(.once)
+            let count = presented.values.count
+            try keyotter("rm", "-v", "work", "--file", "a.yaml", "--all")
+            XCTAssertEqual(presented.values.count, count + 1)
+            let request = try XCTUnwrap(presented.values.last)
+            XCTAssertEqual([request.operation == .remove, request.isOneTime, request.risk == .asset], [true, true, true])
+            XCTAssertEqual(request.facts.last, "一并清除资产类标记：\(isWholeFile ? "整个文件" : "ONE")。文件以后恢复时，这些标记不会回来")
+            XCTAssertEqual(try settings(), RiskPolicy())
+            XCTAssertEqual(try removals().last?.auth, .touchID)
+            service.stop()
+
+            // Set after the CLI has looked.
+            try RiskPolicy.update(in: work) { $0.setConfig("v", for: "FLAG", in: "a.yaml") }
+            let early = try Vault(path: work + "/a.yaml", config: store.loadConfig()).levels
+            try RiskPolicy.update(in: work) { $0.files["a.yaml"] = .asset }
+            XCTAssertThrowsError(try early.removeConfig(nil, check: {}, log: {})) { XCTAssertEqual($0 as? KeyOtterError, FileRisk.outdated) }
+            try RiskPolicy.update(in: work) { $0 = RiskPolicy() }
         }
     }
 

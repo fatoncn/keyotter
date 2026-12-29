@@ -30,7 +30,10 @@ public struct Vault: Sendable {
     }
 
     /// Whether deleting `key`, or with nil everything, takes away something encrypted.
-    public func isEncrypted(_ key: String?) -> Bool { file.map { file in key.map(file.keys.contains) ?? true } ?? false }
+    func isEncrypted(_ key: String?) -> Bool { file.map { file in key.map(file.keys.contains) ?? true } ?? false }
+
+    /// Whether deleting `key`, or with nil everything, takes an approval: also for the `asset` levels of a file that is not there.
+    public func takesApproval(toRemove key: String?) -> Bool { isEncrypted(key) || (key == nil && !levels.assetSettings.isEmpty) }
 
     /// - Parameter isNew: whether it may turn out to hold nothing yet.
     public init(path requested: String, config: KeyOtterConfig, isNew: Bool = false) throws {

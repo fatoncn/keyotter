@@ -354,7 +354,7 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(checked(durations), ["7 天（默认）"])
         XCTAssertFalse(try item("资产类", in: durations).isEnabled)
         var scopes = try submenu("默认预选范围", in: preferences())
-        XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "资产类密钥始终预选仅本次，且不可选整个应用"])
+        XCTAssertEqual(titles(scopes), ["仅本次", "当前会话", "当前项目（默认）", "整个应用", "普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次", "资产类密钥始终预选仅本次，且不可选整个应用"])
         XCTAssertEqual(checked(scopes), ["当前项目（默认）"])
         XCTAssertFalse(try item("资产类", in: scopes).isEnabled)
         XCTAssertEqual(checked(try preferences()), ["启用全局快捷键（⌥⌘K）"])

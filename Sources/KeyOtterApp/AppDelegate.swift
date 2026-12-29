@@ -280,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = scope == config.preselectedScope ? .on : .off
         }
         scopes.addItem(.separator())
+        addNote("普通读取按此范围预选；写入未指定 --scope 时默认预选仅本次", to: scopes)
         addNote("资产类密钥始终预选仅本次，且不可选整个应用", to: scopes)
 
         menu.addItem(.separator())
@@ -344,11 +345,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let name = sender.representedObject as? String else { return }
         // Whatever the menu says: something may have been deleted since it was filled.
         DispatchQueue.global(qos: .userInitiated).async { [weak self, service = service!] in
-            guard let pending = service.pushToConfirm(vaultName: name) else { return service.retrySync(vaultName: name) }
-            DispatchQueue.main.async {
-                guard self?.confirmPush(pending) == true else { return }
-                DispatchQueue.global(qos: .userInitiated).async { service.push(pending) }
+            let report = { @Sendable (error: Error) in
+                let reason = error.localizedDescription
+                DispatchQueue.main.async { self?.showError("没有推送密钥库 \(name)", reason) }
             }
+            do {
+                guard let pending = try service.pushToConfirm(vaultName: name) else { return service.retrySync(vaultName: name) }
+                DispatchQueue.main.async {
+                    guard self?.confirmPush(pending) == true else { return }
+                    DispatchQueue.global(qos: .userInitiated).async { do { try service.push(pending) } catch { report(error) } }
+                }
+            } catch { report(error) }
         }
     }
 

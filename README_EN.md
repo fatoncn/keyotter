@@ -261,7 +261,7 @@ printf '%s' 'https://api.example.com' | keyotter set -p webapp -e dev --risk con
 - `config` and encrypted variables can share a vault. `run` injects both and asks only for the encrypted ones. If a name exists in both places, KeyOtter stops.
 - Settings live in `.keyotter.json` in the vault directory. Commit it with the vaults: it holds paths, variable names, levels, names, descriptions and the plain values of `config` variables. If it is damaged, KeyOtter stops instead of falling back to `standard`.
 - Set the level, name and description again after renaming or moving a vault file.
-- Delete variables and files with `keyotter rm`, which also removes their levels, names and descriptions. Deleting a file by hand leaves them in `.keyotter.json`.
+- Delete variables and files with `keyotter rm`, which also removes their levels, names and descriptions. Deleting a file by hand leaves them in `.keyotter.json`: commit the deletion, then clear them with `keyotter rm --all`, which asks for Touch ID when one of them is `asset`.
 - Files outside every bound vault directory cannot have settings. Their level follows from the last directory name and the file name.
 
 ### 5. Giving every secret a readable name
@@ -406,7 +406,7 @@ Local data lives in `~/Library/Application Support/KeyOtter/`:
 - `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
 - `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
 
-`audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
+`audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. A sync that deletes something gets a second line once it is confirmed. When the log cannot be written, `keyotter sync` and pushing from the menu are refused; the automatic push after a write goes on. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
 
 The time of the last update reminder is kept as `KeyOtterLastUpdatePromptAt` in the app's `UserDefaults` (domain `com.fatoncn.keyotter`).
 
