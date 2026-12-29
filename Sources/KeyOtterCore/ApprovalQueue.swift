@@ -42,8 +42,10 @@ public struct ApprovalRequest: Identifiable, Sendable {
     /// The master key that opens every vault of this request.
     public let keyName: String
     public let recipient: String?
-    /// Preselected; the user's preference, unless this request does not allow that much.
+    /// Preselected; the user's preference, or the longest that this request allows.
     public let grantDuration: GrantDuration
+    /// The user's limit for reads of `standard` variables when the request was made.
+    public let grantLimit: GrantLimit
     /// Preselected when the caller does not ask for a scope.
     public let defaultScope: GrantScope
     public let home: String
@@ -53,7 +55,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         command: [String],
         typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
-        keyName: String, recipient: String? = nil, grantDuration: GrantDuration = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
+        keyName: String, recipient: String? = nil, grantDuration: GrantDuration = .standard, grantLimit: GrantLimit = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
         home: String = userHomeDirectory()
     ) {
         self.operation = operation
@@ -74,7 +76,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.bindings = bindings
         self.keyName = keyName
         self.recipient = recipient
-        self.grantDuration = grantDuration.isAllowed(for: risk, operation) ? grantDuration : .strictLimit
+        self.grantLimit = grantLimit
+        self.grantDuration = min(grantDuration, grantLimit.longest(for: risk, operation))
         self.defaultScope = defaultScope
         self.home = home
     }
@@ -87,7 +90,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         scope == .once || (!isOneTime && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
     }
 
-    public func allows(_ duration: GrantDuration) -> Bool { !isOneTime && duration.isAllowed(for: risk, operation) }
+    public func allows(_ duration: GrantDuration) -> Bool { !isOneTime && duration <= grantLimit.longest(for: risk, operation) }
 
     /// The preselected scope: what the caller asked for or the user prefers, or the nearest narrower one that is available.
     /// `asset` variables always start at a one-time approval, and so do writes unless the caller asks: the preference is about reading.

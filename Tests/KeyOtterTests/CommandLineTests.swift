@@ -16,7 +16,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
             "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
-            "普通变量的读取授权最长 7 天", "不能选 host，最长 2 小时", "--grant-ttl <30m|2h|8h|24h|7d>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
+            "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 2 小时", "--grant-ttl <30m|2h|8h|24h|7d|90d|365d|always>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | keyotter set -p", "keyotter risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "keyotter log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
@@ -344,16 +344,52 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         for arguments in [
             ["--grant-ttl", "1h"], ["--grant-ttl", "7200"], ["--grant-ttl"], ["--default-scope", "forever"],
             ["--default-scope", "Host"], ["--default-scope", ""], ["--default-scope"], ["--grant-ttl", "8h", "--default-scope", "all"],
-            ["--grant-ttl", "8h", "extra"]
+            ["--grant-ttl", "8h", "extra"],
+            ["--max-grant-ttl", "7d"], ["--max-grant-ttl", "Always"], ["--max-grant-ttl", "forever"], ["--max-grant-ttl", ""], ["--max-grant-ttl"]
         ] {
             let output = try start(Self.cliPath, ["config"] + arguments)()
             XCTAssertEqual(output.status, 2, "\(arguments)")
         }
-        XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("keyotter: --grant-ttl 只能是 30m、2h、8h、24h、7d\n"))
+        XCTAssertTrue(try cli("config", "--grant-ttl", "1h").stderr.hasPrefix("keyotter: --grant-ttl 只能是 30m、2h、8h、24h、7d、90d、365d、always\n"))
+        XCTAssertTrue(try cli("config", "--max-grant-ttl", "7d").stderr.hasPrefix("keyotter: --max-grant-ttl 只能是 90d、365d、always\n"))
         XCTAssertTrue(try cli("config", "--default-scope", "all").stderr.hasPrefix("keyotter: --default-scope 只能是 once、session、project、host\n"))
         // One bad setting stops all of them.
         XCTAssertEqual(try cli("config", "--grant-ttl", "8h", "--bind-vault", "work", "--vault-dir", directory + "/missing").status, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.configPath))
+    }
+
+    /// The limit and the preselected duration are two settings: neither is lost, damaged or changed by the other.
+    func testLimitAndPreselectedDurationAreIndependent() throws {
+        let store = KeyStore(directory: directory)
+        XCTAssertEqual([try store.loadConfig().grantLimit.duration, try store.loadConfig().grantDuration], [.ninetyDays, .sevenDays])
+        for limit in GrantLimit.allCases {
+            let output = try cli("config", "--max-grant-ttl", limit.rawValue)
+            XCTAssertEqual(output.stdout, "最长授权上限：\(limit.title)，只用于普通变量的读取，已有授权按批准时间同步收紧\n", output.stderr)
+            XCTAssertEqual(output.stderr, "")
+            for duration in GrantDuration.allCases {
+                XCTAssertEqual(try cli("config", "--grant-ttl", duration.shortName).status, 0)
+                let config = try store.loadConfig()
+                XCTAssertEqual(config.grantLimit, limit)
+                XCTAssertEqual(config.grantDuration, duration)
+                XCTAssertEqual(config.grantDurationSeconds, duration.finiteSeconds)
+                XCTAssertEqual(config.grantDurationTitle.contains("受上限限制"), duration > limit.duration)
+            }
+        }
+        let vaults = #""vaults":[{"name":"work","path":"/v","key":"work"}]"#
+        for damaged in [#""7d""#, #""""#, "7", "null", "{}", "true"] {
+            try writeConfig("{\(vaults),\"maxGrantDuration\":\(damaged),\"grantDurationSeconds\":28800}")
+            let config = try store.loadConfig()
+            XCTAssertEqual(config.grantLimit, .ninetyDays, damaged)
+            XCTAssertEqual(config.grantDuration, .eightHours, damaged)
+            XCTAssertEqual(config.allVaults.count, 1, damaged)
+        }
+        for (json, duration) in [
+            (#""grantDurationUnlimited":true"#, GrantDuration.always), (#""grantDurationUnlimited":true,"grantDurationSeconds":1800"#, .sevenDays),
+            (#""grantDurationUnlimited":"yes""#, .sevenDays), (#""grantDurationUnlimited":false,"grantDurationSeconds":7776000"#, .ninetyDays)
+        ] {
+            try writeConfig("{\(vaults),\(json)}")
+            XCTAssertEqual(try store.loadConfig().grantDuration, duration, json)
+        }
     }
 
     func testEveryScopeCanBePreferred() throws {
@@ -381,7 +417,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let lost = Recorder<String>()
         DispatchQueue.concurrentPerform(iterations: 2) { writer in
             for round in 0..<40 {
-                let duration = GrantDuration.allCases[round % 5].rawValue
+                let duration = GrantDuration.allCases[round % 5].finiteSeconds
                 let scope = KeyOtterConfig.selectableScopes[round % 4]
                 do {
                     try store.updateConfig { if writer == 0 { $0.grantDurationSeconds = duration } else { $0.defaultScope = scope } }
@@ -417,7 +453,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         try service.start()
         defer { service.stop() }
         let initial = try cli("status").stdout
-        XCTAssertTrue(initial.contains("默认预选时长：7 天（默认）；资产类密钥和写入最长 2 小时\n默认预选范围：当前项目（默认）\n"), initial)
+        XCTAssertTrue(initial.contains("默认预选时长：7 天（默认）；资产类密钥和写入最长 2 小时\n最长授权上限：90 天（默认）\n默认预选范围：当前项目（默认）\n"), initial)
 
         let vaults = directory + "/vaults"
         try FileManager.default.createDirectory(atPath: vaults, withIntermediateDirectories: false)
@@ -431,7 +467,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let mode = try FileManager.default.attributesOfItem(atPath: store.configPath)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
         let changed = try cli("status").stdout
-        XCTAssertTrue(changed.contains("密钥库 default（默认）：\(vaults) · 主密钥 default\n云同步 default：仅本地（未初始化 Git）\n默认预选时长：30 分钟\n默认预选范围：仅本次\n"), changed)
+        XCTAssertTrue(changed.contains("密钥库 default（默认）：\(vaults) · 主密钥 default\n云同步 default：仅本地（未初始化 Git）\n默认预选时长：30 分钟\n最长授权上限：90 天（默认）\n默认预选范围：仅本次\n"), changed)
 
         XCTAssertEqual(try cli("config", "--unbind-vault", "default", "--default-scope", "session").status, 0)
         XCTAssertEqual(service.config.allVaults, [])

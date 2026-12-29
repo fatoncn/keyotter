@@ -303,7 +303,7 @@ struct ApprovalView: View {
     /// Always there, so that choosing a scope does not move the buttons. A one-time approval has no duration.
     private var durationPicker: some View {
         SegmentRow(
-            options: GrantDuration.allCases, selection: $duration, title: \.title, tint: { _ in .accentColor },
+            options: GrantDuration.allCases, columns: 4, selection: $duration, title: \.title, tint: { _ in .accentColor },
             isAvailable: { scope != .once && request.allows($0) }, unavailableReason: unavailableReason
         )
     }
@@ -333,6 +333,7 @@ struct ApprovalView: View {
         if let oneTimeReason { return oneTimeReason }
         if !request.allows(option) {
             let limit = GrantDuration.strictLimit.title
+            if request.risk < .asset, request.operation == .read { return "当前偏好限制普通读取最长 \(request.grantLimit.title)" }
             return request.risk == .asset ? "资产类密钥免弹时长最长 \(limit)" : "写入授权最长 \(limit)"
         }
         return "仅本次放行不留授权，无需选择时长"
@@ -433,6 +434,8 @@ struct ApprovalDetails: View {
 /// A segmented `Picker` cannot disable single segments, so this draws its own.
 struct SegmentRow<Option: Hashable>: View {
     let options: [Option]
+    /// More options than that go on further rows of the same height.
+    var columns = Int.max
     @Binding var selection: Option
     let title: (Option) -> String
     let tint: (Option) -> Color
@@ -440,6 +443,14 @@ struct SegmentRow<Option: Hashable>: View {
     let unavailableReason: (Option) -> String
 
     var body: some View {
+        VStack(spacing: 2) {
+            ForEach(Array(stride(from: 0, to: options.count, by: min(columns, options.count))), id: \.self) { row(options.dropFirst($0).prefix(columns)) }
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
+    }
+
+    private func row(_ options: ArraySlice<Option>) -> some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.self) { option in
                 let (isSelected, isAvailable) = (option == selection, isAvailable(option))
@@ -460,8 +471,6 @@ struct SegmentRow<Option: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 8))
     }
 }
 

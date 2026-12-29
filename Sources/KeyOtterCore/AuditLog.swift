@@ -9,6 +9,8 @@ public enum AuditSource: String, Codable, Sendable {
 
 public enum AuditAction: String, Codable, Sendable {
     case read, write, risk, remove = "rm", sync, quickFill = "quick_fill", lock, revoke
+    /// Saved grants that were not what the user had approved.
+    case integrity = "grant_integrity"
 
     var title: String {
         switch self {
@@ -20,6 +22,7 @@ public enum AuditAction: String, Codable, Sendable {
         case .quickFill: "快速填密"
         case .lock: "锁定"
         case .revoke: "撤销授权"
+        case .integrity: "授权校验"
         }
     }
 }
@@ -47,7 +50,7 @@ public enum AuditResult: String, Codable, Sendable {
 }
 
 public enum AuditAuth: String, Codable, Sendable {
-    case configFree = "config_free", grant, touchID = "touch_id", none
+    case configFree = "config_free", grant, restored = "grant_restored", touchID = "touch_id", none
 }
 
 /// One line of the call log. Names only: there is deliberately no field for a value, an argument or a reason.
@@ -106,7 +109,7 @@ public struct AuditEvent: Codable, Equatable, Sendable {
             $0.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)", timeZone: .current, calendar: .init(identifier: .gregorian)))
         } ?? event.ts
         var how = event.result.title
-        if event.auth == .configFree { how += "（配置，免授权）" } else if event.auth == .grant { how += "（已有授权）" }
+        if event.auth == .configFree { how += "（配置，免授权）" } else if event.auth == .grant { how += "（已有授权）" } else if event.auth == .restored { how += "（恢复已有授权）" }
         var parts = [time, event.action.title + (event.risk.map { " " + $0.title } ?? ""), how]
         if let vault = event.vault { parts.append(vault + (event.keys.isEmpty ? "" : " [\(event.keys.joined(separator: ", "))]")) }
         if let scope = event.scope { parts.append(scope.title + (event.duration.map { " " + $0 } ?? "")) }
@@ -212,7 +215,7 @@ public final class AuditRecord: @unchecked Sendable {
     }
 
     /// Call before `config` values are handed out or changed: the log is all that watches over them, so without it
-    /// nothing happens. Also before anything is deleted.
+    /// nothing happens. Also before anything is deleted or a saved grant is used again.
     public func require() throws { try demand { try log.append(event) } }
 
     /// Spares the user an approval that `require` would turn down afterwards. Logs nothing.
@@ -221,7 +224,8 @@ public final class AuditRecord: @unchecked Sendable {
     private func demand(_ access: () throws -> Void) throws {
         do { try access() } catch {
             isBroken = true
-            throw KeyOtterError("无法写入调用日志，已拒绝\(event.action == .remove ? "删除" : "免授权的配置操作")：\(error.localizedDescription)")
+            let refused = event.auth == .restored ? "恢复授权" : event.action == .remove ? "删除" : "免授权的配置操作"
+            throw KeyOtterError("无法写入调用日志，已拒绝\(refused)：\(error.localizedDescription)")
         }
     }
 

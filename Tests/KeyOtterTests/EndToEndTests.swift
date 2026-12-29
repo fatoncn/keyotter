@@ -186,6 +186,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(try cli("revoke", "--id", service.status.grants[0].id).status, 0)
         XCTAssertEqual(service.status.grants.count, 1)
         XCTAssertEqual(try cli("lock").status, 0)
+        XCTAssertEqual(service.status.grants.count, 1, "reads of `standard` variables stay")
+        XCTAssertEqual(try cli("revoke", "--all").status, 0)
         XCTAssertEqual(service.status.grants, [])
         XCTAssertEqual(service.status.state, .locked)
 
@@ -264,10 +266,10 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         nonisolated(unsafe) var offset: TimeInterval = 0
         try startService(deciding: nil, now: { monotonicNow() + offset })
         let path = try vault("a.env", ["ONE": "v"])
-        try service.updateConfig { $0.grantDurationSeconds = GrantDuration.halfHour.rawValue }
+        try service.updateConfig { $0.grantDuration = .halfHour }
         service.approvals.onPresent = { [service = service!] request in
             guard let request else { return }
-            try? service.updateConfig { $0.grantDurationSeconds = GrantDuration.eightHours.rawValue }
+            try? service.updateConfig { $0.grantDuration = .eightHours }
             service.approvals.decide(request.id, .allow(.host, request.grantDuration))
         }
         XCTAssertEqual(try worker([["run", "--file", path, "--", "/usr/bin/true"]]).stderr, "")

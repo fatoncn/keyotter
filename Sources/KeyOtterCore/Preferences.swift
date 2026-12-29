@@ -1,16 +1,31 @@
 import Darwin
 import Foundation
 
-/// How long an approval other than a one-time one stays valid.
-public enum GrantDuration: Int, CaseIterable, Sendable {
-    case halfHour = 1800, twoHours = 7200, eightHours = 28800, oneDay = 86400, sevenDays = 604800
+/// How long an approval other than a one-time one stays valid, shortest first.
+public enum GrantDuration: CaseIterable, Comparable, Sendable {
+    case halfHour, twoHours, eightHours, oneDay, sevenDays, ninetyDays, oneYear, always
 
-    /// Preselected unless the user prefers another one. Requests it is too long for get `strictLimit`.
+    /// Preselected unless the user prefers another one. Requests it is too long for get the longest they allow.
     public static let standard = GrantDuration.sevenDays
     /// The longest a grant for `asset` variables or for writing may last.
     public static let strictLimit = GrantDuration.twoHours
 
-    public var seconds: TimeInterval { TimeInterval(rawValue) }
+    /// Nil for `always`.
+    public var finiteSeconds: Int? {
+        switch self {
+        case .halfHour: 1800
+        case .twoHours: 7200
+        case .eightHours: 28800
+        case .oneDay: 86400
+        case .sevenDays: 604_800
+        case .ninetyDays: 7_776_000
+        case .oneYear: 31_536_000
+        case .always: nil
+        }
+    }
+
+    /// Infinite for `always`, which must not be converted to an integer.
+    public var seconds: TimeInterval { finiteSeconds.map(TimeInterval.init) ?? .infinity }
 
     public var title: String {
         switch self {
@@ -19,10 +34,13 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         case .eightHours: "8 小时"
         case .oneDay: "24 小时"
         case .sevenDays: "7 天"
+        case .ninetyDays: "90 天"
+        case .oneYear: "365 天"
+        case .always: "始终允许"
         }
     }
 
-    /// For buttons and the command line.
+    /// For the command line, the call log and `grants.json`.
     public var shortName: String {
         switch self {
         case .halfHour: "30m"
@@ -30,17 +48,42 @@ public enum GrantDuration: Int, CaseIterable, Sendable {
         case .eightHours: "8h"
         case .oneDay: "24h"
         case .sevenDays: "7d"
+        case .ninetyDays: "90d"
+        case .oneYear: "365d"
+        case .always: "always"
         }
-    }
-
-    /// Only approved reads below `asset` may last longer than `strictLimit`.
-    public func isAllowed(for risk: RiskLevel, _ operation: VaultOperation) -> Bool {
-        (risk < .asset && operation == .read) || rawValue <= Self.strictLimit.rawValue
     }
 
     public init?(shortName: String) {
         guard let match = Self.allCases.first(where: { $0.shortName == shortName }) else { return nil }
         self = match
+    }
+
+    public init?(finiteSeconds: Int) {
+        guard let match = Self.allCases.first(where: { $0.finiteSeconds == finiteSeconds }) else { return nil }
+        self = match
+    }
+}
+
+/// The longest that reads of `standard` variables may be approved for. Everything else ends at `GrantDuration.strictLimit`.
+public enum GrantLimit: String, Codable, CaseIterable, Sendable {
+    case ninetyDays = "90d", oneYear = "365d", always
+
+    public static let standard = GrantLimit.ninetyDays
+
+    public var duration: GrantDuration {
+        switch self {
+        case .ninetyDays: .ninetyDays
+        case .oneYear: .oneYear
+        case .always: .always
+        }
+    }
+
+    public var title: String { duration.title }
+
+    /// The longest approval for such a request.
+    public func longest(for risk: RiskLevel, _ operation: VaultOperation) -> GrantDuration {
+        risk < .asset && operation == .read ? duration : .strictLimit
     }
 }
 
@@ -94,8 +137,12 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
     /// The name of the vault directory to read from and run with when nothing else says which.
     /// Use `effectiveDefaultVault` to read it.
     public var defaultVault: String?
-    /// The duration preselected in the approval window. Use `grantDuration` to read it.
+    /// The duration preselected in the approval window. Use `grantDuration` for it.
     public var grantDurationSeconds: Int?
+    /// Set instead of the seconds when that is `always`.
+    private var grantDurationUnlimited: Bool?
+    /// Use `grantLimit` to read it.
+    public var maxGrantDuration: GrantLimit?
     /// Use `preselectedScope` to read it.
     public var defaultScope: GrantScope?
     /// Use `usesQuickFillHotKey` to read it.
@@ -111,14 +158,30 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
         vaults = try values.decodeIfPresent([VaultBinding].self, forKey: .vaults)
         defaultVault = try? values.decode(String.self, forKey: .defaultVault)
         grantDurationSeconds = (try? values.decode(Int.self, forKey: .grantDurationSeconds))
-            .flatMap(GrantDuration.init(rawValue:))?.rawValue
+            .flatMap(GrantDuration.init(finiteSeconds:))?.finiteSeconds
+        grantDurationUnlimited = try? values.decode(Bool.self, forKey: .grantDurationUnlimited)
+        maxGrantDuration = try? values.decode(GrantLimit.self, forKey: .maxGrantDuration)
         defaultScope = try? values.decode(GrantScope.self, forKey: .defaultScope)
         quickFillHotKeyEnabled = try? values.decode(Bool.self, forKey: .quickFillHotKeyEnabled)
     }
 
     public var usesQuickFillHotKey: Bool { quickFillHotKeyEnabled ?? true }
 
-    public var grantDuration: GrantDuration { grantDurationSeconds.flatMap(GrantDuration.init(rawValue:)) ?? .standard }
+    /// The preference itself. What is preselected also depends on `grantLimit`.
+    public var grantDuration: GrantDuration {
+        get {
+            if let grantDurationSeconds { return grantDurationUnlimited == true ? .standard : .init(finiteSeconds: grantDurationSeconds) ?? .standard }
+            return grantDurationUnlimited == true ? .always : .standard
+        }
+        set { (grantDurationSeconds, grantDurationUnlimited) = (newValue.finiteSeconds, newValue == .always ? true : nil) }
+    }
+
+    public var grantLimit: GrantLimit { maxGrantDuration ?? .standard }
+
+    /// The preselected duration, and what the limit makes of it.
+    public var grantDurationTitle: String {
+        grantDuration.title + (grantDuration > grantLimit.duration ? "（受上限限制，按 \(grantLimit.title)预选）" : "")
+    }
 
     public var preselectedScope: GrantScope { defaultScope ?? Self.standardScope }
 
@@ -186,7 +249,7 @@ public struct KeyOtterConfig: Codable, Equatable, Sendable {
                 else { throw KeyOtterError("密钥库「\(vault.name)」和「\(other.name)」的目录相同或互相包含，每个密钥库要有独立的目录") }
             }
         }
-        if let grantDurationSeconds, GrantDuration(rawValue: grantDurationSeconds) == nil {
+        if let grantDurationSeconds, GrantDuration(finiteSeconds: grantDurationSeconds) == nil {
             throw KeyOtterError("默认预选时长只能是 \(GrantDuration.allCases.map(\.title).joined(separator: "、"))")
         }
     }

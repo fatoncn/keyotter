@@ -125,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Goes by the grants, not by whether a master key is in memory: `standard` reads stay approved while the screen is locked.
     static func iconState(for status: AgentStatus) -> OtterIconRenderer.State {
-        status.state != .uninitialized && !status.grants.isEmpty ? .active : .locked
+        status.state != .uninitialized && status.grants.contains { $0.isDormant != true } ? .active : .locked
     }
 
     // MARK: Menu
@@ -191,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = add(grant.compactSummary(in: vaults), #selector(revokeGrant), to: menu)
         item.representedObject = grant.id
         let keys = grant.keys.map(DisplayText.plain).joined(separator: ", ")
-        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\nPID \(grant.ownerPID)"
+        item.toolTip = "点按撤销这一条\n\(grant.label)\n\(DisplayText.plain(grant.vaultPath))\n危险等级 \(grant.lockNote)\n主密钥 \(grant.keyName)\n\(keys)\n\(grant.ownerNote)"
     }
 
     private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
@@ -263,14 +263,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func addPreferences(_ config: KeyOtterConfig, startsAtLogin: Bool, to menu: NSMenu) {
-        let durations = addSubmenu("默认预选时长：\(config.grantDuration.title)", to: menu)
+        let durations = addSubmenu("默认预选时长：\(config.grantDurationTitle)", to: menu)
         for duration in GrantDuration.allCases {
             let item = add(duration.title + (duration == .standard ? "（默认）" : ""), #selector(setGrantDuration), to: durations)
-            item.tag = duration.rawValue
+            item.representedObject = duration
             item.state = duration == config.grantDuration ? .on : .off
         }
         durations.addItem(.separator())
         addNote("资产类密钥和写入最长 \(GrantDuration.strictLimit.title)", to: durations)
+
+        let limits = addSubmenu("最长授权上限：\(config.grantLimit.title)", to: menu)
+        for limit in GrantLimit.allCases {
+            let item = add(limit.title + (limit == .standard ? "（默认）" : ""), #selector(setGrantLimit), to: limits)
+            item.representedObject = limit
+            item.state = limit == config.grantLimit ? .on : .off
+        }
+        limits.addItem(.separator())
+        addNote("只用于普通变量的读取；调低后，已有授权按批准时间立即收紧", to: limits)
 
         let scopes = addSubmenu("默认预选范围：\(config.preselectedScope.title)", to: menu)
         for scope in KeyOtterConfig.selectableScopes {
@@ -371,7 +380,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshSync() { service.refreshSync() }
 
-    @objc private func setGrantDuration(_ sender: NSMenuItem) { updateConfig { $0.grantDurationSeconds = sender.tag } }
+    @objc private func setGrantDuration(_ sender: NSMenuItem) {
+        guard let duration = sender.representedObject as? GrantDuration else { return }
+        updateConfig { $0.grantDuration = duration }
+    }
+
+    @objc private func setGrantLimit(_ sender: NSMenuItem) {
+        guard let limit = sender.representedObject as? GrantLimit else { return }
+        updateConfig { $0.maxGrantDuration = limit }
+    }
 
     @objc private func setDefaultScope(_ sender: NSMenuItem) {
         updateConfig { $0.defaultScope = sender.representedObject as? GrantScope }

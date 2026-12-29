@@ -411,7 +411,7 @@ final class KeyMetaWindowTests: XCTestCase {
         let heights = try (1...3).map { height(try vaults(1, $0)) }
         XCTAssertLessThan(heights[0], heights[1])
         XCTAssertLessThan(heights[1], heights[2])
-        XCTAssertLessThan(heights[2], 580)
+        XCTAssertLessThan(heights[2], 608)
         XCTAssertLessThan(height(try vaults(1, 3, description: nil)), heights[2] - 30, "no empty second line")
         XCTAssertEqual(height(try vaults(1, 3, name: nil, description: nil)), heights[2], accuracy: 12)
     }

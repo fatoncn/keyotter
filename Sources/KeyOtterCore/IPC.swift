@@ -73,6 +73,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public let scope: GrantScope
         /// Who is covered, ready to display.
         public let label: String
+        /// 0 when no such process runs right now.
         public let ownerPID: Int32
         public let keyName: String
         /// nil for a vault outside every bound directory.
@@ -80,11 +81,15 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public let vaultPath: String
         public let operation: VaultOperation
         public let keys: [String]
-        /// Until the last key expires.
+        /// Until the last key expires. Means nothing for `isUnlimited`.
         public let secondsLeft: Int
         /// Some keys expire earlier than that.
         public var hasMixedExpiries = false
         public var risk = RiskLevel.standard
+        /// At least one key never expires. Optional, like the next one, so that a message without it can still be read.
+        public var isUnlimited: Bool?
+        /// Approved before the app was restarted; the next read brings it back after Touch ID.
+        public var isDormant: Bool?
     }
     public struct Key: Codable, Equatable, Sendable {
         public let name: String

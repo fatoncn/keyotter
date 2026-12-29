@@ -161,7 +161,10 @@ final class RiskWindowTests: XCTestCase {
     func testWhatEachLevelAllows() {
         let read = request(risk: .standard)
         XCTAssertEqual(allowed(read).scopes, GrantScope.allCases)
-        XCTAssertEqual(allowed(read).durations, GrantDuration.allCases)
+        XCTAssertEqual(allowed(read).durations, [.halfHour, .twoHours, .eightHours, .oneDay, .sevenDays, .ninetyDays])
+        let view = ApprovalView(request: read) { _ in }
+        XCTAssertEqual(view.unavailableReason(GrantDuration.oneYear), "当前偏好限制普通读取最长 90 天")
+        XCTAssertEqual(view.unavailableReason(GrantDuration.always), "当前偏好限制普通读取最长 90 天")
         XCTAssertEqual(read.grantDuration, .sevenDays)
         XCTAssertEqual(read.initialScope, .project)
         XCTAssertNil(ApprovalSummary(read).warning)
@@ -204,6 +207,15 @@ final class RiskWindowTests: XCTestCase {
             NSHostingView(rootView: ApprovalView(request: request(.risk, risk: .asset, lowersRisk: true, project: project), scope: .once) { _ in }).fittingSize.height
         }
         XCTAssertEqual(heights[0], heights[1])
+    }
+
+    /// Two rows of four, in the 480 points between the margins: no label may be cut, not even in bold.
+    func testEveryDurationFitsItsButton() {
+        let font = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .semibold)
+        let cell = (ApprovalView.width - 40 - 4 - 3 * 2) / 4 - 8
+        for duration in GrantDuration.allCases {
+            XCTAssertLessThan((duration.title as NSString).size(withAttributes: [.font: font]).width, cell, duration.title)
+        }
     }
 
     func testNoChoiceMovesTheButtons() {

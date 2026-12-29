@@ -129,13 +129,13 @@ final class ApprovalSummaryTests: XCTestCase {
         let summary = ApprovalSummary(request())
         let texts = [
             (GrantDuration.halfHour, "30 分钟", "30m"), (.twoHours, "2 小时", "2h"), (.eightHours, "8 小时", "8h"), (.oneDay, "24 小时", "24h"),
-            (.sevenDays, "7 天", "7d")
+            (.sevenDays, "7 天", "7d"), (.ninetyDays, "90 天", "90d"), (.oneYear, "365 天", "365d"), (.always, "始终允许", "always")
         ]
         XCTAssertEqual(texts.map(\.0), GrantDuration.allCases)
         for (duration, long, short) in texts {
             for scope in [GrantScope.session, .project, .host] {
-                XCTAssertTrue(summary.note(for: scope, lasting: duration).contains(long + "内"), long)
-                XCTAssertEqual(summary.confirmation(for: scope, lasting: duration), "Touch ID 放行 (\(short))")
+                XCTAssertTrue(summary.note(for: scope, lasting: duration).contains(duration == .always ? "始终允许" : long + "内"), long)
+                XCTAssertEqual(summary.confirmation(for: scope, lasting: duration), "Touch ID 放行 (\(duration == .always ? long : short))")
             }
             XCTAssertEqual(summary.note(for: .once, lasting: duration), "仅放行这一次命令，执行后立即清内存。")
             XCTAssertEqual(summary.confirmation(for: .once, lasting: duration), "Touch ID 单次放行")
@@ -153,6 +153,30 @@ final class ApprovalSummaryTests: XCTestCase {
         }
     }
 
+    func testTheLimitCapsWhatIsPreselectedForReadsOnly() {
+        for limit in GrantLimit.allCases {
+            for preferred in GrantDuration.allCases {
+                let build = { (operation: VaultOperation, risk: RiskLevel) in
+                    let base = self.request()
+                    return ApprovalRequest(
+                        operation: operation, vaults: base.vaults, tier: .dev, risk: risk, command: base.command, chain: base.chain, keyName: "default",
+                        grantDuration: preferred, grantLimit: limit
+                    )
+                }
+                let read = build(.read, .standard)
+                XCTAssertEqual(read.grantDuration, min(preferred, limit.duration))
+                XCTAssertEqual(GrantDuration.allCases.filter(read.allows), GrantDuration.allCases.filter { $0 <= limit.duration })
+                for strict in [build(.read, .asset), build(.write, .standard), build(.write, .asset)] {
+                    XCTAssertEqual(strict.grantDuration, min(preferred, .twoHours))
+                    XCTAssertEqual(GrantDuration.allCases.filter(strict.allows), [.halfHour, .twoHours])
+                }
+            }
+        }
+        XCTAssertEqual(GrantDuration.allCases, GrantDuration.allCases.sorted())
+        XCTAssertEqual(GrantDuration.allCases.map(\.finiteSeconds), [1800, 7200, 28800, 86400, 604_800, 7_776_000, 31_536_000, nil])
+        for duration in GrantDuration.allCases { XCTAssertEqual(GrantDuration(shortName: duration.shortName), duration) }
+    }
+
     func testTimeLeftIsReadable() {
         let text = { (seconds: Int, isMixed: Bool) in
             AgentStatus.Grant(
@@ -166,6 +190,13 @@ final class ApprovalSummaryTests: XCTestCase {
             (90000, "剩 1 天 1 小时"), (604799, "剩 6 天 23 小时"), (604800, "剩 7 天")
         ] { XCTAssertEqual(text(seconds, false), "Claude 会话 · web / dev [A] · " + expected) }
         XCTAssertEqual(text(28800, true), "Claude 会话 · web / dev [A] · 最长剩 8 小时")
+        var endless = grant(["A"], secondsLeft: 0)
+        endless.isUnlimited = true
+        XCTAssertTrue(endless.summary(in: []).hasSuffix(" · 始终允许"))
+        XCTAssertTrue(endless.compactSummary(in: []).hasSuffix(" · 始终允许"))
+        XCTAssertEqual(endless.ownerNote, "PID 7")
+        (endless.hasMixedExpiries, endless.isDormant) = (true, true)
+        XCTAssertTrue(endless.summary(in: []).hasSuffix(" · 待恢复 · 部分始终允许"))
     }
 
     func testPreferredScopeIsUsedUnlessTheCallerAsks() {

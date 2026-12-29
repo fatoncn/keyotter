@@ -8,13 +8,14 @@ public struct MasterKey: Equatable, Sendable {
     public var recipient: String { sealed.recipient }
 }
 
-/// The KeyOtter data directory: `keys/`, `config.json`, `recent.json`, the call log and the agent socket.
+/// The KeyOtter data directory: `keys/`, `config.json`, `recent.json`, `grants.json`, the call log and the agent socket.
 public struct KeyStore: Sendable {
     public let directory: String
     /// Every master key, as `<name>.json`.
     public var keysDirectory: String { directory + "/keys" }
     public var configPath: String { directory + "/config.json" }
     public var recentKeysPath: String { directory + "/recent.json" }
+    public var grantsPath: String { directory + "/grants.json" }
     public var socketPath: String { directory + "/agent.sock" }
     public var auditLog: AuditLog { AuditLog(store: self) }
 
