@@ -245,7 +245,7 @@ Mark secrets that cost money or data when they leak, such as payment keys and pr
 | Stored | In **plain text**, in `.keyotter.json` | Encrypted by SOPS | Encrypted by SOPS |
 | Reading | No prompt, only logged | Approved, for your maximum duration at most (90 days by default) | Approved, for 30 minutes at most |
 | Screen lock, sleep, switching users | Not affected | Grants stay valid | Grants are revoked at once |
-| Restarting KeyOtter or the Mac | Not affected | `project` and `host` reads come back with one Touch ID, others end | Grants end |
+| Restarting KeyOtter or the Mac | Not affected | `project`, `host` and launch agent reads come back with one Touch ID, others end | Grants end |
 | Can be opened to `host` | Needs no grant | Yes | No |
 | Preselected | No prompt | Your preferences for reading, `once` for writing | `once` |
 
@@ -310,11 +310,18 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
 | `session` | One agent session running tests repeatedly | Chosen in the window | Any command in that session |
 | `project` | Several agents or tabs on one project | Chosen in the window | Any process of the same application working inside the project |
 | `host` | Rarely needed; you trust every session in the application | Chosen in the window | Every session in that terminal, editor or orchestrator |
+| 「此启动任务」 (this launch agent, in the place of `host`) | Scheduled and long-running LaunchAgents | Chosen in the window | Every process of that job, until its property list or target script changes |
 
 - Grants cover only the approved variables. Other variables and writes need their own approval.
 - Choose 30 minutes, 24 hours, 7 days, or your current maximum duration (90 days by default, or 365 days / always) in a single row of 4 options in the window. Approving a variable again never shortens an existing grant. "Always" only removes the time limit; everything else below that ends a grant still does.
 - **After a restart**, `project` and `host` grants for reading `standard` variables are still valid, whether KeyOtter was updated or the Mac restarted. When KeyOtter starts, it asks for Touch ID to restore them, once per master key, and wipes each master key right afterwards. With nothing to restore, it does not ask. If you cancel, do not answer or are away, the grants stay saved: the first read asks for one Touch ID instead and also restores the other saved grants of the same master key, or choose 「授权管理与收回 → 立即恢复已保存授权」 (restore saved grants now) in the menu. To turn this off, uncheck 「启动时自动恢复已保存授权」 under 「偏好设置」 (preferences). Neither way shows an approval window, and the remaining time goes on. Grants recognize an application by its code signature, so a terminal or orchestrator may restart or update as well; an ad-hoc signed program needs a new approval for every new build. For shells and interpreters such as `python` or `node` that macOS starts directly, `host` grants end with the process, while `project` grants can be kept.
-- **`asset`** variables always start at `once` and can never be opened to `host`. You can still select `session` or `project` by hand; staying with `once` is recommended.
+- **Launch agents**: when a job from `~/Library/LaunchAgents` or `/Library/LaunchAgents` reads `standard` variables, the fourth choice is 「此启动任务」, and `session` and `project` are not available. The grant is bound to the contents of the property list and of the program or script it runs. Both are compared at every read, and one changed byte means a new approval. After a restart it comes back like the others. Anything that does not meet these conditions can only be approved once:
+  - The job runs a program or a script with a `#!` line, or a script file through `sh`, `bash`, `zsh`, `dash`, `node`, `python` or `ruby`, optionally after `/usr/bin/env NAME=VALUE`, or `keyotter run … -- <command>` itself. Programs and interpreters need absolute paths; a script may be relative to the `WorkingDirectory` in the property list.
+  - No inline code or modules (`bash -c`, `node -e`, `python -m`), nothing that hands over to another program such as `open`, and no `#!/usr/bin/env bash`, which searches `PATH`.
+  - The property list, programs, scripts and their folders belong to you or root and are not writable by group or others. Homebrew's `bin` is usually writable by its group, so programs reached through it do not qualify. Use the interpreter that comes with macOS or one in another folder.
+  - After editing the property list, reload the job with `launchctl`.
+- A background process that has left its terminal or application, for example after `nohup … &`, can only be approved once.
+- **`asset`** variables always start at `once` and can never be opened to `host` or to a launch agent. You can still select `session` or `project` by hand; staying with `once` is recommended.
 - Locking the screen, sleeping or switching users wipes every master key from memory and revokes `asset` and write grants. Approved `standard` reads stay valid.
 - Any change to a vault file, including `git pull` and `keyotter set`, ends its read grants, and the next use asks again.
 - To revoke **everything** at once, open the menu and press `⌘L` (「授权管理与收回 → 收回全部免弹授权（含已保存）」), or run `keyotter revoke --all`, which also works while the app is not running. If the saved grants on disk cannot be updated, both say so: check the permissions of the data directory and try again. `keyotter lock` does the same as locking the screen and keeps `standard` reads.
@@ -380,7 +387,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v1.3.0 && git push origin v1.3.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.4.0 && git push origin v1.4.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 
@@ -390,6 +397,7 @@ KeyOtter keeps plaintext secrets off the disk and out of command-line arguments 
 
 - **The approved command itself.** It can read and print what it receives, and other processes of the same user may see its environment. Any scope wider than `once` lets processes in that scope read the approved variables with any command.
 - **Wide scopes.** `project` relies on the caller's working directory, which any process in the same application can change to; `host` does not tell sessions apart.
+- **What a launch agent's script loads.** 「此启动任务」 is bound to the property list and to the program and script it starts. Other files that the script reads with `source` or `import`, its packages and the shell's own startup files, such as `~/.zshenv`, are not covered. The comparison is with the files on disk; it cannot prove that a process that already runs once read the same.
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `KeyOtter.app` and obtain secrets, or replace `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **Direct changes to levels.** `.keyotter.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `keyotter` asks. Look at this file before merging someone else's changes.
@@ -414,7 +422,7 @@ Local data lives in `~/Library/Application Support/KeyOtter/`:
 
 - `keys/<name>.json`: one file per master key, sealed by this Mac's Secure Enclave and useless on any other machine.
 - `config.json`: the names, directories and master keys of your vault directories under `vaults`, and your preferences. No secrets.
-- `grants.json`: `project` and `host` grants for reading `standard` variables, with vault paths and digests, variable names, the application's signing requirement, project directories, approval times and signatures. No values, master keys or derived keys. Only your user can read it (`0600`), and the app reads it once, when it starts. To revoke grants, use `keyotter revoke --all`. Deleting this file by hand is reliable only while the app is stopped: while it runs, its memory counts, and the next change to a grant writes the file again.
+- `grants.json`: `project`, `host` and launch agent grants for reading `standard` variables, with vault paths and digests, variable names, the application's signing requirement, project directories, the labels, file paths and digests of launch agents, approval times and signatures. No values, master keys or derived keys. Only your user can read it (`0600`), and the app reads it once, when it starts. To revoke grants, use `keyotter revoke --all`. Deleting this file by hand is reliable only while the app is stopped: while it runs, its memory counts, and the next change to a grant writes the file again.
 - `recent.json`: the vaults, names and times of the last 5 quick fills, never their values.
 
 `audit.log` in the same folder lists every read, write, deletion, level change, `keyotter sync`, quick fill, lock and revocation with its time, result, vault, variable names, calling processes, working directory and the name of the program that ran. A sync that deletes something gets a second line once it is confirmed. When the log cannot be written, `keyotter sync` and pushing from the menu are refused; the automatic push after a write goes on. It never contains secret values, command arguments or the text of `--reason`. Only your user can read it (`0600`). It is rotated at 1 MB, keeping one older file, `audit.log.1`, and you can delete both at any time. View it with `keyotter log` or 「其他 → 查看调用日志…」 (Other → View Call Log…) in the menu.
