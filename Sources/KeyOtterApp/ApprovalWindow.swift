@@ -397,16 +397,7 @@ struct ApprovalDetails: View {
                 }
             }
             section("工作目录") { code(request.caller.cwd.map(DisplayText.plain) ?? "无法读取") }
-            if let task = request.caller.task {
-                section("启动任务（LaunchAgent）") {
-                    code("Label：\(DisplayText.plain(task.label))")
-                    file(task.plistPath, task.plistDigest)
-                    ForEach(Array(task.targets.enumerated()), id: \.offset) { _, target in
-                        file(target.declaredPath, target.sha256)
-                        if target.resolvedPath != target.declaredPath { code("链接指向 → " + DisplayText.plain(target.resolvedPath)) }
-                    }
-                }
-            }
+            if let task = request.caller.task { launchAgent(task) }
             section("进程链（由内向外）") {
                 ForEach(Array(request.chain.enumerated()), id: \.offset) { _, node in process(node) }
             }
@@ -428,6 +419,17 @@ struct ApprovalDetails: View {
             if !node.argv.isEmpty { code(DisplayText.command(node.argv)) }
         }
         .padding(.bottom, 4)
+    }
+
+    private func launchAgent(_ task: LaunchAgentBinding) -> some View {
+        section("启动任务（LaunchAgent）") {
+            code("Label：\(DisplayText.plain(task.label))")
+            file(task.plistPath, task.plistDigest)
+            ForEach(Array(task.targets.enumerated()), id: \.offset) { _, target in
+                file(target.declaredPath, target.sha256)
+                if target.resolvedPath != target.declaredPath { code("链接指向 → " + DisplayText.plain(target.resolvedPath)) }
+            }
+        }
     }
 
     private func file(_ path: String, _ digest: Data) -> some View {
