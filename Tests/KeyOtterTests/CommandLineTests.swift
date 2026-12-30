@@ -18,6 +18,7 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
             "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "KeyOtter 启动时请用户用 Touch ID 恢复", "--restore-on-launch <on|off>", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 30 分钟", "--grant-ttl <30m|24h|7d|max>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
             "printf '%s' \"$VAL\" | keyotter set -p", "keyotter risk [-v <密钥库>]", "[--risk <config|standard|asset>]", "资产类标 [asset]", "配置标 [config]", "不要把凭据存成 config", "旧明文仍留在 Git 历史里", "keyotter log [--limit <条数>] [--json]", "不要为了少弹窗把资产类降为 standard", "2 参数错误", "126 无法执行", "127 找不到命令", "透传目标命令自己的退出码",
+            "[--pristine] [--background]", "keyotter run --background … -- <命令>", "不要在末尾加 shell 的 &", "断掉宿主授权链", "在前台等到审批结束", "只输出子进程 PID", "不代表服务已就绪",
         ]
         for rule in rules { XCTAssertTrue(help.stdout.contains(rule), rule) }
         XCTAssertFalse(help.stdout.contains("--scope session"), "agents copy the example, which would override the user's preference")
@@ -302,6 +303,37 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let misplaced = try cli("run", "--file", "a.yaml", "--", "/usr/bin/true", "--reason", "测试")
         XCTAssertEqual(misplaced.status, 2)
         XCTAssertTrue(misplaced.stderr.hasPrefix(missing), misplaced.stderr)
+    }
+
+    func testBackgroundIsAnOptionOfRunOnly() throws {
+        try KeyStore(directory: directory).bind("default", directory)
+        let vault = directory + "/a.yaml"
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", vault, "--risk", "config", "ONE", input: "v").status, 0)
+        let marker = directory + "/started"
+        let run = ["run", "--file", vault, "--reason", "测试"]
+        let tail = ["--", "/usr/bin/touch", marker]
+        let mistakes = [
+            run + ["--background", "--background"] + tail, run + ["--background=1"] + tail, run + ["--background"],
+            ["run", "--file", vault, "--reason", "--background"] + tail, run + ["--only", "--background"] + tail,
+            run + ["--scope", "--background"] + tail, run + ["-v", "--background"] + tail, run + ["--file", "--background"] + tail,
+            ["set", "--file", vault, "--name", "示例", "--background", "TWO"], ["set", "--file", vault, "--name", "--background", "TWO"],
+            ["sync", "--background"], ["list", "--background"], ["status", "--background"], ["keys", "--file", vault, "--background"],
+            ["meta", "--file", vault, "ONE", "--background"], ["risk", "--file", vault, "--background"], ["rm", "--file", vault, "ONE", "--background"],
+            ["config", "--background"], ["log", "--background"], ["lock", "--background"], ["revoke", "--all", "--background"],
+            ["recipient", "--background"], ["init", "-v", "--background", "--vault-dir", directory + "/x"], ["--background"]
+        ]
+        for arguments in mistakes {
+            let output = try start(Self.cliPath, arguments, input: "v")()
+            XCTAssertEqual(output.status, 2, "\(arguments) \(output.stderr.prefix(100))")
+            XCTAssertEqual(output.stdout, "", "\(arguments)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+        XCTAssertEqual(try cli("keys", "--file", vault).stdout, "ONE [config]\n", "nothing was changed")
+
+        // After `--`, it belongs to the command, which stays in the foreground.
+        let passed = try start(Self.cliPath, run + ["--", "/bin/echo", "--background", "x"])()
+        XCTAssertEqual(passed.stdout, "--background x\n", passed.stderr)
+        XCTAssertEqual(passed.status, 0)
     }
 
     /// Only reading for a command needs one.

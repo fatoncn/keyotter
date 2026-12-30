@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import XCTest
 @testable import KeyOtterCore
 
@@ -622,6 +624,244 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(output.status, 126)
         XCTAssertEqual(output.stdout, "")
         XCTAssertTrue(output.stderr.contains("发生变化"), output.stderr)
+    }
+
+    /// The PID that `--background` printed, alone on one line.
+    private func backgroundPID(_ text: String, line: UInt = #line) throws -> pid_t {
+        let pid = try XCTUnwrap(pid_t(text.trimmingCharacters(in: .newlines)), text, line: line)
+        XCTAssertEqual(text, "\(pid)\n", line: line)
+        guard pid > 1, pid != getpid() else { throw KeyOtterError("not a child: \(pid)") }
+        return pid
+    }
+
+    /// launchd reaps it, because the CLI that started it is gone.
+    private func stop(_ pid: pid_t) {
+        if getsid(pid) == pid { kill(-pid, SIGKILL) }
+        waitUntil("background command \(pid) ends") { kill(pid, 0) != 0 && errno == ESRCH }
+    }
+
+    /// Reads until every copy of the write end is closed; nil if that takes too long.
+    private func readToEnd(_ fd: Int32, within seconds: TimeInterval = 10) -> String? {
+        let deadline = monotonicNow() + seconds
+        var (data, buffer) = (Data(), [UInt8](repeating: 0, count: 4096))
+        while monotonicNow() < deadline {
+            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, 100) > 0 else { continue }
+            let count = read(fd, &buffer, buffer.count)
+            guard count > 0 else { return count == 0 ? String(decoding: data, as: UTF8.self) : nil }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return nil
+    }
+
+    /// Every descriptor that is open in another process, with the path behind it if it is a file.
+    private func openFiles(of pid: pid_t) -> [Int32: String] {
+        var list = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &list, Int32(list.count * MemoryLayout<proc_fdinfo>.stride))
+        var result: [Int32: String] = [:]
+        for entry in list.prefix(max(0, Int(size)) / MemoryLayout<proc_fdinfo>.stride) {
+            var info = vnode_fdinfowithpath()
+            let length = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            let found = proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, length) == length
+            result[entry.proc_fd] = found ? withUnsafeBytes(of: &info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } : "?"
+        }
+        return result
+    }
+
+    /// What a tool call does: it captures the output and only returns once all copies of the pipes are closed.
+    func testBackgroundCommandReleasesTheCaller() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "synthetic value"])
+        XCTAssertEqual(symlink("/bin/sh", directory + "/multicall"), 0)
+        // Ends by itself too, in case the test is killed before it can do that.
+        let script = """
+        cat > stdin.copy; if ( : >&"$EXTRA" ) 2>/dev/null; then extra=open; else extra=closed; fi
+        digest=$(printf %s "$ONE" | /usr/bin/shasum -a 256 | cut -d ' ' -f 1)
+        printf '%s\n' "$0" "$PWD" "$MARK" "$extra" "$(wc -c < stdin.copy | tr -d ' ')" "$digest" "$1" > report.tmp; mv report.tmp report
+        i=0; while [ ! -e release ] && [ -d . ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done; : > released
+        """
+        let extra: Int32 = 100
+        var pipes: [[Int32]] = []
+        defer { pipes.joined().filter { $0 >= 0 }.forEach { close($0) } }
+        for _ in 0..<4 {
+            var ends: [Int32] = [-1, -1]
+            XCTAssertEqual(pipe(&ends), 0)
+            ends.forEach { _ = fcntl($0, F_SETFD, FD_CLOEXEC) }
+            pipes.append(ends)
+        }
+        // Proves that the CLI holds the extra pipe, or its end below would mean nothing.
+        let heldWhileAsking = Recorder<Bool>()
+        let reader = pipes[2][0]
+        service.approvals.onPresent = { [approvals = service.approvals] request in
+            guard let request else { return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                var poller = pollfd(fd: reader, events: Int16(POLLIN), revents: 0)
+                heldWhileAsking.append(poll(&poller, 1, 0) == 0)
+                approvals.decide(request.id, .once)
+            }
+        }
+
+        var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addchdir_np(&actions, directory)
+        // An open pipe for stdin: the command has to see the end of its input all the same.
+        for (source, target) in [(pipes[3][0], 0), (pipes[0][1], 1), (pipes[1][1], 2), (pipes[2][1], extra)] {
+            posix_spawn_file_actions_adddup2(&actions, source, target)
+        }
+        let words: [String] = [Self.cliPath, "run", "--background", "--file", path, "--reason", "测试", "--", "./multicall", "-c", script, "./multicall", "--background"]
+        let variables: [String] = ["KEYOTTER_DATA_DIR=" + directory, "PATH=/usr/bin:/bin", "MARK=kept", "ONE=inherited", "EXTRA=\(extra)"]
+        var argv = words.map { strdup($0) } + [nil]
+        var envp = variables.map { strdup($0) } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var caller: pid_t = 0
+        XCTAssertEqual(posix_spawn(&caller, Self.cliPath, &actions, nil, &argv, &envp), 0)
+        for index in 0..<3 {
+            close(pipes[index][1])
+            pipes[index][1] = -1
+        }
+
+        let output = readToEnd(pipes[0][0], within: 30)
+        let pid = try backgroundPID(XCTUnwrap(output, "stdout stays open"))
+        defer { stop(pid) }
+        XCTAssertEqual(readToEnd(pipes[1][0]), "", "stderr stays open")
+        XCTAssertEqual(readToEnd(pipes[2][0]), "", "the extra pipe stays open")
+        var status: Int32 = -1
+        XCTAssertEqual(waitpid(caller, &status, 0), caller)
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(heldWhileAsking.values, [true])
+        XCTAssertNotEqual(pid, caller)
+        XCTAssertEqual(presented.values.count, 0, "answered by this test")
+
+        waitUntil("report") { access(directory + "/report", F_OK) == 0 }
+        XCTAssertEqual(kill(pid, 0), 0, "still running")
+        XCTAssertEqual(getsid(pid), pid)
+        XCTAssertEqual(getpgid(pid), pid)
+        XCTAssertEqual(openFiles(of: pid), [0: "/dev/null", 1: "/dev/null", 2: "/dev/null"])
+        let digest = SHA256.hash(data: Data("synthetic value".utf8)).map { String(format: "%02x", $0) }.joined()
+        let report = try String(contentsOfFile: directory + "/report", encoding: .utf8)
+        XCTAssertEqual(report.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init),
+                       ["./multicall", directory, "kept", "closed", "0", digest, "--background"])
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/released"))
+        XCTAssertTrue(FileManager.default.createFile(atPath: directory + "/release", contents: nil))
+        waitUntil("the command goes on by itself") { access(directory + "/released", F_OK) == 0 }
+    }
+
+    /// The CLI asks while it is still a child of its caller, which a shell's `&` would not guarantee.
+    func testBackgroundCommandUsesExistingGrants() throws {
+        try startService(deciding: .once)
+        try makeDirectories("web/src", "other")
+        for (scope, elsewhere) in [(GrantScope.session, nil), (.project, "web/src"), (.host, "other")] {
+            let name = scope.rawValue
+            let path = try vault(name + ".env", ["ONE": "v"])
+            decide(.allow(scope))
+            let before = presented.values.count
+            let marker = directory + "/" + name + ".started"
+            let read = ["run", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]
+            let background = ["run", "--background", "--file", path, "--reason", "测试", "--", "/usr/bin/touch", marker]
+            // Only a session grant needs the same session.
+            var output = try worker(elsewhere == nil ? [read, background] : [read], in: directory + "/web")
+            XCTAssertEqual(output.stderr, "", name)
+            if let elsewhere { output = try worker([background], in: directory + "/" + elsewhere) }
+            XCTAssertEqual(output.stderr, "", name)
+            _ = try backgroundPID(output.stdout)
+            waitUntil(name) { access(marker, F_OK) == 0 }
+            XCTAssertEqual(presented.values.count, before + 1, name)
+        }
+        // The other way round: what is approved for a background command covers the next one.
+        let path = try vault("first.env", ["ONE": "v"])
+        decide(.session)
+        let before = presented.values.count
+        let read = ["run", "--background", "--file", path, "--reason", "测试", "--", "/usr/bin/true"]
+        XCTAssertEqual(try worker([read, read]).stdout.split(separator: "\n").count, 2)
+        XCTAssertEqual(presented.values.count, before + 1)
+        let chain = try XCTUnwrap(presented.values.last).chain.map(\.name)
+        XCTAssertEqual(chain.count, 3, "\(chain)")
+        XCTAssertEqual([chain.first, chain.last], ["keyotter", "Host"], "unbroken up to the host")
+    }
+
+    func testBackgroundCommandEnvironment() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "v", "NODE_OPTIONS": "from-vault"])
+        let hostile = ["BASH_ENV": "/evil", "PYTHONPATH": "/evil", "NODE_OPTIONS": "/evil", "MARK": "kept"]
+        // Names only, except for whether the vault's value won.
+        let script = #"/usr/bin/env | /usr/bin/cut -d = -f 1 > "$0.tmp"; [ "$NODE_OPTIONS" = from-vault ] && echo won >> "$0.tmp"; /bin/mv "$0.tmp" "$0""#
+        func names(_ options: [String], _ name: String) throws -> [String] {
+            let report = directory + "/" + name
+            let arguments = ["run", "--background", "--file", path, "--reason", "测试"] + options + ["--", "/bin/sh", "-c", script, report]
+            let output = try start(Self.cliPath, arguments, environment: hostile)()
+            XCTAssertEqual(output.status, 0, output.stderr)
+            _ = try backgroundPID(output.stdout)
+            waitUntil(name) { access(report, F_OK) == 0 }
+            return try String(contentsOfFile: report, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+        let inherited = try names([], "inherited")
+        for name in ["ONE", "NODE_OPTIONS", "MARK", "PATH", "won"] { XCTAssertEqual(inherited.filter { $0 == name }.count, 1, name) }
+        XCTAssertFalse(inherited.contains("BASH_ENV") || inherited.contains("PYTHONPATH"))
+        // The shell adds these three itself.
+        let pristine = try names(["--pristine", "--only", "ONE"], "pristine")
+        XCTAssertEqual(Set(pristine).subtracting(["PWD", "SHLVL", "_"]), ["ONE"])
+        XCTAssertEqual(presented.values.last?.pristine, true)
+    }
+
+    func testBackgroundCommandThatCannotStart() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "secretvalue"])
+        let marker = directory + "/started"
+        func run(_ command: String..., status: Int32, saying text: String, line: UInt = #line) throws {
+            let output = try start(Self.cliPath, ["run", "--background", "--file", path, "--reason", "测试", "--"] + command)()
+            XCTAssertEqual(output.status, status, output.stderr, line: line)
+            XCTAssertEqual(output.stdout, "", line: line)
+            XCTAssertTrue(output.stderr.hasPrefix("keyotter: ") && output.stderr.contains(text), output.stderr, line: line)
+            XCTAssertFalse(output.stderr.contains("secretvalue"), line: line)
+        }
+        try run("no-such-program", status: 127, saying: "找不到可执行的命令")
+        XCTAssertEqual(presented.values.count, 0, "refused before anyone is asked")
+
+        for (name, text) in [("orphan", "#!/nonexistent/interpreter\n"), ("plain", "no program\n")] {
+            try text.write(toFile: directory + "/" + name, atomically: true, encoding: .utf8)
+            XCTAssertEqual(chmod(directory + "/" + name, 0o755), 0)
+        }
+        try run(directory + "/orphan", status: 127, saying: "解释器不存在")
+        try run(directory + "/plain", status: 126, saying: String(cString: strerror(ENOEXEC)))
+
+        decide(.deny)
+        try run("/usr/bin/touch", marker, status: 1, saying: "拒绝")
+
+        let link = directory + "/tool"
+        XCTAssertEqual(symlink("/usr/bin/true", link), 0)
+        service.approvals.onPresent = { [approvals = service.approvals] request in
+            guard let request else { return }
+            unlink(link)
+            symlink("/usr/bin/touch", link)
+            approvals.decide(request.id, .once)
+        }
+        try run(link, marker, status: 126, saying: "发生变化")
+        usleep(200_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "nothing was started")
+    }
+
+    /// With and without the app, which `config` variables do not need.
+    func testBackgroundCommandWithConfigVariables() throws {
+        try startService(deciding: .deny)
+        try KeyStore(directory: directory).bind("default", directory)
+        let path = directory + "/a.yaml"
+        XCTAssertEqual(try cli("set", "--name", "示例", "--file", path, "--risk", "config", "REGION", input: "eu").status, 0)
+        for name in ["with", "without"] {
+            if name == "without" { service.stop() }
+            let report = directory + "/" + name
+            let output = try cli(
+                "run", "--background", "--file", path, "--reason", "测试", "--", "/bin/sh", "-c", #"echo "$REGION" > "$0.tmp"; mv "$0.tmp" "$0""#, report
+            )
+            XCTAssertEqual(output.status, 0, output.stderr)
+            _ = try backgroundPID(output.stdout)
+            waitUntil(name) { access(report, F_OK) == 0 }
+            XCTAssertEqual(try String(contentsOfFile: report, encoding: .utf8), "eu\n")
+            let reads = try KeyStore(directory: directory).auditLog.entries(limit: 100).events.filter { $0.action == .read }
+            XCTAssertEqual(reads.count, name == "with" ? 1 : 2, "logged")
+        }
+        XCTAssertEqual(presented.values.count, 0)
     }
 
     func testLockFromTheCommandLineIsReported() throws {
