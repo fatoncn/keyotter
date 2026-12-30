@@ -285,8 +285,8 @@ public struct LaunchAgentInspector: Sendable {
 
         init?(_ name: String) {
             switch name {
-            case "sh", "bash", "zsh", "dash": self = .shell
-            case "node": self = .node
+            case "sh", "bash", "rbash", "zsh", "dash": self = .shell
+            case "node", "nodejs": self = .node
             case "python": self = .python
             case "ruby": self = .ruby
             default: return nil
@@ -296,18 +296,22 @@ public struct LaunchAgentInspector: Sendable {
 
     /// Programs that run whatever other program their arguments, or their own settings, name.
     private static let launchers: Set = [
-        "open", "osascript", "launchctl", "sudo", "su", "doas", "env", "nohup", "nice", "time", "timeout", "gtimeout", "login", "xargs", "find", "script", "expect",
-        "caffeinate", "arch", "taskpolicy", "sandbox-exec", "ssh", "screen", "tmux", "make", "npm", "npx", "pnpm", "yarn", "uv", "uvx", "pipx", "docker", "swift",
-        "volta-shim", "asdf", "mise", "pyenv", "rbenv", "keyotter"
+        "open", "osascript", "launchctl", "sudo", "su", "doas", "env", "genv", "nohup", "nice", "time", "gtime", "timeout", "gtimeout", "login", "xargs", "find",
+        "script", "expect", "caffeinate", "arch", "taskpolicy", "sandbox-exec", "ssh", "screen", "tmux", "make", "npm", "npx", "pnpm", "yarn", "uv", "uvx", "pipx",
+        "docker", "swift", "xcrun", "shortcuts", "automator", "busybox", "volta-shim", "asdf", "mise", "pyenv", "rbenv", "keyotter"
     ]
     /// Good for a script that names one of them in its first line, but nothing is known about their options.
-    private static let otherInterpreters: Set = ["csh", "tcsh", "ksh", "fish", "perl", "php", "lua", "luajit", "java", "bun", "deno", "awk", "tclsh"]
+    private static let otherInterpreters: Set = [
+        "csh", "tcsh", "ksh", "fish", "perl", "php", "lua", "luajit", "java", "jshell", "bun", "deno", "awk", "gawk", "nawk", "mawk",
+        "tclsh", "wish", "pwsh", "rscript", "julia", "nu", "electron", "tsx", "ts-node", "pypy"
+    ]
 
-    /// Without a version: "python" for `python3.13`.
+    /// Without a version or build suffix: "python" for `python3.13`, `python3.13t`, `pythonw3.13`, `python3-intel64`, `python3-arm64`.
     private static func name(ofProgram path: String) -> String {
-        let name = (path as NSString).lastPathComponent.lowercased()
-        let end = name.lastIndex { !($0.isNumber || ".-@".contains($0)) }
-        return end.map { String(name[...$0]) } ?? name
+        let raw = (path as NSString).lastPathComponent.lowercased()
+        if raw.wholeMatch(of: #/pythonw?(?:\d+(?:\.\d+)*)?t?(?:-(?:intel64|arm64|32|64))?/#) != nil { return "python" }
+        let end = raw.lastIndex { !($0.isNumber || ".-@".contains($0)) }
+        return end.map { String(raw[...$0]) } ?? raw
     }
 
     /// What the program is called, as named and behind its links.
@@ -345,6 +349,10 @@ public struct LaunchAgentInspector: Sendable {
         guard let interpreter = interpreters.first else {
             if head.starts(with: Data("#!".utf8)) { return [file] + (try interpreterOfScript(head)) }
             guard Self.isMachO(head) else { throw KeyOtterError("启动任务的程序既不是本机程序，也没有写明解释器") }
+            let baseNames = [file.declaredPath, file.resolvedPath].map { ($0 as NSString).lastPathComponent }
+            guard !baseNames.contains(where: SessionAnchor.isGeneric) else {
+                throw KeyOtterError("启动任务通过「\(DisplayText.plain((program as NSString).lastPathComponent))」转交执行，无法确定实际运行的文件")
+            }
             return [file]
         }
         guard interpreters.count == 1, Self.isMachO(head) else { throw KeyOtterError("无法确定启动任务使用的解释器") }
@@ -364,16 +372,26 @@ public struct LaunchAgentInspector: Sendable {
         else { throw unsupported }
         var words = line.split { $0 == " " || $0 == "\t" }.map(String.init)
         guard let first = words.first, first.hasPrefix("/"), words.count <= 2 else { throw unsupported }
-        if canonicalPath(first) == "/usr/bin/env" {
-            guard Self.isApple("/usr/bin/env") else { throw unsupported }
+        let (firstFile, firstHead) = try lock(first, isProgram: true)
+        let (file, interpHead): (LaunchAgentTargetFile, Data)
+        if firstFile.resolvedPath == "/usr/bin/env" {
+            guard Self.isApple(firstFile.resolvedPath) else { throw unsupported }
             words.removeFirst()
+            guard let path = words.first, path.hasPrefix("/") else { throw unsupported }
+            (file, interpHead) = try lock(path, isProgram: true)
+        } else {
+            (file, interpHead) = (firstFile, firstHead)
         }
-        guard let path = words.first, path.hasPrefix("/") else { throw unsupported }
-        let (file, head) = try lock(path, isProgram: true)
         let names = Self.names(file)
-        guard Self.isMachO(head), names.isDisjoint(with: Self.launchers) else { throw unsupported }
-        let isKnown = words.count == 1 || names.compactMap(Interpreter.init).contains { $0.switches.contains(words[1]) }
-        guard isKnown else { throw unsupported }
+        guard Self.isMachO(interpHead), names.isDisjoint(with: Self.launchers) else { throw unsupported }
+        if words.count == 2 {
+            let interpreters = Set(names.compactMap(Interpreter.init))
+            guard names.isDisjoint(with: Self.otherInterpreters),
+                  interpreters.count == 1,
+                  Interpreter(Self.name(ofProgram: file.resolvedPath)) == interpreters.first,
+                  interpreters.first!.switches.contains(words[1])
+            else { throw unsupported }
+        }
         return Self.lockedInterpreter(file)
     }
 

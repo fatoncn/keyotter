@@ -426,6 +426,56 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
         XCTAssertThrowsError(try binding("com.example.yes", [jobs + "/l8"]), "nine links")
     }
 
+    func testShebangConsistencyLaunchersAndInterpreterVariants() throws {
+        let job = try script("job.sh")
+
+        // 1. Symlink to /usr/bin/env inside an untrusted directory in shebang must be refused.
+        let untrustedDir = trustedRoot + "/untrusted_env"
+        try FileManager.default.createDirectory(atPath: untrustedDir, withIntermediateDirectories: true)
+        let envLink = untrustedDir + "/env"
+        XCTAssertEqual(symlink("/usr/bin/env", envLink), 0)
+        XCTAssertEqual(chmod(untrustedDir, 0o777), 0)
+        defer { _ = chmod(untrustedDir, 0o755) }
+        let badEnvScript = try script("bad_env.sh", "#!\(envLink) /bin/bash\nexit 0\n")
+        XCTAssertThrowsError(try binding("com.example.badenv", [badEnvScript]), "untrusted env symlink in shebang must be refused")
+
+        // 2. Shebang symlink confusion: `sh -> /usr/bin/ruby` with `-e` (and `sh -> /usr/bin/perl` with `-e`) must be refused.
+        let rubyAsSh = jobs + "/sh"
+        XCTAssertEqual(symlink("/usr/bin/ruby", rubyAsSh), 0)
+        let confusedRuby = try script("confused_ruby.sh", "#!\(rubyAsSh) -e\nexit 0\n")
+        XCTAssertThrowsError(try binding("com.example.confused.ruby", [confusedRuby]), "sh->ruby with -e must be refused")
+
+        let perlAsSh = jobs + "/bash"
+        XCTAssertEqual(symlink("/usr/bin/perl", perlAsSh), 0)
+        let confusedPerl = try script("confused_perl.sh", "#!\(perlAsSh) -e\nexit 0\n")
+        XCTAssertThrowsError(try binding("com.example.confused.perl", [confusedPerl]), "bash->perl with -e must be refused")
+
+        // 3. Native macOS delegators and newly added launchers / otherInterpreters must be refused.
+        for path in ["/usr/bin/xcrun", "/usr/bin/shortcuts", "/usr/bin/automator"] where FileManager.default.fileExists(atPath: path) {
+            XCTAssertThrowsError(try binding("com.example.launcher", [path, "bash", job]), "\(path) must be refused")
+        }
+        let stub = try program("stub")
+        for blockedName in ["xcrun", "shortcuts", "automator", "genv", "gtime", "busybox", "pwsh", "gawk", "tsx", "ts-node", "pypy3", "python-custom"] {
+            let link = jobs + "/" + blockedName
+            XCTAssertEqual(symlink(stub, link), 0)
+            XCTAssertThrowsError(try binding("com.example.blocked.\(blockedName)", [link, job]), "\(blockedName) must be refused")
+        }
+
+        // 4. Interpreter variants: accept script (locking both interpreter and script), refuse inline flag.
+        let variants: [(name: String, inlineFlag: String)] = [
+            ("python3.13t", "-c"), ("python3-intel64", "-c"), ("python3-arm64", "-c"), ("pythonw", "-c"), ("pythonw3.13", "-c"),
+            ("nodejs", "-e"), ("rbash", "-c")
+        ]
+        for (variant, inlineFlag) in variants {
+            let bin = jobs + "/" + variant
+            try FileManager.default.copyItem(atPath: stub, toPath: bin)
+            XCTAssertEqual(chmod(bin, 0o755), 0)
+            let accepted = try binding("com.example.var.\(variant)", [bin, job])
+            XCTAssertEqual(accepted.targets.map(\.declaredPath), [bin, job], "\(variant) must lock both interpreter and script")
+            XCTAssertThrowsError(try binding("com.example.var.\(variant).inline", [bin, inlineFlag, "1"]), "\(variant) \(inlineFlag) 1 must be refused")
+        }
+    }
+
     func testThePropertyListItselfMustBeSafe() throws {
         let command = ["/bin/bash", try script("job.sh")]
         let path = try plist("com.example.job", command)
