@@ -825,27 +825,79 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         XCTAssertEqual([chain.first, chain.last], ["keyotter", "Host"], "unbroken up to the host")
     }
 
+    /// A program that reports how it was started. A shell would not do: it merges variables of the same name, and hides which
+    /// of them `getenv` finds. Writes names and hashes only, never a value, which could span several lines.
+    private func buildProbe() throws -> String {
+        let probe = directory + "/probe"
+        try #"""
+        #include <CommonCrypto/CommonDigest.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        extern char **environ;
+        static void hash(FILE *out, const char *name) {
+            const char *value = getenv(name);
+            unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+            if (!value) return;
+            CC_SHA256(value, (CC_LONG)strlen(value), digest);
+            fprintf(out, "hash %s ", name);
+            for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) fprintf(out, "%02x", digest[i]);
+            fputc('\n', out);
+        }
+        int main(int argc, char **argv) {
+            char temporary[1024];
+            const char *report = argv[argc - 1];
+            snprintf(temporary, sizeof temporary, "%s.tmp", report);
+            FILE *out = fopen(temporary, "w");
+            if (!out) return 1;
+            for (char **entry = environ; *entry; entry++) fprintf(out, "name %.*s\n", (int)strcspn(*entry, "="), *entry);
+            hash(out, "ONE");
+            hash(out, "NODE_OPTIONS");
+            return fclose(out) || rename(temporary, report);
+        }
+        """#.write(toFile: probe + ".c", atomically: true, encoding: .utf8)
+        let built = try start("/usr/bin/clang", ["-o", probe, probe + ".c"])()
+        XCTAssertEqual(built.status, 0, built.stderr)
+        return probe
+    }
+
     func testBackgroundCommandEnvironment() throws {
         try startService(deciding: .once)
         let path = try vault("a.env", ["ONE": "v", "NODE_OPTIONS": "from-vault"])
-        let hostile = ["BASH_ENV": "/evil", "PYTHONPATH": "/evil", "NODE_OPTIONS": "/evil", "MARK": "kept"]
-        // Names only, except for whether the vault's value won.
-        let script = #"/usr/bin/env | /usr/bin/cut -d = -f 1 > "$0.tmp"; [ "$NODE_OPTIONS" = from-vault ] && echo won >> "$0.tmp"; /bin/mv "$0.tmp" "$0""#
-        func names(_ options: [String], _ name: String) throws -> [String] {
+        let probe = try buildProbe()
+        // Nothing of the environment that the tests run in, which may hold real secrets.
+        let synthetic = [
+            "KEYOTTER_DATA_DIR": directory, "PATH": "/usr/bin:/bin", "MARK": "kept", "ONE": "inherited", "NODE_OPTIONS": "/evil",
+            "BASH_ENV": "/evil", "PYTHONPATH": "/evil", "MULTI": "first\nSYNTHETIC_CONTINUATION=second"
+        ]
+        func report(_ options: [String], _ name: String) throws -> (names: [String], hashes: [String]) {
             let report = directory + "/" + name
-            let arguments = ["run", "--background", "--file", path, "--reason", "测试"] + options + ["--", "/bin/sh", "-c", script, report]
-            let output = try start(Self.cliPath, arguments, environment: hostile)()
-            XCTAssertEqual(output.status, 0, output.stderr)
-            _ = try backgroundPID(output.stdout)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Self.cliPath)
+            process.arguments = ["run", "--background", "--file", path, "--reason", "测试"] + options + ["--", probe, report]
+            process.environment = synthetic
+            let stdout = Pipe()
+            process.standardOutput = stdout
+            try process.run()
+            _ = try backgroundPID(String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0, name)
             waitUntil(name) { access(report, F_OK) == 0 }
-            return try String(contentsOfFile: report, encoding: .utf8).split(separator: "\n").map(String.init)
+            let text = try String(contentsOfFile: report, encoding: .utf8)
+            for absent in ["SYNTHETIC_CONTINUATION", "BASH_ENV", "PYTHONPATH"] { XCTAssertFalse(text.contains(absent), "\(name) \(absent)") }
+            let lines = text.split(separator: "\n").map(String.init)
+            return (lines.filter { $0.hasPrefix("name ") }.map { String($0.dropFirst(5)) }, lines.filter { $0.hasPrefix("hash ") })
         }
-        let inherited = try names([], "inherited")
-        for name in ["ONE", "NODE_OPTIONS", "MARK", "PATH", "won"] { XCTAssertEqual(inherited.filter { $0 == name }.count, 1, name) }
-        XCTAssertFalse(inherited.contains("BASH_ENV") || inherited.contains("PYTHONPATH"))
-        // The shell adds these three itself.
-        let pristine = try names(["--pristine", "--only", "ONE"], "pristine")
-        XCTAssertEqual(Set(pristine).subtracting(["PWD", "SHLVL", "_"]), ["ONE"])
+        let hash = { (name: String, value: String) -> String in
+            "hash \(name) " + SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let inherited = try report([], "inherited")
+        for name in ["ONE", "NODE_OPTIONS", "MARK", "PATH", "MULTI"] { XCTAssertEqual(inherited.names.filter { $0 == name }.count, 1, name) }
+        XCTAssertEqual(inherited.hashes, [hash("ONE", "v"), hash("NODE_OPTIONS", "from-vault")])
+
+        let pristine = try report(["--pristine", "--only", "ONE"], "pristine")
+        XCTAssertEqual(pristine.names, ["ONE"])
+        XCTAssertEqual(pristine.hashes, [hash("ONE", "v")])
         XCTAssertEqual(presented.values.last?.pristine, true)
     }
 
