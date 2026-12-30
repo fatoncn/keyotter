@@ -1220,6 +1220,9 @@ public final class AgentService: @unchecked Sendable {
 
     // MARK: Restoring saved grants
 
+    /// No process has this identity, so that the host's signature decides who may use a saved grant.
+    private static let nobody = ProcessIdentity(pid: 0, startSec: 0, startUsec: 0)
+
     /// The saved grants that this caller may use for the vaults of its request, or nil unless they cover all of it.
     /// - Returns: also which of them it takes. The others would spare the next request another Touch ID.
     private func usableRecords(
@@ -1230,7 +1233,7 @@ public final class AgentService: @unchecked Sendable {
         guard !hosts.isEmpty else { return nil }
         let config = try store.loadConfig()
         applyPreferences(config)
-        guard let caller = currentCaller(request, peer, hosts), let host = caller.host, !caller.hostRequirements.isEmpty else { return nil }
+        guard let caller = currentCaller(request, peer, hosts), !caller.hostRequirements.isEmpty else { return nil }
         let (files, seal) = (try currentFiles(request, vaults, config), sealed.digest)
         for file in files {
             guard file.isCurrent, try store.key(toOpen: file.file, config: config).key == MasterKey(name: request.keyName, sealed: sealed) else { return nil }
@@ -1243,7 +1246,7 @@ public final class AgentService: @unchecked Sendable {
                 let usable = persisted.records.filter {
                     $0.vaultPath == file.path && $0.keyName == request.keyName && $0.recipient == sealed.recipient && $0.seal == seal
                         && TimeInterval($0.issued) <= wall && $0.remaining(now: now, wall: wall) > 0
-                        && caller.isCovered(by: $0.target(owner: host.identity), requirement: $0.host)
+                        && caller.isCovered(by: $0.target(owner: Self.nobody), requirement: $0.host)
                 }
                 for (key, level) in file.levels {
                     let covering = usable.filter { $0.key == key }
@@ -1521,9 +1524,8 @@ public final class AgentService: @unchecked Sendable {
         try withValid(needed, generation) { valid, now, wall in
             for record in valid where needed.contains(record.recordID) {
                 guard let value = values[record.key] else { continue }
-                // No process has this identity. The host's signature decides who may use the grant.
                 policy.add(
-                    record.target(owner: ProcessIdentity(pid: 0, startSec: 0, startUsec: 0)),
+                    record.target(owner: Self.nobody),
                     label: Self.label(of: record, program: programs[record.host]?.name), keyName: record.keyName,
                     vaultName: record.vaultName, vaultPath: record.vaultPath, operation: .read, keys: [record.key],
                     lifetime: record.remaining(now: now, wall: wall), vaultDigest: record.vaultDigest, values: [record.key: SecretBuffer(text: value)],

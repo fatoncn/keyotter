@@ -359,6 +359,21 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         try assertRead(windows: 0, unseals: 1)
     }
 
+    /// Having a saved grant of its own for a vault does not let a program use those of the others.
+    func testASavedGrantOfAnotherHostIsNotUsed() throws {
+        decide(.allow(.host, .ninetyDays))
+        let first = try XCTUnwrap(host)
+        try assertRead(windows: 1, unseals: 1)
+        host = try launch(program("otherhost"))
+        try assertRead("TWO", windows: 1, unseals: 1)
+        try restart()
+        decide(.once)
+        try assertRead("ONE", windows: 1, unseals: 1, "given to the first one")
+        host = first
+        try assertRead("TWO", windows: 1, unseals: 1, "given to the second one")
+        try assertRead("ONE", windows: 0, unseals: 1)
+    }
+
     func testAProjectGrantEndsAtItsDirectory() throws {
         try assertRead(windows: 1, unseals: 1)
         for isRestarted in [false, true] {
