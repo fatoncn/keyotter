@@ -748,6 +748,50 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         waitUntil("the command goes on by itself") { access(directory + "/released", F_OK) == 0 }
     }
 
+    /// The command runs all the same, so this must not look like a failure to start it.
+    func testBackgroundCommandSurvivesACallerThatStoppedReading() throws {
+        try startService(deciding: .once)
+        let path = try vault("a.env", ["ONE": "v"])
+        let marker = directory + "/started"
+        var ends: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&ends), 0)
+        ends.forEach { _ = fcntl($0, F_SETFD, FD_CLOEXEC) }
+        let reader = ends[0]
+        let closed = Recorder<Int32>()
+        service.approvals.onPresent = { [approvals = service.approvals] request in
+            guard let request else { return }
+            closed.append(close(reader))
+            approvals.decide(request.id, .once)
+        }
+
+        var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, ends[1], STDOUT_FILENO)
+        // As in a shell, whatever the test runner does with the signal.
+        var attributes = posix_spawnattr_t(nil as OpaquePointer?)
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        var signals = sigset_t()
+        sigemptyset(&signals)
+        sigaddset(&signals, SIGPIPE)
+        posix_spawnattr_setsigdefault(&attributes, &signals)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF))
+        let words: [String] = [Self.cliPath, "run", "--background", "--file", path, "--reason", "测试", "--", "/usr/bin/touch", marker]
+        var argv = words.map { strdup($0) } + [nil]
+        let variables: [String] = ["KEYOTTER_DATA_DIR=" + directory, "PATH=/usr/bin:/bin"]
+        var envp = variables.map { strdup($0) } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var caller: pid_t = 0
+        XCTAssertEqual(posix_spawn(&caller, Self.cliPath, &actions, &attributes, &argv, &envp), 0)
+        close(ends[1])
+        var status: Int32 = -1
+        XCTAssertEqual(waitpid(caller, &status, 0), caller)
+        XCTAssertEqual(status, 0, "a signal or an exit code")
+        XCTAssertEqual(closed.values, [0], "before the PID was written")
+        waitUntil("the command ran") { access(marker, F_OK) == 0 }
+    }
+
     /// The CLI asks while it is still a child of its caller, which a shell's `&` would not guarantee.
     func testBackgroundCommandUsesExistingGrants() throws {
         try startService(deciding: .once)

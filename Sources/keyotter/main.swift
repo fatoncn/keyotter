@@ -737,12 +737,14 @@ func launchInBackground(_ executable: ResolvedExecutable, _ command: [String], _
     var environment: [UnsafeMutablePointer<CChar>?] = []
     while let entry = environ[environment.count] { environment.append(entry) }
     var secrets: [UnsafeMutableBufferPointer<CChar>] = []
-    defer {
+    func wipe() {
         for secret in secrets {
             if let base = secret.baseAddress { memset_s(base, secret.count, 0, secret.count) }
             secret.deallocate()
         }
+        secrets = []
     }
+    defer { wipe() }
     // Put together in place, because a Swift string of the two could not be wiped.
     for (name, value) in values {
         let entry = UnsafeMutableBufferPointer<CChar>.allocate(capacity: name.utf8.count + value.utf8.count + 2)
@@ -757,10 +759,14 @@ func launchInBackground(_ executable: ResolvedExecutable, _ command: [String], _
     var pid: pid_t = 0
     try requireCurrent(executable)
     let status = posix_spawn(&pid, executable.launchPath, &actions, &attributes, &arguments, &environment)
+    wipe()
     guard status == 0 else {
         let reason = status == ENOENT ? "文件或脚本指定的解释器不存在" : String(cString: strerror(status))
         throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: status == ENOENT ? 127 : 126)
     }
+    // A caller that no longer reads must not turn a command that runs into a failure. Set only now, because the command
+    // would inherit it.
+    signal(SIGPIPE, SIG_IGN)
     print(pid)
     fflush(stdout)
 }
