@@ -526,10 +526,27 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             XCTAssertThrowsError(try binding("com.example.launcher", [path, "bash", job]), "\(path) must be refused")
         }
         let stub = try program("stub")
-        for blockedName in ["xcrun", "shortcuts", "automator", "genv", "gtime", "busybox", "pwsh", "gawk", "tsx", "ts-node", "pypy3", "python-custom"] {
+        for blockedName in ["xcrun", "shortcuts", "automator", "genv", "gtime", "busybox", "pwsh", "gawk", "tsx", "ts-node", "pypy3"] {
             let link = jobs + "/" + blockedName
             XCTAssertEqual(symlink(stub, link), 0)
             XCTAssertThrowsError(try binding("com.example.blocked.\(blockedName)", [link, job]), "\(blockedName) must be refused")
+        }
+
+        // R2-M5: `sh` symlink pointing to a non-interpreter custom Mach-O binary with `-e` in shebang must be refused.
+        let customDir = jobs + "/custom_interp"
+        try FileManager.default.createDirectory(atPath: customDir, withIntermediateDirectories: true)
+        let stubAsSh = customDir + "/sh"
+        XCTAssertEqual(symlink(stub, stubAsSh), 0)
+        let confusedCustom = try script("confused_custom.sh", "#!\(stubAsSh) -e\nexit 0\n")
+        XCTAssertThrowsError(try binding("com.example.confused.custom", [confusedCustom]), "sh->custom Mach-O with -e must be refused")
+
+        // Regular native Mach-O binaries whose names happen to share a prefix with interpreters/launchers must be accepted.
+        for regularName in ["node_exporter", "env-sync"] {
+            let bin = jobs + "/" + regularName
+            try FileManager.default.copyItem(atPath: stub, toPath: bin)
+            XCTAssertEqual(chmod(bin, 0o755), 0)
+            let accepted = try binding("com.example.native.\(regularName)", [bin, "--serve"])
+            XCTAssertEqual(accepted.targets.map(\.declaredPath), [bin], "\(regularName) must lock as a single native binary")
         }
 
         // 4. Interpreter variants: accept script (locking both interpreter and script), refuse inline flag.

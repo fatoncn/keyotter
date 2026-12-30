@@ -369,10 +369,6 @@ public struct LaunchAgentInspector: Sendable {
         guard let interpreter = interpreters.first else {
             if head.starts(with: Data("#!".utf8)) { return [file] + (try interpreterOfScript(head)) }
             guard Self.isMachO(head) else { throw KeyOtterError("启动任务的程序既不是本机程序，也没有写明解释器") }
-            let baseNames = [file.declaredPath, file.resolvedPath].map { ($0 as NSString).lastPathComponent }
-            guard !baseNames.contains(where: SessionAnchor.isGeneric) else {
-                throw KeyOtterError("启动任务通过「\(DisplayText.plain((program as NSString).lastPathComponent))」转交执行，无法确定实际运行的文件")
-            }
             return [file]
         }
         guard interpreters.count == 1, Self.isMachO(head) else { throw KeyOtterError("无法确定启动任务使用的解释器") }
@@ -440,7 +436,7 @@ public struct LaunchAgentInspector: Sendable {
         return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && isTrustedTarget(info)
     }
 
-    /// Follows links one at a time, checking every ancestor directory along the way and of the final canonical path.
+    /// Follows links one at a time, checking every ancestor directory along the way.
     private static func resolve(_ path: String) throws -> String {
         var (pending, current, hops) = (Array(path.split(separator: "/").reversed()).map(String.init), "", 0)
         while let part = pending.popLast() {
@@ -463,9 +459,7 @@ public struct LaunchAgentInspector: Sendable {
                 continue
             }
             hops += 1
-            guard hops <= 8, isTrustedDirectory(current.isEmpty ? "/" : current) else {
-                throw KeyOtterError("启动任务的符号链接过多，或所在目录的属主或权限不安全：\(DisplayText.path(path))")
-            }
+            guard hops <= 8 else { throw KeyOtterError("启动任务的符号链接过多：\(DisplayText.path(path))") }
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
             guard readlink(next, &buffer, buffer.count - 1) > 0 else { throw KeyOtterError.posix("读取符号链接") }
             let target = String(cString: buffer)
@@ -474,13 +468,6 @@ public struct LaunchAgentInspector: Sendable {
         }
         // On a case-insensitive volume, the spelling of the file itself.
         guard let resolved = canonicalPath(current.isEmpty ? "/" : current) else { throw KeyOtterError("启动任务的文件不存在或无法读取：\(DisplayText.path(path))") }
-        var ancestor = (resolved as NSString).deletingLastPathComponent
-        while ancestor != "/" && !ancestor.isEmpty {
-            guard isTrustedDirectory(ancestor) else { throw KeyOtterError("启动任务所在目录的属主或权限不安全：\(DisplayText.path(path))") }
-            let parent = (ancestor as NSString).deletingLastPathComponent
-            if parent == ancestor { break }
-            ancestor = parent
-        }
         return resolved
     }
 
@@ -488,7 +475,6 @@ public struct LaunchAgentInspector: Sendable {
     private func lock(_ path: String, isProgram: Bool) throws -> (file: LaunchAgentTargetFile, head: Data) {
         let resolved = try Self.resolve(path)
         let name = "启动任务的文件 \(DisplayText.path(path))"
-        guard Self.isTrustedDirectory((resolved as NSString).deletingLastPathComponent) else { throw KeyOtterError("\(name) 所在目录的属主或权限不安全") }
         let file = try OpenFile(open(resolved, OpenFile.flags), name, maximumSize: 256 << 20, owners: [0, geteuid()], allowsAdminGroupWrite: true)
         guard !isProgram || file.info.st_mode & 0o111 != 0 else { throw KeyOtterError("\(name) 不可执行") }
         let (digest, head) = try file.read(keeping: 512)
