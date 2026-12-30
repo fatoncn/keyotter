@@ -338,14 +338,20 @@ public struct LaunchAgentInspector: Sendable {
 
     // MARK: Files
 
+    /// Strict owner-only write check for property lists and LaunchAgents directories.
     private static func isTrusted(_ info: stat, _ owners: Set<uid_t>) -> Bool { owners.contains(info.st_uid) && info.st_mode & 0o022 == 0 }
+
+    /// Target files and their ancestor directories: never world-writable, and group-writable only for `wheel` (0) or `admin` (80).
+    static func isTrustedTarget(_ info: stat, owners: Set<uid_t> = [0, geteuid()]) -> Bool {
+        owners.contains(info.st_uid) && (info.st_mode & 0o002) == 0 && ((info.st_mode & 0o020) == 0 || info.st_gid == 0 || info.st_gid == 80)
+    }
 
     private static func isTrustedDirectory(_ path: String) -> Bool {
         var info = stat()
-        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && isTrusted(info, [0, geteuid()])
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && isTrustedTarget(info)
     }
 
-    /// Follows links one at a time. Nobody else may be able to replace one of them.
+    /// Follows links one at a time, checking every ancestor directory along the way and of the final canonical path.
     private static func resolve(_ path: String) throws -> String {
         var (pending, current, hops) = (Array(path.split(separator: "/").reversed()).map(String.init), "", 0)
         while let part = pending.popLast() {
@@ -354,10 +360,17 @@ public struct LaunchAgentInspector: Sendable {
                 current = current.isEmpty ? "" : String(current[..<(current.lastIndex(of: "/") ?? current.startIndex)])
                 continue
             }
+            let next = current + "/" + part
             var info = stat()
-            guard lstat(current + "/" + part, &info) == 0 else { throw KeyOtterError("启动任务的文件不存在或无法读取：\(DisplayText.path(path))") }
-            guard info.st_mode & S_IFMT == S_IFLNK else {
-                current += "/" + part
+            guard lstat(next, &info) == 0 else { throw KeyOtterError("启动任务的文件不存在或无法读取：\(DisplayText.path(path))") }
+            let kind = info.st_mode & S_IFMT
+            if kind == S_IFDIR {
+                guard isTrustedTarget(info) else { throw KeyOtterError("启动任务所在目录的属主或权限不安全：\(DisplayText.path(path))") }
+                current = next
+                continue
+            }
+            guard kind == S_IFLNK else {
+                current = next
                 continue
             }
             hops += 1
@@ -365,13 +378,20 @@ public struct LaunchAgentInspector: Sendable {
                 throw KeyOtterError("启动任务的符号链接过多，或所在目录的属主或权限不安全：\(DisplayText.path(path))")
             }
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
-            guard readlink(current + "/" + part, &buffer, buffer.count - 1) > 0 else { throw KeyOtterError.posix("读取符号链接") }
+            guard readlink(next, &buffer, buffer.count - 1) > 0 else { throw KeyOtterError.posix("读取符号链接") }
             let target = String(cString: buffer)
             if target.hasPrefix("/") { current = "" }
             pending += target.split(separator: "/").reversed().map(String.init)
         }
         // On a case-insensitive volume, the spelling of the file itself.
         guard let resolved = canonicalPath(current.isEmpty ? "/" : current) else { throw KeyOtterError("启动任务的文件不存在或无法读取：\(DisplayText.path(path))") }
+        var ancestor = (resolved as NSString).deletingLastPathComponent
+        while ancestor != "/" && !ancestor.isEmpty {
+            guard isTrustedDirectory(ancestor) else { throw KeyOtterError("启动任务所在目录的属主或权限不安全：\(DisplayText.path(path))") }
+            let parent = (ancestor as NSString).deletingLastPathComponent
+            if parent == ancestor { break }
+            ancestor = parent
+        }
         return resolved
     }
 
@@ -380,10 +400,14 @@ public struct LaunchAgentInspector: Sendable {
         let resolved = try Self.resolve(path)
         let name = "启动任务的文件 \(DisplayText.path(path))"
         guard Self.isTrustedDirectory((resolved as NSString).deletingLastPathComponent) else { throw KeyOtterError("\(name) 所在目录的属主或权限不安全") }
-        let file = try OpenFile(open(resolved, OpenFile.flags), name, maximumSize: 256 << 20, owners: [0, geteuid()])
+        let file = try OpenFile(open(resolved, OpenFile.flags), name, maximumSize: 256 << 20, owners: [0, geteuid()], allowsAdminGroupWrite: true)
         guard !isProgram || file.info.st_mode & 0o111 != 0 else { throw KeyOtterError("\(name) 不可执行") }
         let (digest, head) = try file.read(keeping: 512)
         guard try Self.resolve(path) == resolved else { throw KeyOtterError("\(name) 在核实期间发生变化") }
+        var after = stat()
+        guard lstat(resolved, &after) == 0, (after.st_dev, after.st_ino) == (file.info.st_dev, file.info.st_ino) else {
+            throw KeyOtterError("\(name) 在核实期间发生变化")
+        }
         return (LaunchAgentTargetFile(declaredPath: path, resolvedPath: resolved, sha256: digest), head)
     }
 
@@ -409,11 +433,13 @@ public struct LaunchAgentInspector: Sendable {
         private let handle: FileHandle
 
         /// - Parameter fd: as `open` returned it.
-        init(_ fd: Int32, _ name: String, maximumSize: Int64, owners: Set<uid_t>) throws {
+        init(_ fd: Int32, _ name: String, maximumSize: Int64, owners: Set<uid_t>, allowsAdminGroupWrite: Bool = false) throws {
             guard fd >= 0 else { throw KeyOtterError.posix("打开\(name)") }
             (handle, self.name) = (FileHandle(fileDescriptor: fd, closeOnDealloc: true), name)
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize, isTrusted(info, owners) else {
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize,
+                  allowsAdminGroupWrite ? isTrustedTarget(info, owners: owners) : isTrusted(info, owners)
+            else {
                 throw KeyOtterError("\(name) 不是普通文件、过大，或属主或权限不安全")
             }
             self.info = info

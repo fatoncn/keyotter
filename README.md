@@ -339,7 +339,7 @@ keyotter keys -p webapp -e dev --desc                           # 变量名、�
 - **启动任务**：`~/Library/LaunchAgents` 或 `/Library/LaunchAgents` 里的 plist 启动的任务读取普通变量时，第四档显示为「此启动任务」，另外两档不可选。授权锁定 plist 和目标程序、脚本的内容，每次读取都重新核对；改动任何一个字节，就要重新批准。重启后的恢复方式与上一条相同。要满足这些条件，否则只能「仅本次」：
   - plist 直接执行程序或带 `#!` 的脚本，或者用 `sh`、`bash`、`zsh`、`dash`、`node`、`python`、`ruby` 执行一个脚本文件，前面可以加 `/usr/bin/env 变量=值`，也可以直接写 `keyotter run … -- <命令>`。程序和解释器都写绝对路径，脚本写绝对路径，或写相对 plist 里 `WorkingDirectory` 的路径。
   - 不用内联代码或模块（`bash -c`、`node -e`、`python -m`），不用 `open` 等转交执行，脚本首行不用 `#!/usr/bin/env bash` 这种按 `PATH` 查找的写法。
-  - plist、程序、脚本和它们所在的目录只归你或 root 所有，同组和其他用户不能写。Homebrew 的 `bin` 目录通常允许同组写入，经由它的程序不满足这一条，可以换用系统自带的解释器或其他目录里的程序。
+  - plist 及 LaunchAgents 目录只归你或 root 所有，同组和其他用户均不可写；目标程序、脚本及路径上的各级目录只归你或 root 所有，其他用户与非管理员组不可写（允许 `/Applications`、`/opt/homebrew/bin` 等管理员组 `0775` 目录，不允许 `/tmp` 或 `staff` 等非管理员组可写目录）。
   - 改过 plist 后，要先用 `launchctl` 重新加载任务。
 - 脱离了终端或应用的后台进程，例如 `nohup … &` 留下的，只能「仅本次」。
 - **资产类密钥**总是预选「仅本次」，且不能放行给整个应用或启动任务。「当前会话」和「当前项目」仍可手动选择，建议保持「仅本次」。

@@ -51,20 +51,57 @@ private final class FakeLaunchd: @unchecked Sendable {
 
 final class LaunchAgentGrantTests: PersistedGrantTestCase {
     private let launchd = FakeLaunchd()
-    private var home: String { directory + "/home" }
+    private var trustedRoot = ""
+    private var home: String { trustedRoot + "/home" }
     private var folder: String { home + "/Library/LaunchAgents" }
-    private var systemFolder: String { directory + "/system/Library/LaunchAgents" }
-    private var jobs: String { directory + "/jobs" }
+    private var systemFolder: String { trustedRoot + "/system/Library/LaunchAgents" }
+    private var jobs: String { trustedRoot + "/jobs" }
+    private var testCLIPath: String { trustedRoot + "/bin/keyotter" }
     private let top = processNode(1, 0, "/sbin/launchd", start: 0)
 
     override var launchAgents: LaunchAgentInspector {
-        LaunchAgentInspector(home: home, systemDirectory: systemFolder, systemOwner: geteuid(), cliPath: Self.cliPath) { [launchd] in try launchd.answer($0) }
+        LaunchAgentInspector(home: home, systemDirectory: systemFolder, systemOwner: geteuid(), cliPath: testCLIPath) { [launchd] in try launchd.answer($0) }
+    }
+
+    private static func makeTrustedTestDirectory() throws -> String {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        guard length > 0, length < buffer.count else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard let base = canonicalPath(String(cString: buffer)) else { throw KeyOtterError("无法解析用户临时目录") }
+        var template = Array((base + "/ko-la-XXXXXX").utf8CString)
+        return try template.withUnsafeMutableBufferPointer { ptr in
+            guard let start = ptr.baseAddress, mkdtemp(start) != nil else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return String(cString: start)
+        }
     }
 
     override func setUpWithError() throws {
+        trustedRoot = try Self.makeTrustedTestDirectory()
+        for path in [folder, systemFolder, jobs, trustedRoot + "/bin"] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        if FileManager.default.fileExists(atPath: Self.cliPath) {
+            try FileManager.default.copyItem(atPath: Self.cliPath, toPath: testCLIPath)
+        }
         try super.setUpWithError()
-        for path in [folder, systemFolder, jobs] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
         decide(.allow(.host, .ninetyDays))
+    }
+
+    override func tearDownWithError() throws {
+        defer { if !trustedRoot.isEmpty { try? FileManager.default.removeItem(atPath: trustedRoot) } }
+        try super.tearDownWithError()
+    }
+
+    override func program(_ name: String, build: Int = 0) throws -> String {
+        let folder = trustedRoot + "/build\(build)"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let source = folder + "/\(name).c"
+        try "#include <unistd.h>\nint build = \(build);\nint main(void) { for (;;) pause(); return build; }\n".write(toFile: source, atomically: true, encoding: .utf8)
+        let output = try start("/usr/bin/cc", ["-o", folder + "/" + name, source])()
+        XCTAssertEqual(output.status, 0, output.stderr)
+        return folder + "/" + name
     }
 
     // MARK: Helpers
@@ -133,7 +170,7 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             ("shebang", [job], [job]),
             ("interpreter", ["/bin/bash", "-e", job, "x"], [job]),
             ("env", ["/usr/bin/env", "MODE=a b", "N=1", node, app], [node, app]),
-            ("keyotter", [Self.cliPath, "run", "--file", file, "--reason", "测试", "--", node, app], [node, app])
+            ("keyotter", [testCLIPath, "run", "--file", file, "--reason", "测试", "--", node, app], [node, app])
         ]
     }
 
@@ -338,7 +375,7 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             ["/usr/bin/env", "bash", job], ["/usr/bin/env", "-S", "/bin/bash " + job], ["/usr/bin/env", "BASH_ENV=/x", "/bin/bash", job], ["/usr/bin/env", "A=1"],
             ["/usr/bin/env", "/usr/bin/env", "/usr/bin/env", "/usr/bin/env", "/usr/bin/env", job],
             [jobs + "/wrapped.sh"], [jobs + "/two.sh"], [jobs + "/trace.sh"], [jobs + "/text"], [jobs + "/open.sh"], ["job.sh"], ["/bin/bash", "job.sh"], ["/bin/bash", jobs],
-            [Self.cliPath, "run", "--file", "x", "--", "node", job], [Self.cliPath, "run", "--file", "x"], [Self.cliPath, "status", "--", job], [Self.cliPath, "run", "--", "/bin/sh", "-c", "1"]
+            [testCLIPath, "run", "--file", "x", "--", "node", job], [testCLIPath, "run", "--file", "x"], [testCLIPath, "status", "--", job], [testCLIPath, "run", "--", "/bin/sh", "-c", "1"]
         ]
         for command in refused { XCTAssertThrowsError(try binding("com.example.no", command), command.joined(separator: " ")) }
         for (name, value) in [
@@ -406,6 +443,81 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
         XCTAssertEqual(rename(folder, home + "/moved"), 0)
         XCTAssertEqual(symlink(home + "/moved", folder), 0)
         XCTAssertThrowsError(try launchAgents.inspect(path, label: "com.example.job"), "a folder that is a link")
+    }
+
+    func testAncestorAndGroupWritePermissions() throws {
+        let safeScript = try script("safe.sh")
+
+        // 1. /tmp/<0755 sub>/job.sh must be refused because /private/tmp is world-writable (01777).
+        let tmpSub = directory + "/sub0755"
+        try FileManager.default.createDirectory(atPath: tmpSub, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(tmpSub, 0o755), 0)
+        let tmpJob = tmpSub + "/job.sh"
+        try "#!/bin/sh\nexit 0\n".write(toFile: tmpJob, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(tmpJob, 0o755), 0)
+        XCTAssertThrowsError(try binding("com.example.tmp", [tmpJob]), "/tmp ancestor must be refused")
+        XCTAssertThrowsError(try binding("com.example.tmp.wd", ["/bin/bash", "job.sh"], ["WorkingDirectory": tmpSub]), "/tmp WorkingDirectory must be refused")
+
+        // 2. <0777 ancestor>/<0755 parent>/job.sh must be refused.
+        let openAncestor = trustedRoot + "/open0777"
+        let cleanParent = openAncestor + "/parent0755"
+        try FileManager.default.createDirectory(atPath: cleanParent, withIntermediateDirectories: true)
+        let nestedJob = cleanParent + "/job.sh"
+        try "#!/bin/sh\nexit 0\n".write(toFile: nestedJob, atomically: true, encoding: .utf8)
+        XCTAssertEqual([chmod(openAncestor, 0o777), chmod(cleanParent, 0o755), chmod(nestedJob, 0o755)], [0, 0, 0])
+        defer { _ = chmod(openAncestor, 0o755) }
+        XCTAssertThrowsError(try binding("com.example.open", [nestedJob]), "0777 ancestor must be refused")
+        XCTAssertThrowsError(try binding("com.example.open.wd", ["/bin/bash", "job.sh"], ["WorkingDirectory": cleanParent]), "0777 ancestor WorkingDirectory must be refused")
+
+        // 3. 0775 with staff (gid 20) must be refused for both target parent and symlink parent.
+        let staffDir = trustedRoot + "/staff0775"
+        let staffLinkDir = trustedRoot + "/stafflink0775"
+        try FileManager.default.createDirectory(atPath: staffDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: staffLinkDir, withIntermediateDirectories: true)
+        let staffJob = staffDir + "/job.sh"
+        try "#!/bin/sh\nexit 0\n".write(toFile: staffJob, atomically: true, encoding: .utf8)
+        let staffLink = staffLinkDir + "/link.sh"
+        XCTAssertEqual(symlink(safeScript, staffLink), 0)
+        XCTAssertEqual(chown(staffDir, uid_t(bitPattern: -1), 20), 0)
+        XCTAssertEqual(chown(staffLinkDir, uid_t(bitPattern: -1), 20), 0)
+        XCTAssertEqual([chmod(staffDir, 0o775), chmod(staffLinkDir, 0o775), chmod(staffJob, 0o755)], [0, 0, 0])
+        XCTAssertThrowsError(try binding("com.example.staff.target", [staffJob]), "0775 staff target parent must be refused")
+        XCTAssertThrowsError(try binding("com.example.staff.link", [staffLink]), "0775 staff symlink parent must be refused")
+        XCTAssertEqual([chmod(staffDir, 0o755), chmod(staffLinkDir, 0o755)], [0, 0])
+
+        // 4. 0775 with admin (gid 80) is accepted for targets/ancestors, but never for LaunchAgents dir or plist.
+        let adminDir = trustedRoot + "/admin0775"
+        try FileManager.default.createDirectory(atPath: adminDir, withIntermediateDirectories: true)
+        let adminJob = adminDir + "/job.sh"
+        try "#!/bin/sh\nexit 0\n".write(toFile: adminJob, atomically: true, encoding: .utf8)
+        if chown(adminDir, uid_t(bitPattern: -1), 80) == 0, chown(adminJob, uid_t(bitPattern: -1), 80) == 0 {
+            XCTAssertEqual([chmod(adminDir, 0o775), chmod(adminJob, 0o775)], [0, 0])
+            XCTAssertNoThrow(try binding("com.example.admin", [adminJob]), "0775 admin target must be accepted")
+            // LaunchAgents directory and plist remain strictly 0o022 == 0 even when owned by admin group.
+            if chown(folder, uid_t(bitPattern: -1), 80) == 0 {
+                let plistPath = try plist("com.example.admin.strict", [adminJob])
+                XCTAssertEqual(chmod(folder, 0o775), 0)
+                XCTAssertThrowsError(try launchAgents.inspect(plistPath, label: "com.example.admin.strict"), "LaunchAgents dir stays strict 0o022 == 0")
+                XCTAssertEqual(chmod(folder, 0o755), 0)
+                if chown(plistPath, uid_t(bitPattern: -1), 80) == 0 {
+                    XCTAssertEqual(chmod(plistPath, 0o664), 0)
+                    XCTAssertThrowsError(try launchAgents.inspect(plistPath, label: "com.example.admin.strict"), "plist file stays strict 0o022 == 0")
+                    XCTAssertEqual(chmod(plistPath, 0o644), 0)
+                }
+            }
+        }
+        // Unit-level verification of wheel (0), admin (80), staff (20), and world-writable modes.
+        var info = stat()
+        info.st_uid = geteuid()
+        for (gid, mode, expected) in [
+            (gid_t(0), mode_t(0o775), true), (gid_t(80), mode_t(0o775), true), (gid_t(80), mode_t(0o664), true),
+            (gid_t(20), mode_t(0o775), false), (gid_t(20), mode_t(0o664), false),
+            (gid_t(0), mode_t(0o777), false), (gid_t(80), mode_t(0o777), false), (gid_t(0), mode_t(0o666), false)
+        ] {
+            info.st_gid = gid
+            info.st_mode = S_IFDIR | mode
+            XCTAssertEqual(LaunchAgentInspector.isTrustedTarget(info), expected, "gid=\(gid) mode=\(String(mode, radix: 8))")
+        }
     }
 
     // MARK: Whose process it is
