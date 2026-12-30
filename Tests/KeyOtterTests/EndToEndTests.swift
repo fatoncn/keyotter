@@ -673,11 +673,12 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         try startService(deciding: .once)
         let path = try vault("a.env", ["ONE": "synthetic value"])
         XCTAssertEqual(symlink("/bin/sh", directory + "/multicall"), 0)
+        // Without an argument after the script, `$0` is the name that the shell was started by.
         // Ends by itself too, in case the test is killed before it can do that.
         let script = """
         cat > stdin.copy; if ( : >&"$EXTRA" ) 2>/dev/null; then extra=open; else extra=closed; fi
         digest=$(printf %s "$ONE" | /usr/bin/shasum -a 256 | cut -d ' ' -f 1)
-        printf '%s\n' "$0" "$PWD" "$MARK" "$extra" "$(wc -c < stdin.copy | tr -d ' ')" "$digest" "$1" > report.tmp; mv report.tmp report
+        printf '%s\n' "$0" "$PWD" "$MARK" "$extra" "$(wc -c < stdin.copy | tr -d ' ')" "$digest" > report.tmp; mv report.tmp report
         i=0; while [ ! -e release ] && [ -d . ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done; : > released
         """
         let extra: Int32 = 100
@@ -709,7 +710,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         for (source, target) in [(pipes[3][0], 0), (pipes[0][1], 1), (pipes[1][1], 2), (pipes[2][1], extra)] {
             posix_spawn_file_actions_adddup2(&actions, source, target)
         }
-        let words: [String] = [Self.cliPath, "run", "--background", "--file", path, "--reason", "测试", "--", "./multicall", "-c", script, "./multicall", "--background"]
+        let words: [String] = [Self.cliPath, "run", "--background", "--file", path, "--reason", "测试", "--", "./multicall", "-c", script]
         let variables: [String] = ["KEYOTTER_DATA_DIR=" + directory, "PATH=/usr/bin:/bin", "MARK=kept", "ONE=inherited", "EXTRA=\(extra)"]
         var argv = words.map { strdup($0) } + [nil]
         var envp = variables.map { strdup($0) } + [nil]
@@ -741,7 +742,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
         let digest = SHA256.hash(data: Data("synthetic value".utf8)).map { String(format: "%02x", $0) }.joined()
         let report = try String(contentsOfFile: directory + "/report", encoding: .utf8)
         XCTAssertEqual(report.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init),
-                       ["./multicall", directory, "kept", "closed", "0", digest, "--background"])
+                       ["./multicall", directory, "kept", "closed", "0", digest])
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/released"))
         XCTAssertTrue(FileManager.default.createFile(atPath: directory + "/release", contents: nil))
@@ -850,6 +851,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             snprintf(temporary, sizeof temporary, "%s.tmp", report);
             FILE *out = fopen(temporary, "w");
             if (!out) return 1;
+            for (int i = 0; i < argc - 1; i++) fprintf(out, "argument %s\n", argv[i]);
             for (char **entry = environ; *entry; entry++) fprintf(out, "name %.*s\n", (int)strcspn(*entry, "="), *entry);
             hash(out, "ONE");
             hash(out, "NODE_OPTIONS");
@@ -864,7 +866,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
     func testBackgroundCommandEnvironment() throws {
         try startService(deciding: .once)
         let path = try vault("a.env", ["ONE": "v", "NODE_OPTIONS": "from-vault"])
-        let probe = try buildProbe()
+        XCTAssertEqual(symlink(try buildProbe(), directory + "/multicall"), 0)
         // Nothing of the environment that the tests run in, which may hold real secrets.
         let synthetic = [
             "KEYOTTER_DATA_DIR": directory, "PATH": "/usr/bin:/bin", "MARK": "kept", "ONE": "inherited", "NODE_OPTIONS": "/evil",
@@ -874,7 +876,8 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             let report = directory + "/" + name
             let process = Process()
             process.executableURL = URL(fileURLWithPath: Self.cliPath)
-            process.arguments = ["run", "--background", "--file", path, "--reason", "测试"] + options + ["--", probe, report]
+            process.arguments = ["run", "--background", "--file", path, "--reason", "测试"] + options + ["--", "./multicall", "--background", report]
+            process.currentDirectoryURL = URL(fileURLWithPath: directory)
             process.environment = synthetic
             let stdout = Pipe()
             process.standardOutput = stdout
@@ -886,6 +889,7 @@ final class EndToEndTests: TemporaryDirectoryTestCase {
             let text = try String(contentsOfFile: report, encoding: .utf8)
             for absent in ["SYNTHETIC_CONTINUATION", "BASH_ENV", "PYTHONPATH"] { XCTAssertFalse(text.contains(absent), "\(name) \(absent)") }
             let lines = text.split(separator: "\n").map(String.init)
+            XCTAssertEqual(lines.filter { $0.hasPrefix("argument ") }, ["argument ./multicall", "argument --background"], "as typed")
             return (lines.filter { $0.hasPrefix("name ") }.map { String($0.dropFirst(5)) }, lines.filter { $0.hasPrefix("hash ") })
         }
         let hash = { (name: String, value: String) -> String in
