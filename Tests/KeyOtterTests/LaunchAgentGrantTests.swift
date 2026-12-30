@@ -700,7 +700,25 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             ("bad header", { $0.replacingOccurrences(of: "/com.example.appjob = {", with: "/com.example.other = {") }),
             ("pid mismatch", { $0.replacingOccurrences(of: "\tpid = 600", with: "\tpid = 601") }),
             ("forged second type", { $0.replacingOccurrences(of: "=> value", with: "=> v\n\t}\n\ttype = Application") }),
-            ("embedded newline in arguments", { $0.replacingOccurrences(of: "\(job)\n", with: "\(job)\nevil\n") })
+            ("embedded newline in arguments", { $0.replacingOccurrences(of: "\(job)\n", with: "\(job)\nevil\n") }),
+            ("PoC-A nested block open before dangerous env", { $0.replacingOccurrences(of: "=> value", with: "=> v\n\tfoo = {\n\t\tBASH_ENV => /evil.sh") }),
+            ("PoC-B premature close before dangerous env", { $0.replacingOccurrences(of: "=> value", with: "=> v\n\t}\n\t\tBASH_ENV => /evil.sh") }),
+            ("PoC-C submitted by injected in env", { $0.replacingOccurrences(of: "=> value", with: "=> v\n\tsubmitted by fake") }),
+            ("PoC-D premature close inside arguments", { $0.replacingOccurrences(of: "\(job)\n", with: "\(job)\n\t}\n\tevil_line\n") }),
+            ("R2-M4 unclosed trailing arguments block", { _ in
+                """
+                gui/\(geteuid())/com.example.appjob = {
+                \tpath = \(self.launchd.plistPath)
+                \ttype = LaunchAgent
+                \tstate = running
+                \tworking directory = \(self.jobs)
+                \tpid = 600
+                \tprogram = /bin/bash
+                \targuments = {
+                \t\t/bin/bash
+                \t\t\(job)
+                """
+            })
         ]
         for (name, edit) in appEdits {
             launchd.edit = edit

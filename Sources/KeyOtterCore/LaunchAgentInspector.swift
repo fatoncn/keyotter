@@ -75,6 +75,7 @@ public struct LaunchAgentInspector: Sendable {
         var arguments: [[String]] = []
         var hasInvalidArguments = false
         var hasDangerousEnvironment = false
+        var isMalformed = false
     }
     private struct Definition {
         let digest: Data
@@ -169,12 +170,13 @@ public struct LaunchAgentInspector: Sendable {
         if types != ["LaunchAgent"] {
             return (types.contains("LaunchAgent") || types.count != 1) ? .failed("任务状态与调用方不符", job: job) : .notLaunchAgent
         }
-        if lines.contains(where: { $0.hasPrefix("\tsubmitted by") }) { return .notLaunchAgent }
+        if lines.contains(where: { $0.hasPrefix("\tsubmitted by") }) { return .failed("任务状态与调用方不符", job: job) }
         if parsed.hasDangerousEnvironment {
             return .failed("系统已加载的启动任务包含会改变实际执行内容的环境变量", job: job)
         }
         // Something that a job controls, such as a variable with a line break in it, could imitate a field. Then there are two.
-        guard !parsed.hasInvalidArguments,
+        guard !parsed.isMalformed,
+              !parsed.hasInvalidArguments,
               parsed.fields["state"] == ["running"],
               parsed.fields["pid"] == [String(pid)],
               let path = parsed.fields["path"], path.count == 1,
@@ -192,36 +194,54 @@ public struct LaunchAgentInspector: Sendable {
         data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    private static let environmentBlocks: Set = ["environment", "inherited environment", "default environment"]
     private static let topLevelFields: Set = ["type", "state", "pid", "path", "program", "working directory"]
 
     /// The few fields of interest, with every value they appear with. One inside a block counts as an empty value, which nothing accepts.
     private static func parse(_ lines: ArraySlice<String>) -> Parsed {
         var parsed = Parsed()
         var block: String?
+        var seenBlocks = Set<String>()
         for line in lines {
             if line == "\t}" {
-                block = nil
-            } else if block == "arguments" {
-                if line.hasPrefix("\t\t") {
-                    parsed.arguments[parsed.arguments.count - 1].append(String(line.dropFirst(2)))
-                } else {
-                    parsed.hasInvalidArguments = true
+                if block == nil { parsed.isMalformed = true } else { block = nil }
+                continue
+            }
+            if let current = block {
+                if current == "arguments" {
+                    if line.hasPrefix("\t\t") {
+                        parsed.arguments[parsed.arguments.count - 1].append(String(line.dropFirst(2)))
+                    } else {
+                        parsed.hasInvalidArguments = true
+                    }
+                } else if line.hasPrefix("\t\t"), let separator = line.range(of: " => ") {
+                    let name = String(line[..<separator.lowerBound].dropFirst(2))
+                    if SanitizedEnvironment.isDangerous(name) { parsed.hasDangerousEnvironment = true }
                 }
-            } else if let current = block, environmentBlocks.contains(current), line.hasPrefix("\t\t"), let separator = line.range(of: " => ") {
+                if line.hasPrefix("\t"), !line.hasPrefix("\t\t") {
+                    if line.hasSuffix(" = {") {
+                        parsed.isMalformed = true
+                    } else if let separator = line.range(of: " = ") {
+                        let name = String(line[..<separator.lowerBound].dropFirst())
+                        if topLevelFields.contains(name) { parsed.fields[name, default: []].append("") }
+                    }
+                }
+                continue
+            }
+            if line.hasPrefix("\t\t"), let separator = line.range(of: " => ") {
                 let name = String(line[..<separator.lowerBound].dropFirst(2))
                 if SanitizedEnvironment.isDangerous(name) { parsed.hasDangerousEnvironment = true }
             } else if line.hasPrefix("\t"), !line.hasPrefix("\t\t"), let separator = line.range(of: " = ") {
                 let (name, value) = (String(line[..<separator.lowerBound].dropFirst()), String(line[separator.upperBound...]))
                 if value == "{" {
+                    if !seenBlocks.insert(name).inserted { parsed.isMalformed = true }
                     block = name
                     if name == "arguments" { parsed.arguments.append([]) }
                 } else if topLevelFields.contains(name) {
-                    parsed.fields[name, default: []].append(block == nil ? value : "")
+                    parsed.fields[name, default: []].append(value)
                 }
             }
         }
-        if block == "arguments" { parsed.hasInvalidArguments = true }
+        if block != nil { parsed.isMalformed = true }
         return parsed
     }
 
