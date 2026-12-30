@@ -325,6 +325,7 @@ struct ApprovalView: View {
 
     func unavailableReason(_ option: GrantScope) -> String {
         if let oneTimeReason { return oneTimeReason }
+        if let reason = summary.launchReason(against: option) { return reason }
         if option == .host, request.risk == .asset { return "资产类密钥禁止授予整个宿主范围" }
         return option == .project ? "当前工作目录不是独立项目目录" : ""
     }
@@ -396,6 +397,16 @@ struct ApprovalDetails: View {
                 }
             }
             section("工作目录") { code(request.caller.cwd.map(DisplayText.plain) ?? "无法读取") }
+            if let task = request.caller.task {
+                section("启动任务（LaunchAgent）") {
+                    code("Label：\(DisplayText.plain(task.label))")
+                    file(task.plistPath, task.plistDigest)
+                    ForEach(Array(task.targets.enumerated()), id: \.offset) { _, target in
+                        file(target.declaredPath, target.sha256)
+                        if target.resolvedPath != target.declaredPath { code("链接指向 → " + DisplayText.plain(target.resolvedPath)) }
+                    }
+                }
+            }
             section("进程链（由内向外）") {
                 ForEach(Array(request.chain.enumerated()), id: \.offset) { _, node in process(node) }
             }
@@ -405,7 +416,7 @@ struct ApprovalDetails: View {
     private func process(_ node: ProcessNode) -> some View {
         let role: String? = switch node.identity {
         case request.caller.anchor?.identity: "当前会话"
-        case request.caller.host?.identity: "宿主"
+        case request.caller.host?.identity: request.caller.task == nil ? "宿主" : "启动任务"
         default: nil
         }
         return VStack(alignment: .leading, spacing: 2) {
@@ -417,6 +428,10 @@ struct ApprovalDetails: View {
             if !node.argv.isEmpty { code(DisplayText.command(node.argv)) }
         }
         .padding(.bottom, 4)
+    }
+
+    private func file(_ path: String, _ digest: Data) -> some View {
+        code("\(DisplayText.plain(path))\nSHA-256 \(digest.prefix(8).map { String(format: "%02x", $0) }.joined())…")
     }
 
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {

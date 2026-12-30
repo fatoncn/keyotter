@@ -24,6 +24,7 @@ public final class AgentService: @unchecked Sendable {
     private let writeLock = NSLock()
     private let gitSync: VaultGitSync
     private let applicationNames: ApplicationNames
+    private let launchAgents: LaunchAgentInspector
 
     private let lock = NSLock()
     private var policy: SessionPolicyStore
@@ -65,7 +66,7 @@ public final class AgentService: @unchecked Sendable {
         approvalTimeout: TimeInterval, now: @escaping () -> TimeInterval,
         wallNow: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
         readChain: @escaping @Sendable (pid_t) -> [ProcessNode], gitSync: VaultGitSync = VaultGitSync(),
-        applicationNames: ApplicationNames = ApplicationNames { _ in nil }
+        applicationNames: ApplicationNames = ApplicationNames { _ in nil }, launchAgents: LaunchAgentInspector = LaunchAgentInspector()
     ) {
         self.store = store
         self.sealer = sealer
@@ -77,6 +78,7 @@ public final class AgentService: @unchecked Sendable {
         self.wallNow = wallNow
         self.gitSync = gitSync
         self.applicationNames = applicationNames
+        self.launchAgents = launchAgents
         policy = SessionPolicyStore(now: now)
         approvals = ApprovalQueue(now: now)
     }
@@ -172,7 +174,8 @@ public final class AgentService: @unchecked Sendable {
                 id: $0.id, scope: $0.target.scope, label: $0.label, ownerPID: isGone ? 0 : owner.pid,
                 keyName: $0.keyName, vaultName: $0.vaultName, vaultPath: $0.vaultPath, operation: $0.operation, keys: $0.allowedKeys.sorted(),
                 secondsLeft: Self.wholeSeconds($0.expiresAt - snapshot.now), hasMixedExpiries: $0.hasMixedExpiries, risk: $0.risk,
-                isUnlimited: $0.expiresAt == .infinity ? true : nil, programIdentifier: $0.requirement.flatMap { programs[$0]?.identifier }
+                isUnlimited: $0.expiresAt == .infinity ? true : nil, programIdentifier: $0.target.task == nil ? $0.requirement.flatMap { programs[$0]?.identifier } : nil,
+                isLaunchAgent: $0.target.task == nil ? nil : true
             )
         }
     }
@@ -185,7 +188,7 @@ public final class AgentService: @unchecked Sendable {
                 id: id, scope: first.scope, label: Self.label(of: first, program: programs[first.host]?.name),
                 ownerPID: 0, keyName: first.keyName, vaultName: first.vaultName, vaultPath: first.vaultPath, operation: .read, keys: records.map(\.key).sorted(),
                 secondsLeft: Self.wholeSeconds(left.max() ?? 0), hasMixedExpiries: left.count > 1, isUnlimited: left.contains(.infinity) ? true : nil, isDormant: true,
-                programIdentifier: programs[first.host]?.identifier
+                programIdentifier: first.launchAgent == nil ? programs[first.host]?.identifier : nil, isLaunchAgent: first.launchAgent == nil ? nil : true
             )
         }
     }
@@ -199,6 +202,7 @@ public final class AgentService: @unchecked Sendable {
     /// For a grant whose program is not at hand.
     /// - Parameter program: what the application calls itself, if it was found.
     private static func label(of record: GrantRecord, program: String?) -> String {
+        if let task = record.launchAgent { return task.title }
         let program = program ?? HostSignature.name(of: record.host)
         return record.directory.map { "项目 \(DisplayText.plain(($0 as NSString).lastPathComponent))（\(program)）" } ?? "整个 \(program)"
     }
@@ -615,7 +619,7 @@ public final class AgentService: @unchecked Sendable {
             command: [path] + Array(command.dropFirst()),
             typedName: typed == path ? nil : typed,
             resolvedTarget: executable.realTarget == path ? nil : executable.realTarget, pristine: pristine,
-            chain: chain, hints: hints, bindings: config.allVaults, keyName: key.name, recipient: key.recipient,
+            chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults, keyName: key.name, recipient: key.recipient,
             grantDuration: config.grantDuration, grantLimit: config.grantLimit, defaultScope: config.preselectedScope
         )
         if selection.hasConfigs { try record.verify() }
@@ -664,7 +668,7 @@ public final class AgentService: @unchecked Sendable {
         let shownRisk = max(levels.level(of: key), risk ?? .standard, .standard)
         let request = ApprovalRequest(
             operation: .write, vaults: [Self.summary(of: vault, [key], levels, in: binding, meta: meta, risk: shownRisk)], tier: vault.tier,
-            risk: shownRisk, lowersRisk: lowered != nil, storesPlainText: storesPlainText, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            risk: shownRisk, lowersRisk: lowered != nil, storesPlainText: storesPlainText, command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient,
             grantDuration: config.grantDuration, grantLimit: config.grantLimit, defaultScope: config.preselectedScope
         )
@@ -827,7 +831,7 @@ public final class AgentService: @unchecked Sendable {
             // Changes the vault like any other write.
             let request = ApprovalRequest(
                 operation: .write, vaults: [Self.summary(of: vault, record.event.keys, levels, in: binding, risk: levels.level(after: change))], tier: vault.tier,
-                risk: levels.level(after: change), command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+                risk: levels.level(after: change), command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults,
                 keyName: masterKey.name, recipient: masterKey.recipient,
                 grantDuration: config.grantDuration, grantLimit: config.grantLimit, defaultScope: config.preselectedScope
             )
@@ -842,7 +846,7 @@ public final class AgentService: @unchecked Sendable {
         let shown = approved.isEmpty ? vault.keys : approved
         let request = ApprovalRequest(
             operation: .risk, vaults: [Self.summary(of: vault, shown, levels, in: binding)], tier: vault.tier,
-            risk: toConfig ? shown.map(levels.level).max() : .asset, lowersRisk: true, storesPlainText: toConfig, command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults,
+            risk: toConfig ? shown.map(levels.level).max() : .asset, lowersRisk: true, storesPlainText: toConfig, command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults,
             keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
         _ = try withApproval(request, of: [vault], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
@@ -898,7 +902,7 @@ public final class AgentService: @unchecked Sendable {
         let request = ApprovalRequest(
             operation: .remove, vaults: [Self.summary(of: vault, keys, levels, in: binding)], tier: vault.tier,
             risk: max(record.event.risk ?? .standard, .standard), removesFile: removesFile, facts: [fact],
-            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
+            command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
         var change: VaultChange?
         defer { if let change { push.record(change, config, gitSync) } }
@@ -945,7 +949,7 @@ public final class AgentService: @unchecked Sendable {
             operation: .remove, vaults: [VaultSummary(path: vault.path, keys: keys, vaultName: binding.name, meta: Dictionary(uniqueKeysWithValues: meta))],
             tier: EnvironmentTier(vaultPath: vault.path), risk: .asset, removesFile: true,
             facts: ["\(DisplayText.plain(config.label(ofVault: vault.path))) 的全部设置，加密文件已不在磁盘上", "一并清除资产类标记：\(marked)。文件以后恢复时，这些标记不会回来"],
-            command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
+            command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
         )
         _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { secret in
             let proceed = {
@@ -977,7 +981,7 @@ public final class AgentService: @unchecked Sendable {
             let (masterKey, chain) = (try store.key(named: vault.key), try callerChain(peer))
             let request = ApprovalRequest(
                 operation: .push, vaults: [VaultSummary(path: vault.path, keys: [], vaultName: name)], tier: .general, facts: pending.facts,
-                command: chain[0].argv, chain: chain, hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
+                command: chain[0].argv, chain: chain, origin: launchOrigin(of: chain, peer), hints: hints, bindings: config.allVaults, keyName: masterKey.name, recipient: masterKey.recipient, grantLimit: config.grantLimit
             )
             // The key itself has no part in this, so it is gone before the network comes in.
             _ = try withApproval(request, of: [], sealed: masterKey.sealed, peer: peer, fd: fd, record) { _ in [:] }
@@ -990,6 +994,41 @@ public final class AgentService: @unchecked Sendable {
         let chain = readChain(peer.pid)
         guard !chain.isEmpty, peer.isCurrent else { throw KeyOtterError("无法核实调用方进程") }
         return chain
+    }
+
+    /// Asks launchd whose process this is, and reads the files of a launch agent. Grants for those files as they were before end here.
+    private func launchOrigin(of chain: [ProcessNode], _ peer: Peer?) -> LaunchOrigin {
+        let origin = launchAgents.origin(of: chain) {
+            let again = readChain(chain[0].identity.pid)
+            guard Self.isSame(chain, again, peer), again.count >= 2 else { return false }
+            return chain[chain.count - 2].argv == again[again.count - 2].argv
+        }
+        switch origin {
+        case .ordinary, .refused(_, job: nil): break
+        case .task(_, let binding):
+            let job = LaunchAgentJob(domain: binding.domain, label: binding.label)
+            dropTasks(AuditRecord(.agent, .integrity, chain: chain, log: store.auditLog)) { $0.isSameJob(as: job) && $0 != binding }
+        case .refused(_, let job?): dropTasks(AuditRecord(.agent, .integrity, chain: chain, log: store.auditLog)) { $0.isSameJob(as: job) }
+        }
+        return origin
+    }
+
+    /// Forgets the grants of launch agents whose files changed, saved ones included, and says so in the call log.
+    private func dropTasks(_ record: AuditRecord, where isChanged: (LaunchAgentBinding) -> Bool) {
+        let (paths, keys) = lock.withLock { () -> (Set<String>, Set<String>) in
+            let grants = policy.active.filter { $0.target.task.map(isChanged) == true }
+            let records = persisted.records.filter { $0.launchAgent.map(isChanged) == true }
+            policy.removeTasks(where: isChanged)
+            persisted.remove { $0.launchAgent.map(isChanged) == true }
+            return (Set(grants.map(\.vaultPath) + records.map(\.vaultPath)), Set(grants.flatMap(\.allowedKeys) + records.map(\.key)))
+        }
+        guard !paths.isEmpty else { return }
+        saveGrants()
+        let config = config
+        record.event.vault = paths.map { config.label(ofVault: $0) }.sorted().joined(separator: ", ")
+        record.event.keys = keys.sorted()
+        record.fail(KeyOtterError("启动任务的 plist 或目标脚本已改动，授权已作废，需要重新批准"))
+        onChange?()
     }
 
     // MARK: Quick fill
@@ -1098,7 +1137,7 @@ public final class AgentService: @unchecked Sendable {
                 if isAbandoned() { throw Self.abandonedError }
                 (record.event.auth, record.event.result) = (.touchID, .granted)
                 (record.event.scope, record.event.duration) = (scope, scope == .once ? nil : duration.shortName)
-                let target = try admit(secret, for: request, scope: scope, duration: duration, generation: generation)
+                let target = try admit(secret, for: request, scope: scope, duration: duration, peer, generation: generation)
                 let values = try body(secret)
                 if needsLog { try record.require() }
                 if let target {
@@ -1190,7 +1229,7 @@ public final class AgentService: @unchecked Sendable {
         let client = request.chain[0].identity
         let chain = readChain(client.pid)
         guard chain.first?.identity == client, peer?.isCurrent != false else { return nil }
-        var caller = CallerContext(chain: chain, home: request.home)
+        var caller = CallerContext(chain: chain, home: request.home, origin: launchOrigin(of: chain, peer))
         guard let host = caller.host, !requirements.isEmpty else { return caller }
         caller.hostRequirements = requirements.filter { HostSignature.isSatisfied($0, by: host) }
         return caller.hostRequirements.isEmpty || Self.isSame(chain, readChain(client.pid), peer) ? caller : nil
@@ -1233,7 +1272,7 @@ public final class AgentService: @unchecked Sendable {
         guard !hosts.isEmpty else { return nil }
         let config = try store.loadConfig()
         applyPreferences(config)
-        guard let caller = currentCaller(request, peer, hosts), !caller.hostRequirements.isEmpty else { return nil }
+        guard let caller = currentCaller(request, peer, hosts), caller.task != nil || !caller.hostRequirements.isEmpty else { return nil }
         let (files, seal) = (try currentFiles(request, vaults, config), sealed.digest)
         for file in files {
             guard file.isCurrent, try store.key(toOpen: file.file, config: config).key == MasterKey(name: request.keyName, sealed: sealed) else { return nil }
@@ -1473,11 +1512,15 @@ public final class AgentService: @unchecked Sendable {
         }
         let forged = records.filter { !authentic.contains($0.recordID) }
         if !forged.isEmpty { discard(forged, appRecord(.integrity)) }
+        // Only now can the paths in them be trusted enough to read what is there.
+        let tasks = Set(records.filter { authentic.contains($0.recordID) }.compactMap(\.launchAgent))
+        let changed = tasks.filter { !launchAgents.isCurrent($0) }
+        if !changed.isEmpty { dropTasks(appRecord(.integrity), where: changed.contains) }
 
         var count = 0
         defer { if count > 0 { onChange?() } }
         for (file, records) in files {
-            let verified = records.filter { authentic.contains($0.recordID) }
+            let verified = records.filter { authentic.contains($0.recordID) && $0.launchAgent.map(changed.contains) != true }
             guard !verified.isEmpty else { continue }
             let wanted = Set(verified.map(\.key))
             let values: [String: String]
@@ -1538,24 +1581,28 @@ public final class AgentService: @unchecked Sendable {
 
     /// The code requirement by which later instances of the host may use this grant, or nil for one that stays in memory and
     /// ends with its owner: everything but `project` and `host` reads of `standard` variables, a host whose signature proves nothing,
-    /// and the `host` scope of a program that runs just any script.
+    /// and the `host` scope of a program that runs just any script, unless it is that of a launch agent, which says which script.
     private func persistentRequirement(for target: GrantTarget, _ request: ApprovalRequest, _ peer: Peer?) -> Data? {
         guard request.operation == .read, request.risk < .asset, target.scope == .project || target.scope == .host else { return nil }
         let pid = request.chain[0].identity.pid
         let chain = readChain(pid)
-        let caller = CallerContext(chain: chain, home: request.home)
+        let caller = CallerContext(chain: chain, home: request.home, origin: launchOrigin(of: chain, peer))
         guard let host = caller.host, host.identity == target.owner, caller.target(for: target.scope) == target,
               let requirement = HostSignature.requirement(of: host), Self.isSame(chain, readChain(pid), peer)
         else { return nil }
         let isGeneric = SessionAnchor.isGeneric(host.name) || SessionAnchor.isGeneric(HostSignature.name(of: requirement))
-        return target.scope == .host && isGeneric ? nil : requirement
+        return target.scope == .host && target.task == nil && isGeneric ? nil : requirement
     }
 
     /// Checks the user's decision again, because the window could have offered something by mistake.
     /// - Returns: who gets a grant, or nil for a one-time approval.
     private func admit(
-        _ secret: SecretBuffer, for request: ApprovalRequest, scope: GrantScope, duration: GrantDuration, generation: Int
+        _ secret: SecretBuffer, for request: ApprovalRequest, scope: GrantScope, duration: GrantDuration, _ peer: Peer?, generation: Int
     ) throws -> GrantTarget? {
+        // Nor may its files be others than those the user was shown.
+        if scope != .once, let target = request.caller.target(for: scope), target.task != nil, currentCaller(request, peer, [])?.target(for: scope) != target {
+            throw KeyOtterError("启动任务的进程、plist 或目标脚本在确认期间发生变化，未授权，请重试")
+        }
         // It may have been lowered while the window was open.
         let limit = try store.loadConfig().grantLimit
         return try lock.withLock {
@@ -1592,7 +1639,7 @@ public final class AgentService: @unchecked Sendable {
                     GrantRecord(
                         grantID: id, recordID: UUID().uuidString, uid: geteuid(), seal: sealed.digest, keyName: request.keyName, recipient: sealed.recipient,
                         vaultName: binding?.name, vaultRoot: binding?.path, vaultPath: vault.path, vaultDigest: vault.digest, key: key, scope: target.scope,
-                        host: requirement ?? Data(), directory: directory, issued: Int64(wallNow()), approvedAt: now()
+                        host: requirement ?? Data(), directory: directory, issued: Int64(wallNow()), approvedAt: now(), launchAgent: target.task
                     )
                 }
                 // A grant that has not been used since the restart goes on under its own id, so that revoking it takes all of it.

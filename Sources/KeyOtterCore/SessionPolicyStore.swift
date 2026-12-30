@@ -48,6 +48,13 @@ public enum SessionAnchor {
             && !node.path[bundle.upperBound...].hasPrefix("Developer/")
     }
 
+    /// A known program that people work in, which settles that launchd did not start the caller as a job of its own.
+    static func isInteractiveHost(_ node: ProcessNode) -> Bool {
+        let (name, application) = (node.name.lowercased(), applicationName(of: node).lowercased())
+        if node.identity.pid == 1 { return false }
+        return hostNames.contains(name) || hostNames.contains(application) || ["iterm", "wezterm", "sshd"].contains(where: name.hasPrefix) || family(of: node) == "orca"
+    }
+
     /// One-shot layers whose lifetime is a single command.
     static func isWrapper(_ node: ProcessNode) -> Bool {
         let name = node.name.lowercased()
@@ -179,18 +186,23 @@ public enum GrantTarget: Hashable, Sendable {
     /// Callers below `owner` (the host, or the session when there is no host) working inside `directory`.
     case project(owner: ProcessIdentity, directory: String)
     case host(ProcessIdentity)
+    /// The processes of one launch agent, for as long as none of its files changes. In the place of `host`.
+    case launchAgent(owner: ProcessIdentity, binding: LaunchAgentBinding)
 
     var owner: ProcessIdentity {
         switch self {
-        case .session(let owner), .project(let owner, _), .host(let owner): owner
+        case .session(let owner), .project(let owner, _), .host(let owner), .launchAgent(let owner, _): owner
         }
     }
+
+    var task: LaunchAgentBinding? { if case .launchAgent(_, let binding) = self { binding } else { nil } }
 
     func withOwner(_ owner: ProcessIdentity) -> GrantTarget {
         switch self {
         case .session: .session(owner)
         case .project(_, let directory): .project(owner: owner, directory: directory)
         case .host: .host(owner)
+        case .launchAgent(_, let binding): .launchAgent(owner: owner, binding: binding)
         }
     }
 
@@ -198,7 +210,7 @@ public enum GrantTarget: Hashable, Sendable {
         switch self {
         case .session: .session
         case .project: .project
-        case .host: .host
+        case .host, .launchAgent: .host
         }
     }
 }
@@ -210,17 +222,28 @@ public struct CallerContext: Sendable {
     public let cwd: String?
     /// The working directory, when it is specific enough to stand for a project.
     public let projectDirectory: String?
+    /// `ordinary` unless somebody looked, which only the agent does.
+    public let origin: LaunchOrigin
     private let session: Set<ProcessIdentity>
+    /// Whether launchd started the CLI itself, or a script became it.
+    private let isLaunchedDirectly: Bool
     /// The code requirements that the running host was just found to satisfy.
     var hostRequirements: Set<Data> = []
 
-    public init(chain: [ProcessNode], home: String = userHomeDirectory()) {
-        anchor = SessionAnchor.select(from: chain)
-        host = SessionAnchor.host(of: chain)
+    public init(chain: [ProcessNode], home: String = userHomeDirectory(), origin: LaunchOrigin = .ordinary) {
+        self.origin = origin
+        if case .task(let root, _) = origin {
+            (anchor, host, isLaunchedDirectly) = (nil, root, root.identity == chain.first?.identity)
+        } else {
+            (anchor, host, isLaunchedDirectly) = (SessionAnchor.select(from: chain), SessionAnchor.host(of: chain), false)
+        }
         cwd = chain.first?.cwd
         projectDirectory = Self.projectDirectory(cwd, home: home)
         session = Set(SessionAnchor.session(of: chain).map(\.identity))
     }
+
+    /// The launch agent it belongs to, once that is certain.
+    public var task: LaunchAgentBinding? { if case .task(_, let binding) = origin { binding } else { nil } }
 
     /// Nil for directories that unrelated work shares: system and temporary ones, the home directory and its
     /// parents, and the folders in it where files from everywhere end up.
@@ -240,6 +263,11 @@ public struct CallerContext: Sendable {
     }
 
     public func target(for scope: GrantScope) -> GrantTarget? {
+        switch origin {
+        case .ordinary: break
+        case .refused: return nil
+        case .task(let root, let binding): return scope == .host ? .launchAgent(owner: root.identity, binding: binding) : nil
+        }
         switch scope {
         case .once: return nil
         case .session: return anchor.map { .session($0.identity) }
@@ -253,12 +281,19 @@ public struct CallerContext: Sendable {
     /// - Parameter requirement: lets another instance of the same program take the owner's place.
     func isCovered(by target: GrantTarget, requirement: Data? = nil) -> Bool {
         let isSameProgram = host != nil && requirement.map(hostRequirements.contains) == true
+        // Neither kind of caller ever uses a grant of the other.
+        if case .launchAgent(let owner, let binding) = target {
+            // The CLI has proved what it is before it was let in, and may have been updated since the approval.
+            return binding == task && (isLaunchedDirectly || isSameProgram || host?.identity == owner)
+        }
+        guard origin == .ordinary else { return false }
         switch target {
         case .session(let owner): return session.contains(owner)
         case .project(let owner, let directory):
             guard let cwd, isSameProgram || host?.identity == owner || session.contains(owner) else { return false }
             return DisplayText.isPath(cwd, inside: directory)
         case .host(let owner): return isSameProgram || host?.identity == owner
+        case .launchAgent: return false
         }
     }
 
@@ -271,6 +306,7 @@ public struct CallerContext: Sendable {
             let name = DisplayText.plain((directory as NSString).lastPathComponent)
             return "项目 \(name)（\(hostName ?? anchor.map(SessionAnchor.displayName) ?? "")）"
         case .host: return "整个 \(hostName ?? "")"
+        case .launchAgent(_, let binding): return binding.title
         }
     }
 }
@@ -438,6 +474,12 @@ public struct SessionPolicyStore {
             if grant.operation == .read, grant.vaultDigest != vaultDigest { return Array(grant.keyExpiries.keys) }
             return grant.keyExpiries.keys.filter { level($0) > grant.risk }
         }
+    }
+
+    /// Drops the grants of launch agents that are not what they were.
+    @discardableResult
+    mutating func removeTasks(where isRemoved: (LaunchAgentBinding) -> Bool) -> Bool {
+        drop { $0.target.task.map(isRemoved) == true ? Array($0.keyExpiries.keys) : [] }
     }
 
     /// Drops every grant for a vault that is gone, writes included: they must not open a new file in its place.
