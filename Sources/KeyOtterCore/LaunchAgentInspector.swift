@@ -63,6 +63,18 @@ public struct LaunchAgentInspector: Sendable {
         let plistPath: String
         let program: String?
         let arguments: [String]?
+        let workingDirectory: String?
+    }
+    private enum LoadedLookup {
+        case notLaunchAgent
+        case loaded(Loaded)
+        case failed(String, job: LaunchAgentJob?)
+    }
+    private struct Parsed {
+        var fields: [String: [String]] = [:]
+        var arguments: [[String]] = []
+        var hasInvalidArguments = false
+        var hasDangerousEnvironment = false
     }
     private struct Definition {
         let digest: Data
@@ -97,21 +109,25 @@ public struct LaunchAgentInspector: Sendable {
         let root = chain[chain.count - 2]
         let isApplication = chain.count > 2 && Self.isApplication(root.path)
         let loaded: Loaded
-        do {
-            guard let found = try loadedJob(of: root.identity.pid) else {
-                return isApplication ? .ordinary : .refused("调用方是脱离了终端或应用的后台进程，也不是登录启动任务，无法核实它在运行什么", job: nil)
-            }
+        switch loadedJob(of: root.identity.pid) {
+        case .notLaunchAgent:
+            return isApplication ? .ordinary : .refused("调用方是脱离了终端或应用的后台进程，也不是登录启动任务，无法核实它在运行什么", job: nil)
+        case .failed(let message, let job):
+            return .refused(message, job: job)
+        case .loaded(let found):
             loaded = found
-        } catch {
-            return isApplication ? .ordinary : .refused("无法向系统核实启动任务：\(error.localizedDescription)", job: nil)
         }
-        let (binding, command): (LaunchAgentBinding, [String])
-        do { (binding, command) = try inspect(loaded.plistPath, label: loaded.label) } catch {
-            return .refused(error.localizedDescription, job: LaunchAgentJob(domain: LaunchAgentBinding.domain, label: loaded.label))
+        let job = LaunchAgentJob(domain: LaunchAgentBinding.domain, label: loaded.label)
+        let (binding, command, directory): (LaunchAgentBinding, [String], String?)
+        do { (binding, command, directory) = try inspect(loaded.plistPath, label: loaded.label) } catch {
+            return .refused(error.localizedDescription, job: job)
         }
         // The file may have been edited, or put back, since launchd read it.
-        guard loaded.arguments ?? loaded.program.map({ [$0] }) == command, loaded.program ?? command[0] == command[0] else {
-            return .refused("系统已加载的启动任务与磁盘上的 plist 不一致，请重新加载这个任务", job: nil)
+        guard loaded.arguments ?? loaded.program.map({ [$0] }) == command,
+              loaded.program ?? command[0] == command[0],
+              loaded.workingDirectory == directory
+        else {
+            return .refused("系统已加载的启动任务与磁盘上的 plist 不一致，请重新加载这个任务", job: job)
         }
         guard isUnchanged() else { return .refused("核实启动任务期间调用方进程发生了变化", job: nil) }
         return .task(root: root, binding)
@@ -128,50 +144,85 @@ public struct LaunchAgentInspector: Sendable {
         !text.isEmpty && text.utf8.count <= 255 && !text.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
-    /// - Returns: nil when the process is not that of a launch agent.
-    private func loadedJob(of pid: pid_t) throws -> Loaded? {
-        let rows = Self.lines(try launchctl(["list"])).map { $0.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false) }
+    /// Distinguishes "not a launch agent" from "recognized or matched in launchd, but malformed or not in order".
+    private func loadedJob(of pid: pid_t) -> LoadedLookup {
+        let listOutput: Data
+        do { listOutput = try launchctl(["list"]) } catch {
+            return .failed("无法向系统核实启动任务：\(error.localizedDescription)", job: nil)
+        }
+        let rows = Self.lines(listOutput).map { $0.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false) }
         let labels = rows.filter { $0.count == 3 && $0[0] == String(pid) }.map { String($0[2]) }
-        guard let label = labels.first else { return nil }
-        guard labels.count == 1, Self.isLabel(label) else { throw KeyOtterError("任务名称无法识别") }
+        guard let label = labels.first else { return .notLaunchAgent }
+        guard labels.count == 1, Self.isLabel(label) else { return .failed("任务名称无法识别", job: nil) }
+        let job = LaunchAgentJob(domain: LaunchAgentBinding.domain, label: label)
         let service = "\(LaunchAgentBinding.domain)/\(label)"
-        var output = try launchctl(["print", service])
-        // It also shows environment variables, which are skipped.
+        var output: Data
+        do { output = try launchctl(["print", service]) } catch {
+            return .failed("无法向系统核实启动任务：\(error.localizedDescription)", job: job)
+        }
+        // Only variable names are inspected; values are never kept or logged.
         defer { output.wipe() }
         let lines = Self.lines(output)
-        guard lines.first == service + " = {" else { throw KeyOtterError("任务信息的格式无法识别") }
-        let (fields, arguments) = Self.parse(lines.dropFirst())
-        guard fields["type"] == ["LaunchAgent"], !lines.contains(where: { $0.hasPrefix("\tsubmitted by") }) else { return nil }
+        guard lines.first == service + " = {" else { return .failed("任务信息的格式无法识别", job: job) }
+        let parsed = Self.parse(lines.dropFirst())
+        let types = parsed.fields["type", default: []]
+        if types != ["LaunchAgent"] {
+            return (types.contains("LaunchAgent") || types.count != 1) ? .failed("任务状态与调用方不符", job: job) : .notLaunchAgent
+        }
+        if lines.contains(where: { $0.hasPrefix("\tsubmitted by") }) { return .notLaunchAgent }
+        if parsed.hasDangerousEnvironment {
+            return .failed("系统已加载的启动任务包含会改变实际执行内容的环境变量", job: job)
+        }
         // Something that a job controls, such as a variable with a line break in it, could imitate a field. Then there are two.
-        guard fields["state"] == ["running"], fields["pid"] == [String(pid)], let path = fields["path"], path.count == 1, fields["program", default: []].count <= 1,
-              arguments.count <= 1
-        else { throw KeyOtterError("任务状态与调用方不符") }
-        return Loaded(label: label, plistPath: path[0], program: fields["program"]?.first, arguments: arguments.first)
+        guard !parsed.hasInvalidArguments,
+              parsed.fields["state"] == ["running"],
+              parsed.fields["pid"] == [String(pid)],
+              let path = parsed.fields["path"], path.count == 1,
+              parsed.fields["program", default: []].count <= 1,
+              parsed.fields["working directory", default: []].count <= 1,
+              parsed.arguments.count <= 1
+        else { return .failed("任务状态与调用方不符", job: job) }
+        return .loaded(Loaded(
+            label: label, plistPath: path[0], program: parsed.fields["program"]?.first,
+            arguments: parsed.arguments.first, workingDirectory: parsed.fields["working directory"]?.first
+        ))
     }
 
     private static func lines(_ data: Data) -> [String] {
         data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
     }
 
+    private static let environmentBlocks: Set = ["environment", "inherited environment", "default environment"]
+    private static let topLevelFields: Set = ["type", "state", "pid", "path", "program", "working directory"]
+
     /// The few fields of interest, with every value they appear with. One inside a block counts as an empty value, which nothing accepts.
-    private static func parse(_ lines: ArraySlice<String>) -> (fields: [String: [String]], arguments: [[String]]) {
-        var (fields, arguments, block) = ([String: [String]](), [[String]](), String?.none)
+    private static func parse(_ lines: ArraySlice<String>) -> Parsed {
+        var parsed = Parsed()
+        var block: String?
         for line in lines {
-            if block == "arguments", line.hasPrefix("\t\t") {
-                arguments[arguments.count - 1].append(String(line.dropFirst(2)))
-            } else if line == "\t}" {
+            if line == "\t}" {
                 block = nil
+            } else if block == "arguments" {
+                if line.hasPrefix("\t\t") {
+                    parsed.arguments[parsed.arguments.count - 1].append(String(line.dropFirst(2)))
+                } else {
+                    parsed.hasInvalidArguments = true
+                }
+            } else if let current = block, environmentBlocks.contains(current), line.hasPrefix("\t\t"), let separator = line.range(of: " => ") {
+                let name = String(line[..<separator.lowerBound].dropFirst(2))
+                if SanitizedEnvironment.isDangerous(name) { parsed.hasDangerousEnvironment = true }
             } else if line.hasPrefix("\t"), !line.hasPrefix("\t\t"), let separator = line.range(of: " = ") {
                 let (name, value) = (String(line[..<separator.lowerBound].dropFirst()), String(line[separator.upperBound...]))
                 if value == "{" {
                     block = name
-                    if name == "arguments" { arguments.append([]) }
-                } else if ["type", "state", "pid", "path", "program"].contains(name) {
-                    fields[name, default: []].append(block == nil ? value : "")
+                    if name == "arguments" { parsed.arguments.append([]) }
+                } else if topLevelFields.contains(name) {
+                    parsed.fields[name, default: []].append(block == nil ? value : "")
                 }
             }
         }
-        return (fields, arguments)
+        if block == "arguments" { parsed.hasInvalidArguments = true }
+        return parsed
     }
 
     // MARK: What it runs
@@ -180,13 +231,13 @@ public struct LaunchAgentInspector: Sendable {
     func isCurrent(_ binding: LaunchAgentBinding) -> Bool { (try? inspect(binding.plistPath, label: binding.label).binding) == binding }
 
     /// Reads the property list and every file that decides what it runs.
-    func inspect(_ plistPath: String, label: String) throws -> (binding: LaunchAgentBinding, command: [String]) {
+    func inspect(_ plistPath: String, label: String) throws -> (binding: LaunchAgentBinding, command: [String], directory: String?) {
         let definition = try definition(plistPath, label: label)
         let targets = try targets(of: definition.command, in: definition.directory)
         let binding = LaunchAgentBinding(
             domain: LaunchAgentBinding.domain, label: label, plistPath: plistPath, plistDigest: definition.digest, targets: targets
         )
-        return (binding, definition.command)
+        return (binding, definition.command, definition.directory)
     }
 
     private func definition(_ path: String, label: String) throws -> Definition {

@@ -12,26 +12,30 @@ private final class FakeLaunchd: @unchecked Sendable {
     nonisolated(unsafe) var label = ""
     nonisolated(unsafe) var plistPath = ""
     nonisolated(unsafe) var command: [String] = []
+    nonisolated(unsafe) var workingDirectory: String?
     /// Nil for a process that launchd knows nothing about.
     nonisolated(unsafe) var type: String? = "LaunchAgent"
     /// Changes the answer to `print`.
     nonisolated(unsafe) var edit: (String) -> String = { $0 }
     nonisolated(unsafe) var error: KeyOtterError?
+    nonisolated(unsafe) var printError: KeyOtterError?
 
     func answer(_ arguments: [String]) throws -> Data {
         calls.append(arguments)
         if let error { throw error }
         if arguments == ["list"] { return Data("PID\tStatus\tLabel\n-\t0\tother\n\(pid)1\t0\tnext\n\(type == nil ? "-" : "\(pid)")\t0\t\(label)\n".utf8) }
+        if let printError { throw printError }
         let service = "gui/\(geteuid())/\(label)"
         guard arguments == ["print", service] else { throw KeyOtterError("unexpected: \(arguments)") }
         let list = command.map { "\t\t\($0)\n" }.joined()
+        let wdLine = workingDirectory.map { "\tworking directory = \($0)\n" } ?? ""
         return Data(edit("""
         \(service) = {
         \tactive count = 1
         \tpath = \(plistPath)
         \ttype = \(type ?? "")
         \tstate = running
-
+        \(wdLine)
         \tprogram = \(command.first ?? "")
         \targuments = {
         \(list)\t}
@@ -126,7 +130,7 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
     /// From now on, requests come from this launch agent.
     /// - Parameter root: the process that launchd started, or nil for the CLI itself.
     private func run(_ label: String, _ command: [String], root: ProcessNode?, in folder: String? = nil, _ extra: [String: Any] = [:]) throws {
-        (launchd.plistPath, launchd.label, launchd.command) = (try plist(label, command, in: folder, extra), label, command)
+        (launchd.plistPath, launchd.label, launchd.command, launchd.workingDirectory) = (try plist(label, command, in: folder, extra), label, command, extra["WorkingDirectory"] as? String)
         come(from: root)
     }
 
@@ -554,6 +558,91 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
         launchd.edit = { $0 }
         launchd.error = KeyOtterError("timeout")
         guard case .refused(_, job: nil) = origin(chain) else { return XCTFail("no answer") }
+        launchd.error = nil
+    }
+
+    func testLaunchctlHardeningAndAppFailureNeverFallsBackToOrdinary() throws {
+        let expectedJob = LaunchAgentJob(domain: LaunchAgentBinding.domain, label: "com.example.appjob")
+        let job = try script("job.sh")
+        let appNode = processNode(600, 1, "/Applications/Demo.app/Contents/MacOS/Demo", ["/Applications/Demo.app/Contents/MacOS/Demo"])
+        let appChain = [processNode(602, 600, "/x/keyotter"), appNode, top]
+        try run("com.example.appjob", ["/bin/bash", job], root: appNode, ["WorkingDirectory": jobs])
+        launchd.pid = 600
+
+        // Baseline: valid .app LaunchAgent resolves to .task (not .ordinary).
+        guard case .task = origin(appChain) else { return XCTFail("expected task for valid app LaunchAgent") }
+
+        // 1. .app LaunchAgent with malformed/mismatched launchctl print MUST return .refused (with job), NEVER .ordinary.
+        let appEdits: [(String, (String) -> String)] = [
+            ("state waiting", { $0.replacingOccurrences(of: "state = running", with: "state = waiting") }),
+            ("missing path", { $0.replacingOccurrences(of: "\tpath = \(self.launchd.plistPath)\n", with: "") }),
+            ("bad header", { $0.replacingOccurrences(of: "/com.example.appjob = {", with: "/com.example.other = {") }),
+            ("pid mismatch", { $0.replacingOccurrences(of: "\tpid = 600", with: "\tpid = 601") }),
+            ("forged second type", { $0.replacingOccurrences(of: "=> value", with: "=> v\n\t}\n\ttype = Application") }),
+            ("embedded newline in arguments", { $0.replacingOccurrences(of: "\(job)\n", with: "\(job)\nevil\n") })
+        ]
+        for (name, edit) in appEdits {
+            launchd.edit = edit
+            guard case .refused(_, let refusedJob) = origin(appChain) else { return XCTFail("app LaunchAgent must not fall back to ordinary: \(name)") }
+            XCTAssertEqual(refusedJob, expectedJob, name)
+        }
+        launchd.edit = { $0 }
+
+        // launchctl print error after PID matched in list -> .refused with job, NEVER .ordinary.
+        launchd.printError = KeyOtterError("print failed")
+        guard case .refused(_, let errJob) = origin(appChain) else { return XCTFail("print error must not fall back to ordinary") }
+        XCTAssertEqual(errJob, expectedJob)
+        launchd.printError = nil
+
+        // Ordinary Application type (non-LaunchAgent) still returns .ordinary for .app.
+        launchd.type = "Application"
+        XCTAssertEqual(origin(appChain), .ordinary)
+        launchd.type = "LaunchAgent"
+
+        // 2. Dangerous env var name in environment / inherited environment / default environment -> .refused with job.
+        for blockName in ["environment", "inherited environment", "default environment"] {
+            launchd.edit = {
+                $0.replacingOccurrences(
+                    of: "\tenvironment = {\n\t\tSOME => value\n\t}",
+                    with: "\t\(blockName) = {\n\t\tBASH_ENV => /evil.sh\n\t}"
+                )
+            }
+            guard case .refused(let reason, let envJob) = origin(appChain) else { return XCTFail("dangerous env in \(blockName) must be refused") }
+            XCTAssertEqual(envJob, expectedJob, blockName)
+            XCTAssertFalse(reason.contains("/evil.sh"), "env value must never appear in error")
+        }
+        launchd.edit = { $0 }
+
+        // 3. WorkingDirectory mismatch -> .refused with job.
+        launchd.workingDirectory = nil
+        guard case .refused(_, let wdMissingJob) = origin(appChain) else { return XCTFail("missing working directory must be refused") }
+        XCTAssertEqual(wdMissingJob, expectedJob)
+        launchd.workingDirectory = trustedRoot
+        guard case .refused(_, let wdWrongJob) = origin(appChain) else { return XCTFail("mismatched working directory must be refused") }
+        XCTAssertEqual(wdWrongJob, expectedJob)
+        launchd.workingDirectory = jobs
+
+        // 4 & 5. End-to-end: WorkingDirectory mismatch and disk ProgramArguments mismatch both drop old grants immediately and log .integrity.
+        let shell = try bash()
+        for kind in ["arguments", "workingDirectory"] {
+            try run("com.example.mismatch", ["/bin/bash", job], root: shell, ["WorkingDirectory": jobs])
+            decide(.allow(.host, .ninetyDays))
+            try assertRead(windows: 1, unseals: 1, kind)
+            try assertRead(windows: 0, unseals: 0, kind)
+            let beforeIntegrity = try events(.integrity).count
+            if kind == "arguments" {
+                // Edit plist ProgramArguments on disk without reloading launchd.
+                try plist("com.example.mismatch", ["/bin/bash", job, "--extra"], ["WorkingDirectory": jobs])
+            } else {
+                // Simulate launchd still having a different WorkingDirectory than disk plist.
+                launchd.workingDirectory = trustedRoot
+            }
+            decide(.once)
+            try assertRead(windows: 1, unseals: 1, kind)
+            XCTAssertEqual(service.status.grants.count, 0, "old memory grant must be dropped on \(kind) mismatch")
+            XCTAssertEqual(savedKeys(), [], "old saved grant must be dropped on \(kind) mismatch")
+            XCTAssertEqual(try events(.integrity).count, beforeIntegrity + 1, "integrity event expected for \(kind) mismatch")
+        }
     }
 
     func testTerminalsAndApplicationsAreLeftAlone() {
