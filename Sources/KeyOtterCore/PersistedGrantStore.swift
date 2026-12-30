@@ -73,7 +73,7 @@ struct GrantRecord: Codable, Equatable, Sendable {
     }
 
     /// What is signed: every field in a fixed order, each with its length, so that no two records share an encoding.
-    fileprivate func payload(lasting duration: GrantDuration) -> Data {
+    func payload(lasting duration: GrantDuration) -> Data {
         var data = Data()
         func add(_ bytes: Data) {
             withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { data.append(contentsOf: $0) }

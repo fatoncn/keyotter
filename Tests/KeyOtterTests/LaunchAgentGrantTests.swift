@@ -302,6 +302,77 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
         XCTAssertEqual([service.status.grants.count, savedKeys().count], [0, 0])
     }
 
+    func testAChangeAfterAdmitDoesNotAddTaskGrantToMemory() throws {
+        let job = try script("job.sh")
+        try run("com.example.afteradmit", ["/bin/bash", job], root: bash())
+        let printCount = Recorder<Int>()
+        launchd.edit = { [self] text in
+            let count = printCount.values.count + 1
+            printCount.append(count)
+            // 1st: request build, 2nd: admit, 3rd: persistentRequirement after body decryption.
+            if count == 3 { try? self.append("#", to: job) }
+            return text
+        }
+        decide(.allow(.host, .ninetyDays))
+        let output = try read()
+        XCTAssertEqual(output.status, 0, output.stderr)
+        XCTAssertEqual(output.stdout, "canary-1")
+        XCTAssertGreaterThanOrEqual(printCount.values.count, 3)
+        XCTAssertEqual([service.status.grants.count, savedKeys().count], [0, 0], "stale launch agent binding must not enter memory policy")
+    }
+
+    func testProcessChainMismatchDuringVerificationRefusesGrantAndReuse() throws {
+        let job = try script("job.sh")
+        let shell = try bash()
+        try run("com.example.recheck", ["/bin/bash", job], root: shell)
+
+        // 1. Changing root.argv between readChain and launchOrigin's isUnchanged recheck refuses non-once grant.
+        let calls = Recorder<Int>()
+        callerChain = { [launchd, top] below in
+            let count = calls.values.count + 1
+            calls.append(count)
+            let argv = count.isMultiple(of: 2) ? ["/bin/bash", "/other.sh"] : ["/bin/bash", job]
+            let root = ProcessNode(identity: shell.identity, ppid: 1, path: shell.path, cwd: shell.cwd, argv: argv)
+            launchd.pid = root.identity.pid
+            return Array(below) + [root, top]
+        }
+        decide(.allow(.host, .ninetyDays))
+        XCTAssertEqual(try read().status, 1)
+        let request = try XCTUnwrap(presented.values.last)
+        XCTAssertEqual(GrantScope.allCases.filter(request.allows), [.once])
+        XCTAssertEqual([service.status.grants.count, savedKeys().count], [0, 0])
+
+        // 2. Grant normally, then mutate root.argv and root.path on the 2nd readChain during reuse: must refuse reuse.
+        come(from: shell)
+        decide(.allow(.host, .ninetyDays))
+        try assertRead(windows: 1, unseals: 1)
+        try assertRead(windows: 0, unseals: 0)
+
+        for mode in ["argv", "path"] {
+            let reuseCalls = Recorder<Int>()
+            callerChain = { [launchd, top] below in
+                let count = reuseCalls.values.count + 1
+                reuseCalls.append(count)
+                let changed = count.isMultiple(of: 2)
+                let root = ProcessNode(
+                    identity: shell.identity, ppid: 1,
+                    path: (changed && mode == "path") ? "/bin/sh" : shell.path,
+                    cwd: shell.cwd,
+                    argv: (changed && mode == "argv") ? ["/bin/bash", "/other.sh"] : shell.argv
+                )
+                launchd.pid = root.identity.pid
+                return Array(below) + [root, top]
+            }
+            let beforeWindows = presented.values.count
+            decide(.deny)
+            XCTAssertEqual(try read().status, 1, "reuse must be refused when \(mode) changes during recheck")
+            XCTAssertEqual(presented.values.count, beforeWindows + 1, "must fall through to approval when \(mode) mismatches")
+        }
+
+        come(from: shell)
+        try assertRead(windows: 0, unseals: 0, "valid grant still works once process chain is stable")
+    }
+
     // MARK: Apart from everything else
 
     func testJobsAndApplicationsNeverShareGrants() throws {
@@ -751,6 +822,10 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             XCTAssertFalse(signer.isAuthentic(changed), field)
         }
         var plain = try record { $0["launchAgent"] = nil }
+        let v1Prefix = Data([0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1])
+        let v2Prefix = Data([0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 2])
+        XCTAssertEqual(Data(plain.payload(lasting: .ninetyDays).prefix(12)), v1Prefix, "ordinary records must stay version 1")
+        XCTAssertEqual(Data(original.payload(lasting: .ninetyDays).prefix(12)), v2Prefix, "launch agent records must use version 2 domain prefix")
         plain.signatures = original.signatures
         XCTAssertFalse(signer.isAuthentic(plain), "a job's grant does not become one for all of bash")
         signer.sign(&plain, lasting: .ninetyDays)

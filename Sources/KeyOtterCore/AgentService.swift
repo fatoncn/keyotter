@@ -1142,7 +1142,9 @@ public final class AgentService: @unchecked Sendable {
                 if needsLog { try record.require() }
                 if let target {
                     let requirement = persistentRequirement(for: target, request, peer)
-                    try addGrants(to: target, for: request, of: vaults, values, lasting: duration, secret, sealed, requirement, generation: generation)
+                    if target.task == nil || requirement != nil {
+                        try addGrants(to: target, for: request, of: vaults, values, lasting: duration, secret, sealed, requirement, generation: generation)
+                    }
                 }
                 return values
             }
