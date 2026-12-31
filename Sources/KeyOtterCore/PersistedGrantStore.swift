@@ -32,9 +32,12 @@ struct GrantRecord: Codable, Equatable, Sendable {
     var signatures: [String: Data] = [:]
     /// When it was issued on the clock that the wall clock's changes do not touch. Not saved.
     var approvedAt: TimeInterval = 0
+    /// Only for `host`: the launch agent that the grant is for, instead of everything that `host` runs. Versions before 1.4.0 ignore
+    /// the field, but its signature does not fit a record without it.
+    var launchAgent: LaunchAgentBinding?
 
     private enum CodingKeys: String, CodingKey {
-        case grantID, recordID, uid, seal, keyName, recipient, vaultName, vaultRoot, vaultPath, vaultDigest, key, scope, host, directory, issued, signatures
+        case grantID, recordID, uid, seal, keyName, recipient, vaultName, vaultRoot, vaultPath, vaultDigest, key, scope, host, directory, issued, signatures, launchAgent
     }
 
     /// The longest one that is left.
@@ -46,13 +49,14 @@ struct GrantRecord: Codable, Equatable, Sendable {
     }
 
     func target(owner: ProcessIdentity) -> GrantTarget {
-        directory.map { .project(owner: owner, directory: $0) } ?? .host(owner)
+        if let launchAgent { return .launchAgent(owner: owner, binding: launchAgent) }
+        return directory.map { .project(owner: owner, directory: $0) } ?? .host(owner)
     }
 
     /// Whether both belong to one grant.
     func isSameGrant(as other: GrantRecord) -> Bool {
         (keyName, vaultPath, vaultName) == (other.keyName, other.vaultPath, other.vaultName) && (vaultDigest, host) == (other.vaultDigest, other.host)
-            && (scope, directory) == (other.scope, other.directory)
+            && (scope, directory, launchAgent) == (other.scope, other.directory, other.launchAgent)
     }
 
     func isBound(in config: KeyOtterConfig) -> Bool {
@@ -64,11 +68,12 @@ struct GrantRecord: Codable, Equatable, Sendable {
         !grantID.isEmpty && !recordID.isEmpty && uid == geteuid() && seal.count == 32 && vaultDigest.count == 32 && vaultPath.hasPrefix("/")
             && (vaultName == nil) == (vaultRoot == nil) && !key.isEmpty && HostSignature.compiled(host) != nil && (0...(1 << 40)).contains(issued)
             && (scope == .project ? directory?.hasPrefix("/") == true : scope == .host && directory == nil)
+            && (launchAgent == nil || (scope == .host && launchAgent?.isValid == true))
             && !signatures.isEmpty && signatures.allSatisfy { GrantDuration(shortName: $0.key) != nil && $0.value.count == 32 }
     }
 
     /// What is signed: every field in a fixed order, each with its length, so that no two records share an encoding.
-    fileprivate func payload(lasting duration: GrantDuration) -> Data {
+    func payload(lasting duration: GrantDuration) -> Data {
         var data = Data()
         func add(_ bytes: Data) {
             withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { data.append(contentsOf: $0) }
@@ -80,7 +85,8 @@ struct GrantRecord: Codable, Equatable, Sendable {
             data.append(text == nil ? 0 : 1)
             if let text { add(text) }
         }
-        add(Int64(1))
+        // Records of launch agents are signed as another version. The others must stay as they are, or every grant given before ends.
+        add(Int64(launchAgent == nil ? 1 : 2))
         for text in [grantID, recordID] { add(text) }
         add(Int64(uid))
         add(seal)
@@ -96,6 +102,15 @@ struct GrantRecord: Codable, Equatable, Sendable {
         add(duration.shortName)
         data.append(duration.finiteSeconds == nil ? 0 : 1)
         if let seconds = duration.finiteSeconds { add(issued + Int64(seconds)) }
+        if let launchAgent {
+            for text in [launchAgent.domain, launchAgent.label, launchAgent.plistPath] { add(text) }
+            add(launchAgent.plistDigest)
+            add(Int64(launchAgent.targets.count))
+            for target in launchAgent.targets {
+                for text in [target.declaredPath, target.resolvedPath] { add(text) }
+                add(target.sha256)
+            }
+        }
         return data
     }
 }

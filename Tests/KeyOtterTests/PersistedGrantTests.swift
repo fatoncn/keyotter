@@ -49,6 +49,9 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
     /// Run once each: the next time the service looks at the wall clock, and the next time somebody connects to it.
     nonisolated(unsafe) var onWallClock: (() -> Void)?
     nonisolated(unsafe) var onConnection: (() -> Void)?
+    /// Replaces the processes above the CLI and what the service asks about launch agents.
+    nonisolated(unsafe) var callerChain: ((ArraySlice<ProcessNode>) -> [ProcessNode])?
+    var launchAgents: LaunchAgentInspector { LaunchAgentInspector(home: directory, cliPath: nil) { _ in throw KeyOtterError("not expected") } }
     /// What is installed, by bundle identifier.
     let applications = Recorder<(identifier: String, url: URL)>()
     /// The last one runs whenever an application is looked for.
@@ -131,12 +134,13 @@ class PersistedGrantTestCase: TemporaryDirectoryTestCase {
             readChain: { [unowned self] pid in
                 let chain = ProcessInspector.chain(from: pid)
                 guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
-                return chain[..<end] + [host]
+                return callerChain?(chain[..<end]) ?? chain[..<end] + [host]
             },
             applicationNames: ApplicationNames { [applications, onLookup] identifier in
                 onLookup.values.last?()
                 return applications.values.last { $0.identifier == identifier }?.url
-            }
+            },
+            launchAgents: launchAgents
         )
         decide(decision ?? .allow(.project, .ninetyDays))
         try service.start()
@@ -357,6 +361,21 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         XCTAssertEqual(try read().status, 1)
         host = genuine
         try assertRead(windows: 0, unseals: 1)
+    }
+
+    /// Having a saved grant of its own for a vault does not let a program use those of the others.
+    func testASavedGrantOfAnotherHostIsNotUsed() throws {
+        decide(.allow(.host, .ninetyDays))
+        let first = try XCTUnwrap(host)
+        try assertRead(windows: 1, unseals: 1)
+        host = try launch(program("otherhost"))
+        try assertRead("TWO", windows: 1, unseals: 1)
+        try restart()
+        decide(.once)
+        try assertRead("ONE", windows: 1, unseals: 1, "given to the first one")
+        host = first
+        try assertRead("TWO", windows: 1, unseals: 1, "given to the second one")
+        try assertRead("ONE", windows: 0, unseals: 1)
     }
 
     func testAProjectGrantEndsAtItsDirectory() throws {

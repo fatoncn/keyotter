@@ -53,7 +53,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
     init(
         operation: VaultOperation, vaults: [VaultSummary], tier: EnvironmentTier, risk: RiskLevel? = nil, lowersRisk: Bool = false, storesPlainText: Bool = false, removesFile: Bool = false, facts: [String] = [],
         command: [String],
-        typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode],
+        typedName: String? = nil, resolvedTarget: String? = nil, pristine: Bool = false, chain: [ProcessNode], origin: LaunchOrigin = .ordinary,
         hints: RequestHints = RequestHints(), bindings: [VaultBinding] = [],
         keyName: String, recipient: String? = nil, grantDuration: GrantDuration = .standard, grantLimit: GrantLimit = .standard, defaultScope: GrantScope = KeyOtterConfig.standardScope,
         home: String = userHomeDirectory()
@@ -71,7 +71,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
         self.resolvedTarget = resolvedTarget
         self.pristine = pristine
         self.chain = chain
-        caller = CallerContext(chain: chain, home: home)
+        caller = CallerContext(chain: chain, home: home, origin: origin)
         self.hints = hints
         self.bindings = bindings
         self.keyName = keyName
@@ -87,7 +87,8 @@ public struct ApprovalRequest: Identifiable, Sendable {
 
     public func allows(_ scope: GrantScope) -> Bool {
         // `asset` variables are never opened up to everything a host runs.
-        scope == .once || (!isOneTime && caller.target(for: scope) != nil && !(scope == .host && risk == .asset))
+        // A launch agent runs unattended, so writes are not either.
+        scope == .once || (!isOneTime && caller.target(for: scope) != nil && !(scope == .host && risk == .asset) && !(caller.task != nil && operation != .read))
     }
 
     /// The four duration buttons in the approval window; the fourth follows `grantLimit`.

@@ -27,6 +27,7 @@ public struct ApprovalSummary {
 
     /// The program behind the request, e.g. "Claude".
     public var principal: String {
+        if let task = request.caller.task { return "启动任务 \(DisplayText.plain(task.label))" }
         let parent = request.chain.dropFirst().first { $0.identity.pid != 1 && !$0.name.isEmpty }
         return (request.caller.anchor ?? parent ?? request.chain.first).map(SessionAnchor.displayName) ?? "未知程序"
     }
@@ -44,6 +45,7 @@ public struct ApprovalSummary {
     public var hostName: String? { request.caller.host.map(SessionAnchor.hostName) }
 
     public var source: String {
+        if let task = request.caller.task { return "LaunchAgent · \(shortPath(task.plistPath))" }
         let place: String = if let project = request.caller.projectDirectory, !Self.isTemporary(project) {
             DisplayText.plain((project as NSString).lastPathComponent)
         } else {
@@ -144,7 +146,19 @@ public struct ApprovalSummary {
     // MARK: How far
 
     public func title(of scope: GrantScope) -> String {
-        scope == .host ? hostName.map { "整个 \($0)" } ?? "整个宿主" : scope.title
+        if scope == .host, request.caller.task != nil { return "此启动任务" }
+        return scope == .host ? hostName.map { "整个 \($0)" } ?? "整个宿主" : scope.title
+    }
+
+    /// Why a launch agent, or what looks like one, cannot get this scope. Nil when the reason is another one.
+    public func launchReason(against scope: GrantScope) -> String? {
+        switch request.caller.origin {
+        case .ordinary: nil
+        case .refused(let reason, _): "只能单次放行：\(reason)"
+        case .task where scope != .host: "启动任务只能选「仅本次」或「此启动任务」"
+        case .task where request.risk == .asset: "资产类密钥禁止长期授权给启动任务，只能单次放行"
+        case .task: "启动任务的写入只能单次放行"
+        }
     }
 
     /// Shown in red below the choices.
@@ -171,7 +185,9 @@ public struct ApprovalSummary {
         case .project:
             let name = DisplayText.plain(((request.caller.projectDirectory ?? "") as NSString).lastPathComponent)
             return "\(duration) \(hostName ?? principal) 下 \(name) 内的会话\(use)免弹窗，\(end)"
-        case .host: return "⚠️ \(duration) \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，\(end)"
+        case .host:
+            if let task = request.caller.task { return "⚠️ \(duration)此启动任务（\(DisplayText.plain(task.label))，plist 与目标脚本未改动时）\(use)免弹窗，\(end)" }
+            return "⚠️ \(duration) \(hostName ?? "宿主") 所有窗口/项目\(use)均免弹窗，\(end)"
         }
     }
 
@@ -255,12 +271,12 @@ extension AgentStatus.Grant {
         return " [\(key.count > limit + slack ? key.prefix(limit - 1) + "…" : key)]"
     }
 
-    /// Cuts the name in "整个 name" or "项目 name（program）", not the word before it. The program is cut only when next to
+    /// Cuts the name in "整个 name", "任务 name" or "项目 name（program）", not the word before it. The program is cut only when next to
     /// nothing is left of the project, and never loses just one of its brackets.
     private static func shortenedLabel(_ label: String, to limit: Int) -> String {
         guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
         let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
-        guard ["项目 ", "整个 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
+        guard ["项目 ", "整个 ", "任务 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
         if kind == "项目 ", let bracket = openingBracket(in: name) {
             let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
             let room = limit - kind.count - 2
@@ -306,7 +322,7 @@ extension AgentStatus.Grant {
         return "\(hasMixedExpiries ? "最长剩" : "剩") \(timeLeft)"
     }
     /// The process it is bound to. One that a later instance of the same program can use may have none.
-    public var ownerNote: String { ownerPID > 0 ? "PID \(ownerPID)" : isDormant == true ? "重启前批准，可从菜单或首次读取时用 Touch ID 恢复" : "按应用签名匹配" }
+    public var ownerNote: String { ownerPID > 0 ? "PID \(ownerPID)" : isDormant == true ? "重启前批准，可从菜单或首次读取时用 Touch ID 恢复" : isLaunchAgent == true ? "按 plist 与脚本哈希匹配" : "按应用签名匹配" }
 
     /// The level and what it means for this grant.
     public var lockNote: String { "\(risk.title)，\(risk < .asset && operation == .read ? "锁屏后仍有效" : "锁屏即失效")" }

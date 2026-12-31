@@ -92,6 +92,8 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public var isDormant: Bool?
         /// The signing identifier of the program that a saved grant is bound to. `label` may show the application's name instead.
         public var programIdentifier: String?
+        /// For one launch agent, bound to its files. Optional like the others.
+        public var isLaunchAgent: Bool?
     }
     public struct Key: Codable, Equatable, Sendable {
         public let name: String
