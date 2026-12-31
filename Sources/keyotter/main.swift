@@ -18,7 +18,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
   keyotter rm   [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) (<键名> | --all) [--reason <用途>]   删除一个键，或整个文件及其设置
   keyotter sync [-v <密钥库> | --all] [--allow-delete] [--reason <用途>]   立即推送；含删除的改动须加 --allow-delete，由用户用 Touch ID 确认
-  keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine]
+  keyotter run  [-v <密钥库>] [--file <保险库>]... [-p <项目> -e <环境>] [--only K1,K2] [--pristine] [--background]
                 [--scope <范围>] --reason <用途> -- <命令> [参数...]
   keyotter revoke (--all | --id <授权编号>)
   keyotter lock                          清除内存中的主密钥，收回资产类和写入授权；普通变量的读取授权保留，要全部收回用 revoke --all
@@ -54,7 +54,7 @@ AI agent 调用规范（你组装请求，人只把关）：
    资产类总是预选 once，不能选 host，最长 30 分钟，锁屏即失效；写入同样最长 30 分钟、锁屏即失效。
    不要为了少弹窗把资产类降为 standard，也不要把凭据存成 config；确需降级时先问用户，降级每次都要用户在弹窗里确认。
    --reason 最长 120 字符，不要写入秘密；写操作可以不写。
-4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。
+4. 不让秘密进入上下文。「--」后直接写业务命令，变量只注入该进程；严禁用 env、printenv、echo "$KEY" 等输出密钥。起常驻服务或代理用 keyotter run --background … -- <命令>，不要在末尾加 shell 的 &：父 shell 先退出会断掉宿主授权链。它在前台等到审批结束，启动后只输出子进程 PID 就退出；命令的输出全部丢弃。
 5. 等人把关。没有可用授权时，run、更新已有保险库的 set 和降低危险等级会弹窗，rm 删除加密的键每次都弹窗，等用户用 Touch ID 确认，弹窗显示后最长 10 分钟，
    前面有别的请求时要先排队。不排队时调用超时至少留 12 分钟，另加命令耗时；可能排队的再加排队时间（审批全程最长约 62 分钟），或放到后台执行并等它结束。
 6. 被拒就停。退出码 1 且 stderr 以「keyotter: 」开头，表示被拒绝、超时或出错：立即停下，把原因告诉用户并等待答复，
@@ -63,7 +63,7 @@ AI agent 调用规范（你组装请求，人只把关）：
    多个密钥库或多把主密钥时必须加 -v <密钥库>，存进默认密钥库也要写明；不确定写到哪个库就先问用户。
 
 退出码：0 成功；1 被拒绝或运行错误；2 参数错误；126 无法执行，或等待确认期间命令的符号链接被改动；
-        127 找不到命令。run 开始执行后，透传目标命令自己的退出码。
+        127 找不到命令。run 开始执行后，透传目标命令自己的退出码；--background 启动成功即为 0，不代表服务已就绪。
 """
 
 struct UsageError: Error { let message: String }
@@ -81,7 +81,7 @@ struct Options {
 
     /// None of them is ever meant as a value. In the place of one, the value was forgotten, e.g. by a script with an empty
     /// variable, and taking `--no-push` for it would push. Read values before flags, or this goes unnoticed.
-    private static let flags: Set = ["--no-push", "--all", "--allow-delete", "--pristine", "--clear-desc", "--json", "--help"]
+    private static let flags: Set = ["--no-push", "--all", "--allow-delete", "--pristine", "--background", "--clear-desc", "--json", "--help"]
 
     mutating func values(_ names: String...) throws -> [String] {
         var result: [String] = []
@@ -670,6 +670,7 @@ func run(_ options: inout Options, command: [String]?) throws {
     let hints = RequestHints(scope: try options.scope(), reason: purpose)
     let only = try options.value("--only")?.split(separator: ",").map(String.init)
     let pristine = options.flag("--pristine")
+    let background = options.flag("--background")
     try options.finish()
     guard !files.isEmpty else { throw UsageError(message: "缺少 --file 或 -p/-e") }
     if let only, only.isEmpty { throw UsageError(message: "--only 缺少键名") }
@@ -691,17 +692,83 @@ func run(_ options: inout Options, command: [String]?) throws {
         values = try readConfigs(files, only: only, executable: executable)
     }
     SanitizedEnvironment.apply(pristine: pristine)
+    if background { return try launchInBackground(executable, command, values) }
     for (name, value) in values { setenv(name, value, 1) }
     // argv[0] stays as typed: virtual environments and multi-call programs depend on it.
     var arguments: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) }
     arguments.append(nil)
-    // Waiting for approval can take minutes, long enough for someone to point the link elsewhere.
-    guard executable.isCurrent else {
-        throw LaunchError(message: "\(DisplayText.plain(executable.launchPath)) 在等待确认期间发生变化，已拒绝执行", status: 126)
-    }
+    try requireCurrent(executable)
     execv(executable.launchPath, &arguments)
     let reason = String(cString: strerror(errno))
     throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: 126)
+}
+
+/// Waiting for approval can take minutes, long enough for someone to point the link elsewhere.
+func requireCurrent(_ executable: ResolvedExecutable) throws {
+    guard executable.isCurrent else {
+        throw LaunchError(message: "\(DisplayText.plain(executable.launchPath)) 在等待确认期间发生变化，已拒绝执行", status: 126)
+    }
+}
+
+/// Starts the approved command in a session of its own, prints its PID and does not wait for it. It gets nothing from
+/// this process but the environment and the working directory: with a copy of a pipe, it would keep the caller, who
+/// reads until the end, waiting for as long as it runs. Expects a sanitized environment, which `values` never enter.
+func launchInBackground(_ executable: ResolvedExecutable, _ command: [String], _ values: [String: String]) throws {
+    func check(_ status: Int32) throws {
+        guard status != 0 else { return }
+        throw LaunchError(message: "无法准备后台执行：\(String(cString: strerror(status)))", status: 126)
+    }
+    var attributes = posix_spawnattr_t(nil as OpaquePointer?)
+    try check(posix_spawnattr_init(&attributes))
+    defer { posix_spawnattr_destroy(&attributes) }
+    try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)))
+    var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
+    try check(posix_spawn_file_actions_init(&actions))
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    for (fd, mode) in [(STDIN_FILENO, O_RDONLY), (STDOUT_FILENO, O_WRONLY), (STDERR_FILENO, O_WRONLY)] {
+        try check(posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", mode, 0))
+    }
+
+    var arguments: [UnsafeMutablePointer<CChar>?] = command.map { strdup($0) }
+    arguments.append(nil)
+    defer { arguments.forEach { free($0) } }
+    // The approved values replace inherited ones of the same name.
+    for name in values.keys { unsetenv(name) }
+    var environment: [UnsafeMutablePointer<CChar>?] = []
+    while let entry = environ[environment.count] { environment.append(entry) }
+    var secrets: [UnsafeMutableBufferPointer<CChar>] = []
+    func wipe() {
+        for secret in secrets {
+            if let base = secret.baseAddress { memset_s(base, secret.count, 0, secret.count) }
+            secret.deallocate()
+        }
+        secrets = []
+    }
+    defer { wipe() }
+    // Put together in place, because a Swift string of the two could not be wiped.
+    for (name, value) in values {
+        let entry = UnsafeMutableBufferPointer<CChar>.allocate(capacity: name.utf8.count + value.utf8.count + 2)
+        secrets.append(entry)
+        strlcpy(entry.baseAddress!, name, entry.count)
+        strlcat(entry.baseAddress!, "=", entry.count)
+        strlcat(entry.baseAddress!, value, entry.count)
+        environment.append(entry.baseAddress)
+    }
+    environment.append(nil)
+
+    var pid: pid_t = 0
+    try requireCurrent(executable)
+    let status = posix_spawn(&pid, executable.launchPath, &actions, &attributes, &arguments, &environment)
+    wipe()
+    guard status == 0 else {
+        let reason = status == ENOENT ? "文件或脚本指定的解释器不存在" : String(cString: strerror(status))
+        throw LaunchError(message: "无法执行 \(DisplayText.plain(executable.launchPath))：\(reason)", status: status == ENOENT ? 127 : 126)
+    }
+    // A caller that no longer reads must not turn a command that runs into a failure. Set only now, because the command
+    // would inherit it.
+    signal(SIGPIPE, SIG_IGN)
+    print(pid)
+    fflush(stdout)
 }
 
 /// The variables of a `run` while the app is not running, which takes that all of them are `config`.
