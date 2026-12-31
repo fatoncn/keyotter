@@ -41,11 +41,15 @@ public enum SessionAnchor {
         let name = node.name.lowercased()
         if node.identity.pid == 1 || node.ppid <= 1 || node.path.isEmpty { return true }
         if hostNames.contains(name) || name.hasPrefix("itermserver") { return true }
-        guard let bundle = node.path.range(of: ".app/Contents/") else { return false }
-        // Interpreters shipped as Python.app inside a framework, and Xcode's command-line tools,
-        // are ordinary command-line processes.
-        return !node.path[..<bundle.lowerBound].contains(".framework/")
-            && !node.path[bundle.upperBound...].hasPrefix("Developer/")
+        return applicationPath(of: node) != nil
+    }
+
+    /// The outermost application bundle, without ".app". Interpreters shipped as Python.app inside a framework,
+    /// and Xcode's command-line tools, are ordinary command-line processes and belong to none.
+    private static func applicationPath(of node: ProcessNode) -> String? {
+        guard let bundle = node.path.range(of: ".app/Contents/"), !node.path[..<bundle.lowerBound].contains(".framework/"),
+              !node.path[bundle.upperBound...].hasPrefix("Developer/") else { return nil }
+        return String(node.path[..<bundle.lowerBound])
     }
 
     /// A known program that people work in, which settles that launchd did not start the caller as a job of its own.
@@ -156,8 +160,7 @@ public enum SessionAnchor {
     }
 
     private static func applicationName(of node: ProcessNode) -> String {
-        guard let bundle = node.path.range(of: ".app/Contents/") else { return node.name }
-        return (String(node.path[..<bundle.lowerBound]) as NSString).lastPathComponent
+        applicationPath(of: node).map { ($0 as NSString).lastPathComponent } ?? node.name
     }
 
     /// "Orca" and "Orca Agents" are one application.

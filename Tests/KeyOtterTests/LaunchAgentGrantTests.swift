@@ -821,6 +821,90 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
         guard case .refused = origin([processNode(502, 1, "/Applications/KeyOtter.app/Contents/MacOS/x"), top]) else { return XCTFail("the CLI alone") }
     }
 
+    /// They live inside Xcode.app or a framework, but nobody works in them.
+    private static let developer = "/Applications/Xcode.app/Contents/Developer/"
+    private static let xcodePython = developer + "Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+    private static let commandLineTools = [
+        xcodePython, developer + "usr/bin/xctest", developer + "Toolchains/XcodeDefault.xctoolchain/usr/bin/swift",
+        "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"
+    ]
+
+    func testJobsRunByXcodesToolsMayKeepAGrant() throws {
+        let job = try script("job.py", "1\n", mode: 0o644)
+        let command = ["/usr/bin/python3", job]
+        for path in Self.commandLineTools {
+            let root = processNode(500, 1, path)
+            try run("com.example.python", command, root: root)
+            launchd.pid = 500
+            let found = origin([processNode(502, 500, "/x/keyotter"), root, top])
+            guard case .task(root: root, let binding) = found else { return XCTFail("\(path): \(found)") }
+            XCTAssertEqual(binding.targets.map(\.declaredPath), [job], path)
+        }
+
+        // The whole way, with the real one. Where it lives depends on the developer tools that are selected.
+        try run("com.example.python", command, root: python())
+        try assertRead(windows: 1, unseals: 1)
+        let request = try XCTUnwrap(presented.values.last)
+        XCTAssertEqual(GrantScope.allCases.filter(request.allows), [.once, .host])
+        XCTAssertEqual(ApprovalSummary(request).title(of: .host), "此启动任务")
+        XCTAssertEqual(service.status.grants.map(\.label), ["任务 com.example.python"])
+        try assertRead(windows: 0, unseals: 0)
+    }
+
+    /// `/usr/bin/python3` replaces itself several times before it is the interpreter.
+    private func python() throws -> ProcessNode {
+        let pid = try launch("/usr/bin/python3", ["-I", "-c", "input()"]).identity.pid
+        for _ in 0..<200 {
+            if let node = ProcessInspector.node(pid), node.path.hasSuffix(".app/Contents/MacOS/Python") {
+                return ProcessNode(identity: node.identity, ppid: 1, path: node.path)
+            }
+            usleep(50_000)
+        }
+        throw KeyOtterError("python3 did not start")
+    }
+
+    func testDetachedXcodeToolsAreOnlyApprovedOnce() throws {
+        launchd.type = nil
+        for path in Self.commandLineTools {
+            let root = processNode(500, 1, path)
+            XCTAssertFalse(SessionAnchor.isInteractiveHost(root), path)
+            XCTAssertEqual(SessionAnchor.hostName(of: root), (path as NSString).lastPathComponent)
+            guard case .refused(_, job: nil) = origin([processNode(502, 500, "/x/keyotter"), root, top]) else { return XCTFail(path) }
+        }
+
+        let live = try bash()
+        come(from: ProcessNode(identity: live.identity, ppid: 1, path: Self.xcodePython))
+        decide(.once)
+        try assertRead(windows: 1, unseals: 1)
+        XCTAssertEqual(GrantScope.allCases.filter(try XCTUnwrap(presented.values.last).allows), [.once])
+        for scope in [GrantScope.session, .project, .host] {
+            decide(.allow(scope, .ninetyDays))
+            XCTAssertEqual(try read().status, 1, "\(scope)")
+        }
+        XCTAssertEqual([service.status.grants.count, savedKeys().count], [0, 0])
+    }
+
+    func testApplicationsThatPeopleWorkInRemainHosts() {
+        let hosts: [(path: String, name: String)] = [
+            ("/Applications/Xcode.app/Contents/MacOS/Xcode", "Xcode"),
+            ("/Applications/Orca.app/Contents/MacOS/Orca", "Orca"),
+            ("/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper", "Orca"),
+            ("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "Terminal"),
+            ("/Applications/iTerm2.app/Contents/MacOS/iTerm2", "iTerm2"),
+            ("/Applications/Cursor.app/Contents/MacOS/Cursor", "Cursor")
+        ]
+        for (path, name) in hosts {
+            let host = processNode(400, 1, path)
+            XCTAssertTrue(SessionAnchor.isInteractiveHost(host), path)
+            XCTAssertEqual(SessionAnchor.hostName(of: host), name, path)
+            // Also when one of Xcode's own tools runs in between.
+            for tool in ["/bin/zsh", Self.xcodePython] {
+                XCTAssertEqual(origin([processNode(502, 500, "/x/keyotter"), processNode(500, 400, tool), host, top]), .ordinary, path)
+            }
+        }
+        XCTAssertEqual(launchd.calls.values.count, 0, "launchd was not even asked")
+    }
+
     // MARK: The file
 
     private func record(_ change: (inout [String: Any]) -> Void = { _ in }) throws -> GrantRecord {
