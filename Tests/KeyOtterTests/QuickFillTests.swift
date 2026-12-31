@@ -19,7 +19,7 @@ final class QuickFillTests: TemporaryDirectoryTestCase {
         service = AgentService(
             store: store, sealer: sealer ?? self.sealer,
             sops: SopsAdapter(helperPath: Self.cliPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
-            trust: { cli.matches($0) }
+            trust: { cli.matches($0) }, approvalTimeout: 20, now: monotonicNow, readChain: Self.chainBelowTests
         )
         let secret = try SopsAdapter().generateMasterKey()
         recipient = try SopsAdapter().recipient(for: secret)

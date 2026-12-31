@@ -175,6 +175,15 @@ class TemporaryDirectoryTestCase: XCTestCase {
 
     override func tearDownWithError() throws { try FileManager.default.removeItem(atPath: directory) }
 
+    /// Presents the test process as a terminal, so anchors do not depend on what launched the tests.
+    static let chainBelowTests: @Sendable (pid_t) -> [ProcessNode] = { pid in
+        let chain = ProcessInspector.chain(from: pid)
+        guard let end = chain.firstIndex(where: { $0.identity.pid == getpid() }) else { return chain }
+        return chain[..<end] + [
+            ProcessNode(identity: chain[end].identity, ppid: 1, path: "/Applications/Host.app/Contents/MacOS/Host")
+        ]
+    }
+
     /// The command-line tool as a file to copy or inspect. Never run it from here: use `cliPath`.
     static var cliBinary: String {
         Bundle(for: TemporaryDirectoryTestCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent("keyotter").path

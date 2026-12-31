@@ -120,7 +120,14 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         service = AgentService(
             store: store, sealer: sealer,
             sops: SopsAdapter(helperPath: Self.cliPath, sopsPath: sopsPath, helperEnvironment: ["KEYOTTER_DATA_DIR": directory]),
-            trust: { _ in true }, approvalTimeout: 20, now: monotonicNow, readChain: { ProcessInspector.chain(from: $0) }
+            trust: { _ in true }, approvalTimeout: 20, now: monotonicNow,
+            // The CLI is started without a shell, so the test process also plays what runs in the terminal: a session needs one.
+            readChain: { pid in
+                var chain = Self.chainBelowTests(pid)
+                guard let host = chain.last, host.identity.pid == getpid() else { return chain }
+                chain.insert(ProcessNode(identity: host.identity, ppid: host.identity.pid, path: "/usr/local/bin/worker"), at: chain.count - 1)
+                return chain
+            }
         )
         decide(decision)
         try service.start()
