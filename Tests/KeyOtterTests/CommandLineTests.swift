@@ -310,18 +310,24 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         let vault = directory + "/a.yaml"
         XCTAssertEqual(try cli("set", "--name", "示例", "--file", vault, "--risk", "config", "ONE", input: "v").status, 0)
         let marker = directory + "/started"
-        let run = ["run", "--file", vault, "--reason", "测试"]
-        let tail = ["--", "/usr/bin/touch", marker]
-        let mistakes = [
-            run + ["--background", "--background"] + tail, run + ["--background=1"] + tail, run + ["--background"],
-            ["run", "--file", vault, "--reason", "--background"] + tail, run + ["--only", "--background"] + tail,
-            run + ["--scope", "--background"] + tail, run + ["-v", "--background"] + tail, run + ["--file", "--background"] + tail,
+        let run: [String] = ["run", "--file", vault, "--reason", "测试"]
+        let tail: [String] = ["--", "/usr/bin/touch", marker]
+        // One long literal of `+` chains takes Swift 6.1 too long to type-check.
+        func runWith(_ options: String...) -> [String] { run + options + tail }
+        let withoutCommand: [String] = run + ["--background"]
+        let asReason: [String] = ["run", "--file", vault, "--reason", "--background"] + tail
+        let otherDirectory: String = directory + "/x"
+        let mistakes: [[String]] = [
+            runWith("--background", "--background"), runWith("--background=1"), withoutCommand,
+            asReason, runWith("--only", "--background"),
+            runWith("--scope", "--background"), runWith("-v", "--background"), runWith("--file", "--background"),
             ["set", "--file", vault, "--name", "示例", "--background", "TWO"], ["set", "--file", vault, "--name", "--background", "TWO"],
             ["sync", "--background"], ["list", "--background"], ["status", "--background"], ["keys", "--file", vault, "--background"],
             ["meta", "--file", vault, "ONE", "--background"], ["risk", "--file", vault, "--background"], ["rm", "--file", vault, "ONE", "--background"],
             ["config", "--background"], ["log", "--background"], ["lock", "--background"], ["revoke", "--all", "--background"],
-            ["recipient", "--background"], ["init", "-v", "--background", "--vault-dir", directory + "/x"], ["--background"]
+            ["recipient", "--background"], ["init", "-v", "--background", "--vault-dir", otherDirectory], ["--background"]
         ]
+        XCTAssertEqual(mistakes.count, 24)
         for arguments in mistakes {
             let output = try start(Self.cliPath, arguments, input: "v")()
             XCTAssertEqual(output.status, 2, "\(arguments) \(output.stderr.prefix(100))")
