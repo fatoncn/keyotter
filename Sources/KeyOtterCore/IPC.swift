@@ -94,6 +94,40 @@ public struct AgentStatus: Codable, Equatable, Sendable {
         public var programIdentifier: String?
         /// For one launch agent, bound to its files. Optional like the others.
         public var isLaunchAgent: Bool?
+        /// What people call the variables in `keys`, for those with a name. Safe to display, but unsigned text from the repository:
+        /// always shown next to the variable.
+        public let keyNames: [String: String]
+
+        init(
+            id: String, scope: GrantScope, label: String, ownerPID: Int32, keyName: String, vaultName: String?, vaultPath: String,
+            operation: VaultOperation, keys: [String], secondsLeft: Int, hasMixedExpiries: Bool = false, risk: RiskLevel = .standard,
+            isUnlimited: Bool? = nil, isDormant: Bool? = nil, programIdentifier: String? = nil, isLaunchAgent: Bool? = nil,
+            keyNames: [String: String] = [:]
+        ) {
+            (self.id, self.scope, self.label, self.ownerPID) = (id, scope, label, ownerPID)
+            (self.keyName, self.vaultName, self.vaultPath) = (keyName, vaultName, vaultPath)
+            (self.operation, self.keys, self.secondsLeft) = (operation, keys, secondsLeft)
+            (self.hasMixedExpiries, self.risk, self.isUnlimited, self.isDormant) = (hasMixedExpiries, risk, isUnlimited, isDormant)
+            (self.programIdentifier, self.isLaunchAgent) = (programIdentifier, isLaunchAgent)
+            self.keyNames = keyNames.mapValues { DisplayText.plain($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.value.isEmpty }
+        }
+
+        /// Goes through the same clean-up. An older app does not send the names.
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                id: try values.decode(String.self, forKey: .id), scope: try values.decode(GrantScope.self, forKey: .scope),
+                label: try values.decode(String.self, forKey: .label), ownerPID: try values.decode(Int32.self, forKey: .ownerPID),
+                keyName: try values.decode(String.self, forKey: .keyName), vaultName: try values.decodeIfPresent(String.self, forKey: .vaultName),
+                vaultPath: try values.decode(String.self, forKey: .vaultPath), operation: try values.decode(VaultOperation.self, forKey: .operation),
+                keys: try values.decode([String].self, forKey: .keys), secondsLeft: try values.decode(Int.self, forKey: .secondsLeft),
+                hasMixedExpiries: try values.decode(Bool.self, forKey: .hasMixedExpiries), risk: try values.decode(RiskLevel.self, forKey: .risk),
+                isUnlimited: try values.decodeIfPresent(Bool.self, forKey: .isUnlimited), isDormant: try values.decodeIfPresent(Bool.self, forKey: .isDormant),
+                programIdentifier: try values.decodeIfPresent(String.self, forKey: .programIdentifier),
+                isLaunchAgent: try values.decodeIfPresent(Bool.self, forKey: .isLaunchAgent),
+                keyNames: try values.decodeIfPresent([String: String].self, forKey: .keyNames) ?? [:]
+            )
+        }
     }
     public struct Key: Codable, Equatable, Sendable {
         public let name: String

@@ -218,6 +218,28 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// What `.keyotter.json` calls the variables of existing grants, for display only: settings that cannot be read mean no names
+/// here, because a grant has to stay visible to be revoked. Everything that goes by the levels keeps failing instead.
+struct SavedKeyNames {
+    private let config: KeyOtterConfig
+    private let load: (String) throws -> RiskPolicy
+    /// By vault directory, so that each one is read once. Nil for one that could not be read.
+    private var policies: [String: RiskPolicy?] = [:]
+
+    init(config: KeyOtterConfig, load: @escaping (String) throws -> RiskPolicy = { try RiskPolicy.load(from: $0).policy }) {
+        (self.config, self.load) = (config, load)
+    }
+
+    /// - Parameter path: canonical.
+    mutating func names(of keys: some Sequence<String>, inVault path: String) -> [String: String] {
+        guard let root = config.vault(containing: path).map({ canonicalPath($0.path) ?? $0.path }) else { return [:] }
+        let policy = policies[root] ?? (try? load(root))
+        policies[root] = .some(policy)
+        guard let policy, let file = VaultBinding.relativePath(of: path, below: root), let meta = policy.meta[file] else { return [:] }
+        return keys.reduce(into: [:]) { $0[$1] = meta[$1]?.name }
+    }
+}
+
 /// The levels of the variables in one vault: a variable's own setting, else the file's, else the default.
 public struct FileRisk: Sendable {
     public enum Source: Sendable {

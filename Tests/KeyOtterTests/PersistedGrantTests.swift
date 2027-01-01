@@ -302,6 +302,50 @@ final class PersistedGrantTests: PersistedGrantTestCase {
         }
     }
 
+    /// From `.keyotter.json` alone: neither the vault nor the master key is touched, and no damage there hides a grant.
+    func testGrantsCarryTheSavedNamesOfTheirVariables() throws {
+        decide(.once)
+        for key in ["FOUR", "FIVE"] { XCTAssertEqual(try cli("set", "--name", "示例 \(key)", "--file", file, key, input: "x", in: project).status, 0) }
+        decide(.allow(.project, .ninetyDays))
+        XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true", in: project).status, 0)
+        let (root, unseals) = (directory + "/vault", sealer.reasons.values.count)
+        let (policy, names) = (root + "/.keyotter.json", ["TWO": "示例", "FOUR": "示例 FOUR", "FIVE": "示例 FIVE"])
+        let saved = try XCTUnwrap(FileManager.default.contents(atPath: policy))
+        for isDormant in [false, true] {
+            if isDormant { try restart() }
+            let grant = { [self] in try XCTUnwrap(service.status.grants.first) }
+            XCTAssertEqual([try grant().isDormant == true, try grant().keys.count == 4], [isDormant, true])
+            XCTAssertEqual(try grant().keyNames, names)
+            XCTAssertEqual(chmod(file, 0), 0)
+            XCTAssertEqual(try grant().keyNames, names, "the vault is not read")
+            XCTAssertEqual(chmod(file, 0o600), 0)
+            let listed = try cli("status").stdout
+            XCTAssertTrue(listed.contains("[示例 FIVE (FIVE), 示例 FOUR (FOUR), ONE, 示例 (TWO)]"), listed)
+
+            let hostile = String(decoding: saved, as: UTF8.self).replacingOccurrences(of: "示例 FOUR", with: "a\\u202eb")
+            for (text, mode) in [("{", 0o644), (hostile, 0o644), (String(decoding: saved, as: UTF8.self), 0o666)] as [(String, mode_t)] {
+                try Data(text.utf8).write(to: URL(fileURLWithPath: policy))
+                XCTAssertEqual(chmod(policy, mode), 0)
+                XCTAssertEqual(try grant().keyNames, [:])
+                XCTAssertEqual(try grant().keys.count, 4)
+            }
+            unlink(policy)
+            XCTAssertEqual(try grant().keyNames, [:])
+            try saved.write(to: URL(fileURLWithPath: policy))
+            XCTAssertEqual(chmod(policy, 0o644), 0)
+            XCTAssertEqual(try grant().keyNames, names, "read afresh every time")
+        }
+        XCTAssertEqual(sealer.reasons.values.count, unseals)
+        try store.updateConfig { try $0.unbind("work") }
+        XCTAssertEqual(service.status.grants.map(\.keyNames), [[:]], "not in a bound directory any more")
+        // Only the names are forgiving: the next check of the grants still takes unreadable levels for the highest.
+        try store.bind("work", root)
+        try Data("{".utf8).write(to: URL(fileURLWithPath: policy))
+        XCTAssertEqual(service.status.grants.count, 1)
+        XCTAssertEqual(try cli("status").status, 0)
+        XCTAssertEqual(service.status.grants, [])
+    }
+
     func testOnlyWhatIsLeftOfTheTimeIsRestored() throws {
         try assertRead(windows: 1, unseals: 1)
         try restart(after: 89 * 86400)
@@ -948,13 +992,13 @@ final class GrantHandoverTests: PersistedGrantTestCase {
             let item = try XCTUnwrap(menu.items.first { $0.title.hasPrefix(path[path.count - 1]) }, path[path.count - 1])
             XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
         }
-        let label = { [self] in service.status.grants[0].compactSummary(in: service.config.allVaults) }
+        let label = { [self] in service.status.grants[0].groupRowSummary(in: service.config.allVaults) }
         for (isFrozen, count) in [(false, 0), (true, 3)] {
             for action in ["one", "all", "limit"] {
                 try approveAlways()
                 if isFrozen { freeze(true) }
                 switch action {
-                case "one": try click([label()])
+                case "one": try click([label(), "收回此条授权"])
                 case "all": try click(["授权管理与收回", "收回全部免弹授权（含已保存）"])
                 default: try click(["偏好设置", "最长授权上限", "90 天"])
                 }

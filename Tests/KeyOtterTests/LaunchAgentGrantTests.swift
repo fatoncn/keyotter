@@ -1039,8 +1039,8 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             id: "1", scope: .host, label: "任务 " + String(repeating: "com.example.", count: 9) + "job", ownerPID: 0, keyName: "work", vaultName: "work", vaultPath: file,
             operation: .read, keys: ["ONE"], secondsLeft: 86400, isLaunchAgent: true
         )
-        let text = long.compactSummary(in: [])
-        XCTAssertLessThanOrEqual(text.count, 60)
+        let text = GrantGroup(grants: [long]).title
+        XCTAssertLessThanOrEqual(text.count, 72)
         XCTAssertTrue(text.hasPrefix("任务 com."), text)
         let data = try JSONSerialization.data(withJSONObject: ((try JSONSerialization.jsonObject(with: JSONEncoder().encode(long))) as? [String: Any] ?? [:]).filter { $0.key != "isLaunchAgent" })
         XCTAssertNil(try JSONDecoder().decode(AgentStatus.Grant.self, from: data).isLaunchAgent, "an older app does not send it")

@@ -145,7 +145,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
-While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu lists the first 2 grants. Click one to revoke it, or hover over it for the full variable names and path. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is under 「授权管理与收回」 (manage and revoke grants). With more than 2 grants, that submenu reads 「更多授权与收回（另 N 条）」 (N more) and also lists the remaining ones.
+While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu groups grants by what they cover: an application, a project, a launch agent or a session. Up to 6 grants are listed directly; with more, each group becomes a submenu, and with more than 6 groups those after the fifth move to 「更多授权分组（另 M 组）」 (M more groups). Hover over a grant for its full path, time left, policy and every approved variable, shown as `name（VARIABLE）`. Only 「收回此条授权」 (revoke this grant) in there revokes it; clicking the row does not. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is under 「授权管理与收回」 (manage and revoke grants).
 
 ## Best Practices
 
@@ -357,7 +357,7 @@ unset SOPS_AGE_KEY
 ## Command Reference
 
 ```sh
-keyotter status                                  # state, master keys, vault directories and their sync state, active grants
+keyotter status                                  # state, master keys, vault directories and their sync state, active grants with all variables and their names
 keyotter list                                    # or -v <directory>, or --all
 keyotter recipient                               # public key of the current or else the preferred directory; in scripts, or with several keys
                                                  # and no directory, name it: --key <key>, or -v <directory>
@@ -388,7 +388,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v1.4.0 && git push origin v1.4.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.5.0 && git push origin v1.5.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 

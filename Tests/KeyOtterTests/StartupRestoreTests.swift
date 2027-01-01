@@ -499,7 +499,7 @@ final class StartupRestoreTests: PersistedGrantTestCase {
     @MainActor private func clickRestore(_ app: AppDelegate) throws {
         let menu = NSMenu()
         app.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
-        let more = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("授权管理与收回") || $0.title.hasPrefix("更多授权与收回") }?.submenu)
+        let more = try XCTUnwrap(menu.items.first { $0.title == "授权管理与收回" }?.submenu)
         let item = try XCTUnwrap(more.items.first { $0.title == "立即恢复已保存授权" })
         XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
     }
