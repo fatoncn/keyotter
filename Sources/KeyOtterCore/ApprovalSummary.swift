@@ -207,6 +207,8 @@ public struct ApprovalSummary {
 private struct CompactPath {
     private let vaultName: String
     private let parts: [String]
+    /// "/" for a path from the root, which only a file outside every vault directory has.
+    private let root: String
     /// From the full path to the one with only the file's own directory, where "…/" stands for the outer ones.
     private let folded: [String]
 
@@ -215,7 +217,7 @@ private struct CompactPath {
         let prefix = location.map { bindings.count > 1 ? $0.binding.name + ":" : "" } ?? ""
         let full = location.map { DisplayText.plain(($0.relativePath as NSString).deletingPathExtension) } ?? DisplayText.path(path)
         let parts = full.split(separator: "/").map(String.init)
-        (vaultName, self.parts) = (prefix, parts)
+        (vaultName, self.parts, root) = (prefix, parts, location == nil && full.hasPrefix("/") ? "/" : "")
         folded = [prefix + full] + parts.indices.dropFirst().dropLast().filter { parts[$0] != "…" }.map { prefix + "…/" + parts[$0...].joined(separator: "/") }
     }
 
@@ -223,7 +225,7 @@ private struct CompactPath {
     func fitted(to limit: Int, preferred: Int) -> String {
         if let path = folded.first(where: { $0.count <= min(limit, preferred) }) { return path }
         if let shortest = folded.last, shortest.count <= limit { return shortest }
-        let mark = parts.count > 2 ? "…/" : ""
+        let mark = parts.count > 2 ? "…/" : root
         let names = [String(vaultName.dropLast())] + parts.suffix(2)
         var widths = names.map(\.count)
         // The longest one gives way, and the separators stay.

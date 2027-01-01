@@ -375,6 +375,22 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertTrue(ends[0].hasPrefix("team-secrets:project-") && ends[0].contains("one/live · [A_VA…]"), ends[0])
     }
 
+    func testALongPathOutsideEveryVaultStaysAbsolute() {
+        let long = String(repeating: "directory-", count: 20)
+        for bindings in [[VaultBinding("default", "/v")], [VaultBinding("default", "/v"), VaultBinding("work", "/w")]] {
+            let row = { (path: String) in
+                let row = self.grant([String(repeating: "K", count: 60)], path: path).groupRowSummary(in: bindings)
+                XCTAssertEqual(row.count, 72, "uses all of the room: \(row)")
+                return row
+            }
+            let (two, one) = (row("/\(long)/dev.yaml"), row("/\(long).yaml"))
+            XCTAssertTrue(two.hasPrefix("/directory-") && two.contains("-/dev.yaml · [KKKK…]"), two)
+            XCTAssertTrue(one.hasPrefix("/directory-") && one.contains("-.yaml · [KKKK…]"), one)
+            XCTAssertTrue(row("/x/\(long)/dev.yaml").hasPrefix("…/directory-"))
+            XCTAssertTrue(row("/v/\(long)/dev.yaml").hasPrefix(bindings.count > 1 ? "default:directory-" : "directory-"))
+        }
+    }
+
     func testRowsNeverExceedTheirLimit() {
         let long = String(repeating: "很长LONG_", count: 40)
         let paths = ["/v/a.yaml", "/v/\(long)/\(long).yaml", "/v/\(long)/\(long)/\(long).yaml", "/elsewhere/\(long)/\(long)/dev.yaml"]
