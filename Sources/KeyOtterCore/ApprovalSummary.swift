@@ -261,8 +261,8 @@ extension AgentStatus.Grant {
         return "\(action)\(path) · \(keySummary(room - path.count))\(end)"
     }
 
-    /// The first name that fits together with its variable, else the variable alone or the number of them. A single variable
-    /// keeps at least its start.
+    /// The first name that fits together with its variable. Else the one with the most room for its name, which keeps at least four
+    /// characters, before a whole variable if possible or one with at least seven. Else the number of variables, or the only one.
     private func keySummary(_ limit: Int) -> String {
         let more = keys.count > 1 ? " 等 \(keys.count) 项" : ""
         for key in keys {
@@ -270,10 +270,19 @@ extension AgentStatus.Grant {
             let text = "\(name) [\(DisplayText.plain(key))]\(more)"
             if text.count <= limit { return text }
         }
+        let room = limit - " []\(more)".count
+        let named = keys.compactMap { key in keyNames[key].map { (name: $0, key: DisplayText.plain(key)) } }
+        for shortestKey in [Int.max, 8] {
+            let fitting = named.map { ($0.name, $0.key, width: min($0.name.count, room - min($0.key.count, shortestKey))) }
+                .filter { $0.width >= min($0.0.count, 5) }
+            guard let (name, key, width) = fitting.max(by: { $0.width < $1.width }) else { continue }
+            return "\(Self.start(of: name, to: width)) [\(Self.start(of: key, to: room - width))]\(more)"
+        }
         guard keys.count == 1 else { return "（\(keys.count) 项）" }
-        let (key, width) = (DisplayText.plain(keys[0]), max(5, limit - 2))
-        return "[\(key.count > width ? key.prefix(width - 1) + "…" : key)]"
+        return "[\(Self.start(of: DisplayText.plain(keys[0]), to: max(5, limit - 2)))]"
     }
+
+    private static func start(of text: String, to limit: Int) -> String { text.count > limit ? text.prefix(limit - 1) + "…" : text }
 
     /// Cuts the name in "整个 name", "任务 name" or "项目 name（program）", not the word before it. The program is cut only when next to
     /// nothing is left of the project, and never loses just one of its brackets.
