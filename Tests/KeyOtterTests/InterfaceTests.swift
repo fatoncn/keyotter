@@ -275,6 +275,36 @@ final class MenuTests: XCTestCase {
         }
     }
 
+    /// Only some of the variables of a saved grant may be back in memory, and the two parts may even have different labels.
+    func testBothPartsOfAGrantSayWhatIsRevokedWithThem() throws {
+        let build = { (id: String, label: String, keys: [String], names: [String: String], isDormant: Bool) in
+            AgentStatus.Grant(
+                id: id, scope: .host, label: label, ownerPID: 0, keyName: "default", vaultName: "default", vaultPath: "/Users/demo/vaults/web/\(id).yaml",
+                operation: .read, keys: keys, secondsLeft: 604799, isDormant: isDormant ? true : nil, keyNames: names
+            )
+        }
+        let active = build("both", "整个 IDE", ["THREE"], ["THREE": "三号"], false)
+        let dormant = build("both", "整个 com.example.ide", ["ONE", "TWO"], ["ONE": "一号"], true)
+        let single = build("single", "整个 IDE", ["FOUR"], [:], false)
+        let notes = ["将一并收回待恢复的 2 项：一号（ONE）、TWO", "将一并收回已生效的 1 项：三号（THREE）"]
+        for extra in [0, 6] {
+            let more = (0..<extra).map { build("extra\($0)", "整个 IDE", ["A"], [:], false) }
+            fill(.locked, grants: [active, dormant, single] + more, config: demoConfig)
+            let rows = (menu.items + menu.items.flatMap { $0.submenu?.items ?? [] }).filter { $0.submenu != nil && $0.representedObject is String }
+            XCTAssertEqual(rows.count, 3 + extra)
+            for row in rows {
+                let isDormant = row.title.contains("待恢复")
+                let expected = row.representedObject as? String == "both" ? [notes[isDormant ? 1 : 0]] : []
+                let details = try XCTUnwrap(row.submenu)
+                XCTAssertEqual(titles(details).filter { $0.contains("一并收回") }, expected)
+                XCTAssertEqual(Array(titles(details).suffix(expected.count + 1)), expected + ["收回此条授权"])
+                if let note = expected.first { XCTAssertFalse(try item(note, in: details).isEnabled) }
+                XCTAssertEqual(row.toolTip?.components(separatedBy: "\n").filter { $0.contains("一并收回") }, expected)
+            }
+            assertIsTidy(menu)
+        }
+    }
+
     func testSavedGrantsCanBeRestoredFromTheMenu() throws {
         for count in [1, 3, 8] {
             var grants = grants(count)

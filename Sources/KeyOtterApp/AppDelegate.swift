@@ -210,26 +210,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// submenu of a grant, so that a slip on a row does nothing.
     private func addGrants(_ status: AgentStatus, in vaults: [VaultBinding], to menu: NSMenu) {
         let (groups, limit) = (status.grantGroups, 6)
+        // By what revoking goes by. The other part of a grant may be in another group.
+        let parts = Dictionary(grouping: status.grants, by: \.id)
+        let add = { (grant: AgentStatus.Grant, menu: NSMenu) in
+            self.addGrant(grant, besides: parts[grant.id]?.filter { $0.isDormant != grant.isDormant } ?? [], in: vaults, to: menu)
+        }
         if status.grants.count <= limit {
             for group in groups {
                 addNote(group.title, to: menu)
-                for grant in group.grants { addGrant(grant, in: vaults, to: menu) }
+                for grant in group.grants { add(grant, menu) }
             }
         } else {
             let shown = groups.count > limit ? limit - 1 : groups.count
             let more = groups.count > shown ? NSMenu() : nil
             for (index, group) in groups.enumerated() {
                 let submenu = addSubmenu(group.title, to: index < shown ? menu : more ?? menu)
-                for grant in group.grants { addGrant(grant, in: vaults, to: submenu) }
+                for grant in group.grants { add(grant, submenu) }
             }
             if let more { addSubmenu("更多授权分组（另 \(groups.count - shown) 组）", more, to: menu) }
         }
         let management = addSubmenu("授权管理与收回", to: menu)
-        if status.grants.contains(where: { $0.isDormant == true }) { add("立即恢复已保存授权", #selector(restoreSavedGrants), to: management) }
-        add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: management)
+        if status.grants.contains(where: { $0.isDormant == true }) { self.add("立即恢复已保存授权", #selector(restoreSavedGrants), to: management) }
+        self.add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: management)
     }
 
-    private func addGrant(_ grant: AgentStatus.Grant, in vaults: [VaultBinding], to menu: NSMenu) {
+    /// - Parameter others: what goes together with it, because only some of the variables of a saved grant are in memory.
+    private func addGrant(_ grant: AgentStatus.Grant, besides others: [AgentStatus.Grant], in vaults: [VaultBinding], to menu: NSMenu) {
         let (path, time) = (DisplayText.plain(grant.vaultPath), grant.timeDescription)
         let details = addSubmenu(grant.groupRowSummary(in: vaults), to: menu)
         addNote("范围：\(grant.label)\(grant.programNote.map { " · " + $0 } ?? "")", to: details)
@@ -240,12 +246,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addNote("已授权密钥（\(grant.keys.count) 项）", to: details)
         for key in grant.namedKeys({ "\($0)（\($1)）" }) { addNote(key, to: details) }
         details.addItem(.separator())
+        let notes = others.map {
+            let variables = $0.namedKeys { "\($0)（\($1)）" }.joined(separator: "、")
+            return "将一并收回\($0.isDormant == true ? "待恢复" : "已生效")的 \($0.keys.count) 项：\(variables)"
+        }
+        for note in notes { addNote(note, to: details) }
         add("收回此条授权", #selector(revokeGrant), to: details).representedObject = grant.id
 
         guard let item = menu.items.last else { return }
         item.representedObject = grant.id
         let lines = [grant.label, grant.programNote, path, time, "危险等级 \(grant.lockNote)", "主密钥 \(grant.keyName)", grant.ownerNote]
-        item.toolTip = (lines.compactMap { $0 } + grant.namedKeys { "\($0) (\($1))" }.map { "• " + $0 }).joined(separator: "\n")
+        item.toolTip = (lines.compactMap { $0 } + grant.namedKeys { "\($0) (\($1))" }.map { "• " + $0 } + notes).joined(separator: "\n")
     }
 
     private func addQuickFill(_ hotKey: HotKeyManager.State, to menu: NSMenu) {
