@@ -154,14 +154,16 @@ final class MenuTests: XCTestCase {
         }
     }
 
-    private func grants(_ count: Int) -> [AgentStatus.Grant] {
+    private func grants(_ count: Int, label: (Int) -> String = { _ in "整个 Orca" }) -> [AgentStatus.Grant] {
         (0..<count).map {
             .init(
-                id: "\($0)", scope: .host, label: "整个 Orca", ownerPID: 7, keyName: "default", vaultName: "default",
+                id: "\($0)", scope: .host, label: label($0), ownerPID: 7, keyName: "default", vaultName: "default",
                 vaultPath: "/Users/demo/vaults/app\($0)/staging.yaml", operation: .read, keys: ["A", "B", "C"], secondsLeft: 604799
             )
         }
     }
+
+    private func ids(_ menu: NSMenu) -> [String] { menu.items.compactMap { $0.representedObject as? String } }
 
     private let demoConfig = {
         var config = KeyOtterConfig()
@@ -194,45 +196,106 @@ final class MenuTests: XCTestCase {
         assertIsTidy(menu)
     }
 
-    func testTheFirstLevelShowsTwoGrantsAtMost() throws {
-        let cases = [(1, "授权管理与收回"), (2, "授权管理与收回"), (3, "更多授权与收回（另 1 条）"), (4, "更多授权与收回（另 2 条）")]
-        for (count, submenuTitle) in cases {
+    func testUpToSixGrantsAreListedBelowWhoIsCovered() throws {
+        for count in 1...6 {
             fill(.unlocked, grants: grants(count), config: demoConfig)
-            let rows = (0..<count).map { "整个 Orca · app\($0)/staging（3 项） · 剩 6 天" }
-            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…"] + rows.prefix(2) + [submenuTitle, "云同步：检查中…"] + bottom)
-            let more = try submenu(submenuTitle)
-            XCTAssertEqual(titles(more), rows.dropFirst(2) + ["收回全部免弹授权（含已保存）"], "nothing from the first level again")
-            XCTAssertEqual(more.items.map(\.isSeparatorItem), count > 2 ? rows.dropFirst(2).map { _ in false } + [true, false] : [false])
-            let ids = { (menu: NSMenu) in menu.items.compactMap { $0.representedObject as? String } }
-            XCTAssertEqual(ids(menu), (0..<min(count, 2)).map { "\($0)" })
-            XCTAssertEqual(ids(more), (0..<count).dropFirst(2).map { "\($0)" })
-            XCTAssertEqual(try item("收回全部", in: more).keyEquivalent, "l")
-            XCTAssertEqual(try item("收回全部", in: more).keyEquivalentModifierMask, .command)
+            let rows = (0..<count).map { "app\($0)/staging · （3 项） · 剩 6 天" }
+            let head = ["免弹授权中（\(count) 条）", "快速填密…", "整个 Orca（\(count) 条）"]
+            XCTAssertEqual(titles(menu), head + rows + ["授权管理与收回", "云同步：检查中…"] + bottom)
+            XCTAssertFalse(try item("整个 Orca").isEnabled)
+            XCTAssertEqual(ids(menu), (0..<count).map { "\($0)" })
+            let management = try submenu("授权管理与收回")
+            XCTAssertEqual(titles(management), ["收回全部免弹授权（含已保存）"])
+            XCTAssertEqual(try item("收回全部", in: management).keyEquivalent, "l")
+            XCTAssertEqual(try item("收回全部", in: management).keyEquivalentModifierMask, .command)
             assertIsTidy(menu)
         }
+        fill(.unlocked, grants: grants(4) { $0 % 2 == 0 ? "项目 web（Orca）" : "整个 Orca" }, config: demoConfig)
+        let rows = ["整个 Orca（2 条）", "app1/staging", "app3/staging", "项目 web（Orca）（2 条）", "app0/staging", "app2/staging"]
+        XCTAssertEqual(titles(menu).dropFirst(2).prefix(6).map { $0.components(separatedBy: " · ")[0] }, rows)
         fill(.unlocked, config: demoConfig)
-        XCTAssertFalse(titles(menu).contains { $0.contains("授权管理") || $0.contains("更多授权") })
+        XCTAssertFalse(titles(menu).contains { $0.contains("授权管理") || $0.contains("整个 Orca") })
         assertIsTidy(menu)
     }
 
+    func testMoreGrantsAreOneLevelDown() throws {
+        for (count, groupCount) in [(7, 1), (17, 3), (12, 6), (7, 7), (20, 9)] {
+            fill(.unlocked, grants: grants(count) { "任务 com.example.job\($0 % groupCount)" }, config: demoConfig)
+            let expected = (0..<groupCount).map { group in (0..<count).filter { $0 % groupCount == group }.map { "\($0)" } }
+            let groupTitles = expected.enumerated().map { "任务 com.example.job\($0.offset)（\($0.element.count) 条）" }
+            let shown = groupCount > 6 ? 5 : groupCount
+            let overflow = groupCount > 6 ? ["更多授权分组（另 \(groupCount - 5) 组）"] : []
+            let head = ["免弹授权中（\(count) 条）", "快速填密…"]
+            XCTAssertEqual(titles(menu), head + groupTitles.prefix(shown) + overflow + ["授权管理与收回", "云同步：检查中…"] + bottom)
+            XCTAssertEqual(ids(menu), [], "no grant on the first level")
+            let more = try overflow.first.map { try submenu($0) }
+            if let more { XCTAssertEqual(titles(more), Array(groupTitles.dropFirst(5))) }
+            for (index, title) in groupTitles.enumerated() {
+                let group = try submenu(title, in: index < shown ? menu : more)
+                XCTAssertEqual(Set(ids(group)), Set(expected[index]))
+                XCTAssertTrue(group.items.allSatisfy { $0.submenu != nil })
+            }
+            assertIsTidy(menu)
+        }
+    }
+
+    func testTheSubmenuOfAGrantShowsEverything() throws {
+        let keys = ["API_TOKEN", "DB_URL", "E2E_SECRET", "MAIL_PASSWORD", "WEBHOOK_URL"]
+        let names = ["API_TOKEN": "接口令牌", "DB_URL": "测试库连接串", "MAIL_PASSWORD": "邮箱授权码", "WEBHOOK_URL": "告警\u{202E}地址"]
+        for isDormant in [false, true] {
+            let grant = AgentStatus.Grant(
+                id: "g", scope: .host, label: "整个 IDE", ownerPID: 0, keyName: "default", vaultName: "default",
+                vaultPath: "/Users/demo/vaults/web/staging.yaml", operation: .read, keys: keys, secondsLeft: 87 * 86400 + 17 * 3600, hasMixedExpiries: true,
+                isDormant: isDormant ? true : nil, programIdentifier: "com.example.ide", keyNames: names
+            )
+            fill(.locked, grants: [grant], config: demoConfig)
+            let row = try item("web/staging · 接口令牌 [API_TOKEN] 等 5 项")
+            XCTAssertEqual(row.action, #selector(NSMenu.submenuAction), "AppKit's own for a row that only opens its submenu")
+            XCTAssertTrue(row.isEnabled)
+            let details = try XCTUnwrap(row.submenu)
+            let owner = isDormant ? "重启前批准，可从菜单或首次读取时用 Touch ID 恢复" : "按应用签名匹配"
+            let facts = [
+                "范围：整个 IDE · 程序标识 com.example.ide", "文件：/Users/demo/vaults/web/staging.yaml",
+                "有效期：最长剩 87 天 17 小时" + (isDormant ? "（待恢复）" : ""), "策略：普通，锁屏后仍有效 · " + owner
+            ]
+            let listed = ["接口令牌（API_TOKEN）", "测试库连接串（DB_URL）", "E2E_SECRET", "邮箱授权码（MAIL_PASSWORD）", "告警\\u{202e}地址（WEBHOOK_URL）"]
+            XCTAssertEqual(titles(details), facts + ["已授权密钥（5 项）"] + listed + ["收回此条授权"])
+            XCTAssertEqual(details.items.filter(\.isEnabled).filter { !$0.isSeparatorItem }.map(\.title), ["收回此条授权"])
+            XCTAssertEqual(details.items.indices.filter { details.items[$0].isSeparatorItem }, [4, 11])
+            let revoke = try item("收回此条授权", in: details)
+            XCTAssertEqual(revoke.action, NSSelectorFromString("revokeGrant:"))
+            XCTAssertEqual(revoke.representedObject as? String, "g")
+            let lines = [
+                "整个 IDE", "程序标识 com.example.ide", "/Users/demo/vaults/web/staging.yaml", "最长剩 87 天 17 小时", "危险等级 普通，锁屏后仍有效",
+                "主密钥 default", owner, "• 接口令牌 (API_TOKEN)", "• 测试库连接串 (DB_URL)", "• E2E_SECRET", "• 邮箱授权码 (MAIL_PASSWORD)",
+                "• 告警\\u{202e}地址 (WEBHOOK_URL)"
+            ]
+            XCTAssertEqual(row.toolTip?.components(separatedBy: "\n"), lines)
+            assertIsTidy(menu)
+        }
+    }
+
     func testSavedGrantsCanBeRestoredFromTheMenu() throws {
-        for (count, title) in [(1, "授权管理与收回"), (3, "更多授权与收回")] {
+        for count in [1, 3, 8] {
             var grants = grants(count)
             fill(.locked, grants: grants, config: demoConfig)
-            XCTAssertFalse(titles(try submenu(title)).contains("立即恢复已保存授权"), "all of them are in memory")
+            XCTAssertFalse(titles(try submenu("授权管理与收回")).contains("立即恢复已保存授权"), "all of them are in memory")
             grants[0] = .init(
                 id: "0", scope: .host, label: "整个 Orca", ownerPID: 0, keyName: "default", vaultName: "default",
                 vaultPath: "/Users/demo/vaults/app0/staging.yaml", operation: .read, keys: ["A"], secondsLeft: 604799, isDormant: true
             )
             fill(.locked, grants: grants, config: demoConfig)
-            XCTAssertEqual(titles(try submenu(title)).suffix(2), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
+            XCTAssertEqual(titles(try submenu("授权管理与收回")), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
             XCTAssertFalse(titles(menu).contains("立即恢复已保存授权"))
-            XCTAssertTrue(try item("整个 Orca", in: menu).toolTip?.hasSuffix("\n重启前批准，可从菜单或首次读取时用 Touch ID 恢复") == true)
+            let rows = count > 6 ? try submenu("整个 Orca（8 条）") : menu
+            let row = try item("app0/staging · [A] · 待恢复", in: rows)
+            XCTAssertEqual(row.representedObject as? String, ids(rows).last, "after the active ones")
+            XCTAssertTrue(row.toolTip?.contains("\n重启前批准，可从菜单或首次读取时用 Touch ID 恢复\n") == true)
             assertIsTidy(menu)
         }
     }
 
-    func testCommandLReachesBothFormsOfTheSubmenu() throws {
+    func testCommandLReachesTheSubmenu() throws {
         _ = NSApplication.shared  // dispatches key equivalents
         let directory = try makeTestDirectory()
         defer { try? FileManager.default.removeItem(atPath: directory) }
@@ -247,7 +310,7 @@ final class MenuTests: XCTestCase {
             with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
             characters: "l", charactersIgnoringModifiers: "l", isARepeat: false, keyCode: 37
         ))
-        for count in 1...4 {
+        for count in [1, 2, 6, 7] {
             fill(.unlocked, grants: grants(count), config: demoConfig, delegate: delegate)
             let generation = service.currentLockGeneration
             XCTAssertTrue(menu.performKeyEquivalent(with: commandL), "\(count)")
@@ -266,16 +329,18 @@ final class MenuTests: XCTestCase {
             )
         }
         fill(.unlocked, grants: grants, config: demoConfig)
-        let more = try submenu("更多授权与收回")
-        let rows = (menu.items + more.items).filter { $0.representedObject is String }
+        let rows = menu.items.filter { $0.representedObject is String }
         XCTAssertEqual(rows.count, 4)
         for row in rows {
-            XCTAssertLessThanOrEqual(row.title.count, 60, row.title)
+            XCTAssertLessThanOrEqual(row.title.count, 72, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
-            for detail in [grant.label, grant.vaultPath, grant.keys.joined(separator: ", "), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
+            for detail in [grant.label, grant.vaultPath, grant.keys.map { "• " + $0 }.joined(separator: "\n"), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
                 XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")
             }
         }
+        for title in titles(menu) { XCTAssertLessThanOrEqual(title.count, 72, title) }
+        fill(.unlocked, grants: grants + grants, config: demoConfig)
+        for title in titles(menu) { XCTAssertLessThanOrEqual(title.count, 72, title) }
     }
 
     func testTheToolTipKeepsTheIdentifierBehindAnApplicationName() throws {
@@ -289,10 +354,10 @@ final class MenuTests: XCTestCase {
             return try XCTUnwrap(menu.items.first { $0.representedObject as? String == "1" }?.toolTip).components(separatedBy: "\n")
         }
         for label in ["整个 IDE", "项目 web（IDE）", "项目 com.example.ide（IDE）"] {
-            XCTAssertEqual(try toolTip(label, "com.example.ide")[1...2], [label, "程序标识 com.example.ide"])
+            XCTAssertEqual(try toolTip(label, "com.example.ide")[0...1], [label, "程序标识 com.example.ide"])
         }
         for (label, identifier) in [("整个 com.example.ide", "com.example.ide"), ("项目 web（com.example.ide）", "com.example.ide"), ("整个 构建 0123abcd", nil)] {
-            XCTAssertEqual(try toolTip(label, identifier)[1...2], [label, "/Users/demo/vaults/web/dev.yaml"], "said once")
+            XCTAssertEqual(try toolTip(label, identifier)[0...1], [label, "/Users/demo/vaults/web/dev.yaml"], "said once")
         }
     }
 

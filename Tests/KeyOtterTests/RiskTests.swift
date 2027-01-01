@@ -83,6 +83,27 @@ final class RiskPolicyTests: TemporaryDirectoryTestCase {
         XCTAssertThrowsError(try risk(vaults + "/billing.yaml")) { XCTAssertTrue($0.localizedDescription.contains("Billing.yaml")) }
     }
 
+    func testSavedNamesReadEachVaultOnce() throws {
+        let other = directory + "/other"
+        try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: false)
+        try config.bind(VaultBinding("other", other))
+        try write(#"{"version": 1, "meta": {"a.yaml": {"A": {"name": "甲"}, "B": {"description": "乙"}}, "x/a.yaml": {"A": {"name": "丙"}}}}"#)
+        let loaded = Recorder<String>()
+        var names = SavedKeyNames(config: config) {
+            loaded.append($0)
+            guard $0 != other else { throw KeyOtterError("damaged") }
+            return try RiskPolicy.load(from: $0).policy
+        }
+        for _ in 0..<3 {
+            XCTAssertEqual(names.names(of: ["A", "B", "C"], inVault: vaults + "/a.yaml"), ["A": "甲"])
+            XCTAssertEqual(names.names(of: ["A"], inVault: vaults + "/x/a.yaml"), ["A": "丙"])
+            XCTAssertEqual(names.names(of: ["A"], inVault: vaults + "/b.yaml"), [:])
+            XCTAssertEqual(names.names(of: ["A"], inVault: other + "/a.yaml"), [:])
+            XCTAssertEqual(names.names(of: ["A"], inVault: "/elsewhere/a.yaml"), [:])
+        }
+        XCTAssertEqual(loaded.values, [vaults, other], "a failure is remembered as well")
+    }
+
     func testFileIsTidyAndKeepsItsMode() throws {
         try RiskPolicy.update(in: vaults) {
             $0.apply(RiskChange(key: "B", level: .asset), to: "x/a.yaml")
@@ -374,7 +395,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
         }
     }
 
-    func testGrantsAreRevokedFromBothLevelsOfTheMenu() throws {
+    func testGrantsAreRevokedFromTheirSubmenus() throws {
         try startService(deciding: .allow(.host, .sevenDays))
         let names = ["a", "b", "c", "d"]
         for name in names {
@@ -389,21 +410,20 @@ final class RiskEndToEndTests: MultiKeyTestCase {
             let menu = NSMenu()
             let fill = { delegate.fill(menu, for: self.service.status, config: self.service.config, hotKey: .off, startsAtLogin: false, version: "") }
             let remaining = { self.service.status.grants.map { (($0.vaultPath as NSString).lastPathComponent as NSString).deletingPathExtension } }
-            let submenu = { (title: String) in try XCTUnwrap(menu.items.first { $0.title == title }?.submenu, title) }
-            let click = { (item: NSMenuItem) in _ = delegate.perform(try XCTUnwrap(item.action), with: item) }
+            let revoke = { (name: String) in
+                let row = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("\(name) · [ONE]") }, name)
+                XCTAssertEqual(row.action, #selector(NSMenu.submenuAction), "the row itself revokes nothing")
+                let item = try XCTUnwrap(row.submenu?.items.last)
+                XCTAssertEqual(item.title, "收回此条授权")
+                _ = delegate.perform(try XCTUnwrap(item.action), with: item)
+            }
             fill()
-            let third = try XCTUnwrap(submenu("更多授权与收回（另 2 条）").items.first)
-            XCTAssertTrue(third.title.contains("· c [ONE]"), third.title)
-            try click(third)
+            try revoke("c")
             XCTAssertEqual(remaining(), ["a", "b", "d"])
             fill()
-            XCTAssertNoThrow(try submenu("更多授权与收回（另 1 条）"))
-            let first = try XCTUnwrap(menu.items.first { $0.representedObject is String })
-            XCTAssertTrue(first.title.contains("· a [ONE]"), first.title)
-            try click(first)
+            try revoke("a")
             XCTAssertEqual(remaining(), ["b", "d"])
             fill()
-            XCTAssertNoThrow(try submenu("授权管理与收回"))
             // Built here and handed to the menu directly: nothing is typed.
             let commandL = try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,

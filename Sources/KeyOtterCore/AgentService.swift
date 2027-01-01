@@ -141,10 +141,11 @@ public final class AgentService: @unchecked Sendable {
         let (keys, syncs, snapshot) = (masterKeys(), gitSync.statuses(config), snapshot())
         // Looking for applications may take a while, so `lock` is not held any more.
         let programs = programs(of: Set(snapshot.active.compactMap(\.requirement)).union(snapshot.dormant.map(\.host)))
+        var names = SavedKeyNames(config: config)
         return AgentStatus(
             state: keys.isEmpty ? .uninitialized : (snapshot.unlocked.isEmpty ? .locked : .unlocked),
             keys: keys.map { .init(name: $0.name, recipient: $0.recipient, isUnlocked: snapshot.unlocked.contains($0.name)) },
-            grants: activeGrants(snapshot, programs) + dormantGrants(snapshot, programs), syncs: syncs
+            grants: activeGrants(snapshot, programs, &names) + dormantGrants(snapshot, programs, &names), syncs: syncs
         )
     }
 
@@ -166,7 +167,7 @@ public final class AgentService: @unchecked Sendable {
         return programs
     }
 
-    private func activeGrants(_ snapshot: Snapshot, _ programs: Programs) -> [AgentStatus.Grant] {
+    private func activeGrants(_ snapshot: Snapshot, _ programs: Programs, _ names: inout SavedKeyNames) -> [AgentStatus.Grant] {
         snapshot.active.map {
             let owner = $0.target.owner
             let isGone = $0.requirement != nil && ProcessInspector.identity(of: owner.pid)?.0 != owner
@@ -175,20 +176,21 @@ public final class AgentService: @unchecked Sendable {
                 keyName: $0.keyName, vaultName: $0.vaultName, vaultPath: $0.vaultPath, operation: $0.operation, keys: $0.allowedKeys.sorted(),
                 secondsLeft: Self.wholeSeconds($0.expiresAt - snapshot.now), hasMixedExpiries: $0.hasMixedExpiries, risk: $0.risk,
                 isUnlimited: $0.expiresAt == .infinity ? true : nil, programIdentifier: $0.target.task == nil ? $0.requirement.flatMap { programs[$0]?.identifier } : nil,
-                isLaunchAgent: $0.target.task == nil ? nil : true
+                isLaunchAgent: $0.target.task == nil ? nil : true, keyNames: names.names(of: $0.allowedKeys, inVault: $0.vaultPath)
             )
         }
     }
 
     /// Named after the program's signature, because nothing in the file has been checked yet.
-    private func dormantGrants(_ snapshot: Snapshot, _ programs: Programs) -> [AgentStatus.Grant] {
+    private func dormantGrants(_ snapshot: Snapshot, _ programs: Programs, _ names: inout SavedKeyNames) -> [AgentStatus.Grant] {
         Dictionary(grouping: snapshot.dormant, by: \.grantID).sorted { $0.key < $1.key }.map { id, records in
             let (first, left) = (records[0], Set(records.map { $0.remaining(now: snapshot.now, wall: snapshot.wall).rounded() }))
             return AgentStatus.Grant(
                 id: id, scope: first.scope, label: Self.label(of: first, program: programs[first.host]?.name),
                 ownerPID: 0, keyName: first.keyName, vaultName: first.vaultName, vaultPath: first.vaultPath, operation: .read, keys: records.map(\.key).sorted(),
                 secondsLeft: Self.wholeSeconds(left.max() ?? 0), hasMixedExpiries: left.count > 1, isUnlimited: left.contains(.infinity) ? true : nil, isDormant: true,
-                programIdentifier: first.launchAgent == nil ? programs[first.host]?.identifier : nil, isLaunchAgent: first.launchAgent == nil ? nil : true
+                programIdentifier: first.launchAgent == nil ? programs[first.host]?.identifier : nil, isLaunchAgent: first.launchAgent == nil ? nil : true,
+                keyNames: names.names(of: records.map(\.key), inVault: first.vaultPath)
             )
         }
     }
