@@ -310,7 +310,7 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(text(grant(["A"], names: ["A": "接口令牌"])), "api/staging · 接口令牌 [A] · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["A": "接口令牌"])), "api/staging · 接口令牌 [A] 等 2 项 · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["B": "接口令牌"])), "api/staging · 接口令牌 [B] 等 2 项 · 整个 Orca · 剩 6 天")
-        let long = String(repeating: "长", count: 60)
+        let long = String(repeating: "长", count: 70)
         XCTAssertEqual(text(grant(["A"], names: ["A": long])), "api/staging · \(long.prefix(59))… [A] · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["A": long, "B": "短名"])), "api/staging · 短名 [B] 等 2 项 · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["A": long])), "api/staging · \(long.prefix(53))… [A] 等 2 项 · 整个 Orca · 剩 6 天")

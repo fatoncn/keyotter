@@ -13,7 +13,8 @@ final class CommandLineTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(help.stderr, "")
         let rules = [
             "AI agent 调用规范", "不解密、不弹窗", "keyotter status", "keyotter keys --file", "keyotter list --all", "-v <密钥库>", "一次 run 不能混用两把",
-            "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <dev|staging|prod>",
+            "多个密钥库或多把主密钥时，set 必须带 -v <密钥库> 或明确路径 --file", "不走默认回退", "存进默认密钥库也要写明", "--default-vault <密钥库>", "写入后自动提交，并在后台推送", "keyotter recipient", "--bind-vault <密钥库> --vault-dir <目录>", "-p <项目> -e <环境> 即密钥库目录里的 <项目>/<环境>.yaml", "没有时依次找 .yml、.json、.env",
+            "[--name <名称>] [--desc <描述>]", "新键必填", "已有名称的键改值时可省略 --name",
             "--only API_TOKEN,DB_URL", "--only API_TOKEN,DB_URL --reason", "平时不写 --scope", "出厂为 project，普通变量的读取为 7 天", "会盖掉用户的偏好", "写入（set）通常只需单次，默认预选 once（仅本次），不跟随读取的默认范围偏好", "--reason '", "once ", "session ", "project ", "host ", "最长 120 字符", "[--scope <范围>] --reason <用途> -- <命令>", "run 必填 --reason", "写操作可以不写",
             "同名键以后面的为准", "--pristine：不继承任何变量", "严禁用 env、printenv、echo \"$KEY\"", "显示后最长 10 分钟", "不排队时调用超时至少留 12 分钟", "再加排队时间", "全程最长约 62 分钟", "放到后台执行",
             "普通变量的读取授权最长为用户设的上限（出厂 90 天）", "首次读取由用户用一次 Touch ID 恢复", "KeyOtter 启动时请用户用 Touch ID 恢复", "--restore-on-launch <on|off>", "--max-grant-ttl <90d|365d|always>", "要全部收回用 revoke --all", "不能选 host，最长 30 分钟", "--grant-ttl <30m|24h|7d|max>", "--default-scope <once|session|project|host>", "不要代为修改", "退出码 1 且 stderr 以「keyotter: 」开头", "立即停下", "严禁自动重试",
