@@ -28,18 +28,6 @@ public struct KeyMeta: Codable, Equatable, Hashable, Sendable {
         return text
     }
 
-    /// For the comments in a vault, which must never make it unreadable: whatever `init` would refuse is spelled out
-    /// or cut off instead.
-    init(comment: (name: String?, description: String?)) {
-        let tamed = { (text: String?, limit: Int) -> String? in
-            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-            let scalars = DisplayText.plain(text).unicodeScalars
-            return scalars.count <= limit ? String(scalars) : String(String.UnicodeScalarView(scalars.prefix(limit - 1))) + "…"
-        }
-        name = tamed(comment.name, Self.maximumNameLength)
-        description = tamed(comment.description, Self.maximumDescriptionLength)
-    }
-
     private struct Field: CodingKey {
         let stringValue: String
         var intValue: Int? { nil }
@@ -64,10 +52,10 @@ public struct KeyMeta: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Each field by itself: this one's, or else the one in `other`.
-    public func filled(from other: KeyMeta?) -> KeyMeta {
+    func filled(from other: KeyMeta) -> KeyMeta {
         var result = self
-        result.name = name ?? other?.name
-        result.description = description ?? other?.description
+        result.name = name ?? other.name
+        result.description = description ?? other.description
         return result
     }
 

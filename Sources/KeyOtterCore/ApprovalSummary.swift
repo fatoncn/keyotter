@@ -252,82 +252,63 @@ extension AgentStatus.Grant {
         keys.map { key in keyNames[key].map { pair($0, DisplayText.plain(key)) } ?? DisplayText.plain(key) }
     }
 
-    /// The longest title in the menu, and the longest path that goes before the name of a variable, in characters.
-    static let (titleLimit, pathLimit) = (72, 42)
+    /// The longest title of a row, the longest path that goes before the name of a variable, and the longest name of who is covered,
+    /// in characters.
+    static let (titleLimit, pathLimit, targetLimit) = (96, 42, 20)
 
-    /// For a row below the title of its group, which already says who is covered. Only the largest unit of time is shown.
-    public func groupRowSummary(in bindings: [VaultBinding]) -> String {
-        let end = "\(riskNote) · \(timeDescription.split(separator: " ").prefix(3).joined(separator: " "))"
+    /// The file comes first; who is covered tells rows for the same file apart. Only the largest unit of time is shown.
+    public func rowSummary(in bindings: [VaultBinding]) -> String {
+        let target = DisplayText.shortened(DisplayText.plain(label), to: Self.targetLimit)
+        let end = " · \(target)\(riskNote) · \(timeDescription.split(separator: " ").prefix(3).joined(separator: " "))"
         let room = max(0, Self.titleLimit - "\(action) · \(end)".count)
-        let path = CompactPath(vaultPath, in: bindings).fitted(to: room - keySummary(0).count, preferred: Self.pathLimit)
+        let path = CompactPath(vaultPath, in: bindings).fitted(to: room - shortestKeySummary, preferred: Self.pathLimit)
         return "\(action)\(path) · \(keySummary(room - path.count))\(end)"
     }
 
-    /// The first name that fits together with its variable. Else the one with the most room for its name, which keeps at least four
-    /// characters, before a whole variable if possible or one with at least seven. Else the number of variables, or the only one.
+    private typealias NamedKey = (name: String, key: String)
+
+    private var namedKeys: [NamedKey] { keys.compactMap { key in keyNames[key].map { ($0, DisplayText.plain(key)) } } }
+    private var moreKeys: String { keys.count > 1 ? " 等 \(keys.count) 项" : "" }
+
+    /// What is always left of a name and of its variable: four and six characters with an ellipsis, or all of a shorter one.
+    private static func shortest(_ pair: NamedKey) -> (name: Int, key: Int) { (min(pair.name.count, 5), min(pair.key.count, 7)) }
+
+    /// The room that a path has to leave for `keySummary`.
+    private var shortestKeySummary: Int {
+        let pairs = namedKeys.map { pair in
+            let widths = Self.shortest(pair)
+            return widths.name + widths.key + " []".count
+        }
+        let single = keys.first.map { min(DisplayText.plain($0).count, 7) + "[]".count }
+        return (pairs.min() ?? single ?? "（0 项）".count) + moreKeys.count
+    }
+
+    /// One variable with its name, if any has one, and how many there are. The first pair that fits; else a whole variable next to the
+    /// longest start of a name, of at least eight characters; else the start of both.
     private func keySummary(_ limit: Int) -> String {
-        let more = keys.count > 1 ? " 等 \(keys.count) 项" : ""
-        for key in keys {
-            guard let name = keyNames[key] else { continue }
-            let text = "\(name) [\(DisplayText.plain(key))]\(more)"
-            if text.count <= limit { return text }
-        }
+        guard let first = keys.first else { return "（0 项）" }
+        let (named, more) = (namedKeys, moreKeys)
         let room = limit - " []\(more)".count
-        let named = keys.compactMap { key in keyNames[key].map { (name: $0, key: DisplayText.plain(key)) } }
-        for shortestKey in [Int.max, 8] {
-            let fitting = named.map { ($0.name, $0.key, width: min($0.name.count, room - min($0.key.count, shortestKey))) }
-                .filter { $0.width >= min($0.0.count, 5) }
-            guard let (name, key, width) = fitting.max(by: { $0.width < $1.width }) else { continue }
-            return "\(Self.start(of: name, to: width)) [\(Self.start(of: key, to: room - width))]\(more)"
+        if let (name, key) = named.first(where: { $0.name.count + $0.key.count <= room }) { return "\(name) [\(key)]\(more)" }
+        let whole = named.filter { room - $0.key.count >= min($0.name.count, 8) }
+        if let (name, key) = whole.min(by: { $0.key.count < $1.key.count }) {
+            return "\(Self.start(of: name, to: room - key.count)) [\(key)]\(more)"
         }
-        guard keys.count == 1 else { return "（\(keys.count) 项）" }
-        return "[\(Self.start(of: DisplayText.plain(keys[0]), to: max(5, limit - 2)))]"
+        let fitting = named.first { pair in
+            let widths = Self.shortest(pair)
+            return widths.name + widths.key <= room
+        }
+        guard let pair = fitting ?? named.first else {
+            return "[\(Self.start(of: DisplayText.plain(first), to: max(5, limit - "[]\(more)".count)))]\(more)"
+        }
+        // Two fifths for the variable, and whatever the name does not need.
+        let shortest = Self.shortest(pair)
+        let nameWidth = max(shortest.name, min(pair.name.count, room - min(pair.key.count, max(8, room * 2 / 5))))
+        let keyWidth = max(shortest.key, room - nameWidth)
+        return "\(Self.start(of: pair.name, to: nameWidth)) [\(Self.start(of: pair.key, to: keyWidth))]\(more)"
     }
 
     private static func start(of text: String, to limit: Int) -> String { text.count > limit ? text.prefix(limit - 1) + "…" : text }
-
-    /// Cuts the name in "整个 name", "任务 name" or "项目 name（program）", not the word before it. The program is cut only when next to
-    /// nothing is left of the project, and never loses just one of its brackets.
-    fileprivate static func shortenedLabel(_ label: String, to limit: Int) -> String {
-        guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
-        let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
-        guard ["项目 ", "整个 ", "任务 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
-        if kind == "项目 ", let bracket = openingBracket(in: name) {
-            let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
-            let room = limit - kind.count - 2
-            let shortProject = shortenedComponent(project, to: max(3, room - program.count))
-            guard room > shortProject.count else { return kind + shortenedComponent(project, to: limit - kind.count) }
-            let shortProgram = shortenedComponent(program, to: room - shortProject.count)
-            // The program may have lost more than it had to, which leaves room for more of the project.
-            let longerProject = shortenedComponent(project, to: room - shortProgram.count)
-            return "\(kind)\(longerProject.count > shortProject.count ? longerProject : shortProject)（\(shortProgram)）"
-        }
-        return kind + shortenedComponent(name, to: limit - kind.count)
-    }
-
-    /// Leaves out what is in brackets at the end first, and never leaves one bracket without the other.
-    private static func shortenedComponent(_ text: String, to limit: Int) -> String {
-        guard text.count > limit else { return text }
-        if let bracket = openingBracket(in: text), bracket > text.startIndex { return shortenedComponent(String(text[..<bracket]), to: limit) }
-        var result = Array(DisplayText.shortened(text, to: limit))
-        var (open, unmatched): ([Int], [Int]) = ([], [])
-        for (index, character) in result.enumerated() {
-            if character == "（" { open.append(index) }
-            if character == "）", open.popLast() == nil { unmatched.append(index) }
-        }
-        for index in (open + unmatched).sorted(by: >) { result.remove(at: index) }
-        return String(result)
-    }
-
-    /// The one that belongs to the closing bracket at the end. Both names may have brackets of their own.
-    private static func openingBracket(in name: String) -> String.Index? {
-        guard name.hasSuffix("）") else { return nil }
-        var depth = 0
-        return name.indices.last {
-            depth += name[$0] == "）" ? 1 : name[$0] == "（" ? -1 : 0
-            return depth == 0
-        }
-    }
 
     private func vaultLabel(in bindings: [VaultBinding]) -> String { ApprovalSummary.label(forVault: vaultPath, in: bindings).name }
     private var action: String { operation == .write ? "写入 " : "" }
@@ -356,26 +337,11 @@ extension AgentStatus.Grant {
     }
 }
 
-/// The grants that cover the same program, project or job.
-public struct GrantGroup {
-    /// Active ones first.
-    public let grants: [AgentStatus.Grant]
-    var isActive: Bool { grants.first?.isDormant != true }
-
-    /// Cut like the rows; each grant's submenu has the whole label.
-    public var title: String {
-        let count = "（\(grants.count) 条）"
-        return AgentStatus.Grant.shortenedLabel(grants[0].label, to: AgentStatus.Grant.titleLimit - count.count) + count
-    }
-}
-
 extension AgentStatus {
-    /// For the menu, in an order that does not depend on when something was approved.
-    public var grantGroups: [GrantGroup] {
-        let order = { (grant: Grant) in (grant.isDormant == true ? 1 : 0, grant.vaultName ?? "", grant.vaultPath, grant.id) }
-        return Dictionary(grouping: grants, by: \.label).sorted { $0.key < $1.key }
-            .map { GrantGroup(grants: $0.value.sorted { order($0) < order($1) }) }
-            .reduce(into: [[], []]) { $0[$1.isActive ? 0 : 1].append($1) }.flatMap { $0 }
+    /// For the menu: active ones first, in an order that does not depend on when something was approved.
+    public var orderedGrants: [Grant] {
+        let order = { (grant: Grant) in (grant.isDormant == true ? 1 : 0, grant.vaultName ?? "", grant.vaultPath, grant.label, grant.id) }
+        return grants.sorted { order($0) < order($1) }
     }
 
     /// Says what is protected right now. "Locked" and "unlocked" were read as the state of the vaults.

@@ -992,13 +992,13 @@ final class GrantHandoverTests: PersistedGrantTestCase {
             let item = try XCTUnwrap(menu.items.first { $0.title.hasPrefix(path[path.count - 1]) }, path[path.count - 1])
             XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
         }
-        let label = { [self] in service.status.grants[0].groupRowSummary(in: service.config.allVaults) }
+        let label = { [self] in service.status.grants[0].rowSummary(in: service.config.allVaults) }
         for (isFrozen, count) in [(false, 0), (true, 3)] {
             for action in ["one", "all", "limit"] {
                 try approveAlways()
                 if isFrozen { freeze(true) }
                 switch action {
-                case "one": try click([label(), "收回此条授权"])
+                case "one": try click(["授权管理与收回", label(), "收回此条授权"])
                 case "all": try click(["授权管理与收回", "收回全部免弹授权（含已保存）"])
                 default: try click(["偏好设置", "最长授权上限", "90 天"])
                 }

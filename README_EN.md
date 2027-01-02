@@ -145,7 +145,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
-While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. The menu groups grants by what they cover: an application, a project, a launch agent or a session. Up to 6 grants are listed directly; with more, each group becomes a submenu, and with more than 6 groups those after the fifth move to 「更多授权分组（另 M 组）」 (M more groups). Hover over a grant for its full path, time left, policy and every approved variable, shown as `name（VARIABLE）`. Only 「收回此条授权」 (revoke this grant) in there revokes it; clicking the row does not. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is under 「授权管理与收回」 (manage and revoke grants).
+While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. All grants are in the menu under 「授权管理与收回（N 条）」 (manage and revoke N grants). Each row shows the file, the variables, who is covered and the time left, with active grants before those that wait to be restored. Hover over a grant for its full path, time left, policy and every approved variable, shown as `name（VARIABLE）`. The names come from `.keyotter.json`, without decrypting anything; a variable without one is shown by itself. Only 「收回此条授权」 (revoke this grant) in there revokes it; clicking the row does not. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is at the end of the list.
 
 ## Best Practices
 
@@ -278,7 +278,7 @@ The approval window and quick fill show a name and a description before the vari
 
 ```sh
 keyotter set -p webapp -e dev --name 'Test API token' --desc 'read-only' API_TOKEN
-keyotter meta -p webapp -e dev API_TOKEN                        # show both and where they come from
+keyotter meta -p webapp -e dev API_TOKEN                        # show both
 keyotter meta -p webapp -e dev API_TOKEN --name 'New name'      # change; --desc or --clear-desc for the description
 keyotter keys -p webapp -e dev --desc                           # variable, name and description, separated by tabs
 ```
@@ -291,15 +291,7 @@ keyotter keys -p webapp -e dev --desc                           # variable, name
   { "version": 1, "meta": { "webapp/dev.yaml": { "API_TOKEN": { "name": "Test API token", "description": "read-only" } } } }
   ```
 
-- Whichever of the two is missing is taken from the plain comments right above the variable in a YAML or `.env` file, with no blank line in between:
-
-  ```yaml
-  # Name: Test API token
-  # Purpose: read-only
-  API_TOKEN: ENC[…]
-  ```
-
-  The labels are `Name`, `名称` or `名字`, and `Purpose`, `Description`, `用途`, `描述` or `说明`. By default SOPS encrypts comments, and those cannot be read; rules such as `--encrypted-regex` keep them plain. For files that KeyOtter creates, use `--name` and `--desc`.
+- Names and descriptions come from `.keyotter.json` only. Since v1.5.1 comments such as `# Name: …` and `# Purpose: …` in a vault file are no longer read. Add what was only written there with `keyotter meta`; reading and running work without it.
 - A file outside every bound vault directory has no place for a name: `set` still asks for `--name` and shows it in the approval window, but does not save it.
 - Upgrade every device to v1.1.0 or later first ([check each one before upgrading](#in-app-ed25519-verified-self-update)), and check that the settings file in the vault directory is named `.keyotter.json`: v0.10.0 and earlier do not know that name and would treat `asset` variables as `standard`.
 
@@ -388,7 +380,7 @@ keyotter config --bind-vault work --vault-dir ~/work-secrets    # or --unbind-va
 
 1. Update `VERSION` and `CHANGELOG.md`, and merge to `main`.
 2. Run the Release workflow by hand on `main`. It tests, builds the universal `.zip`, `.sha256`, and `.pkg`, checks signatures and `.pkg` payload cleanliness, and tests `scripts/sign-release.swift` without publishing.
-3. When it passes, push the matching tag, e.g. `git tag v1.5.0 && git push origin v1.5.0`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
+3. When it passes, push the matching tag, e.g. `git tag v1.5.1 && git push origin v1.5.1`. The workflow signs the `.zip` using `RELEASE_SIGNING_PRIVATE_KEY` (read via stdin only) and publishes `.zip`, `.zip.sha256`, `.zip.sig`, and `.pkg`.
 
 `./scripts/build-app.sh --universal` builds the same universal `.zip`, `.sha256`, and `.pkg` locally and needs the full Xcode.
 
@@ -402,7 +394,7 @@ KeyOtter keeps plaintext secrets off the disk and out of command-line arguments 
 - **Programs the command calls.** Only the directly executed program is verified. Whatever it calls is still found through the inherited `PATH`, and no list of injection variables is complete. Require `--pristine` for callers you do not trust.
 - **Malware that can modify your programs.** Running as you, it could replace `sops`, `age-keygen` or `KeyOtter.app` and obtain secrets, or replace `keys/` or `config.json` so that new vaults are encrypted to someone else.
 - **Direct changes to levels.** `.keyotter.json` is plain text. Any program of the same user, or a `git pull`, can turn `asset` into `standard` without a prompt; only lowering through `keyotter` asks. Look at this file before merging someone else's changes.
-- **Changed names and descriptions.** `meta` in `.keyotter.json` and the comments in a vault are unsigned repository content, and SOPS does not authenticate comments. Any program of the same user, or a `git pull`, can make them misleading. The approval window therefore always shows the variable and the file as well; check those too.
+- **Changed names and descriptions.** `meta` in `.keyotter.json` is unsigned repository content. Any program of the same user, or a `git pull`, can make it misleading. The approval window therefore always shows the variable and the file as well; check those too.
 - **Reading `config` variables.** They are plain text. Any program of the same user can read and change `.keyotter.json` directly, without a prompt and without a trace in the log.
 - **Changes to the call log.** It helps you look back and is not tamper-proof: programs of the same user can change or delete it, and decrypting with `sops` directly is not logged.
 - **The clipboard.** A quick fill passes through it briefly: 2 seconds when filled in automatically, 30 seconds when copied. Until then, other programs of the same user can read it, and clipboard managers that ignore the markers may record it.

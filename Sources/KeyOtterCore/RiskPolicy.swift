@@ -295,13 +295,8 @@ public struct FileRisk: Sendable {
     /// The values of the variables of level `config`.
     public var configs: [String: String] { policy.configs[path] ?? [:] }
 
-    /// What to call a variable. Each field comes from `.keyotter.json`, or else from the comments of the vault.
-    public func meta(of key: String, in file: VaultFile?) -> KeyMeta {
-        (policy.meta[path]?[key] ?? KeyMeta()).filled(from: file?.comments[key])
-    }
-
-    /// The part of `meta(of:in:)` that `.keyotter.json` holds.
-    public func savedMeta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
+    /// What to call a variable.
+    public func meta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
 
     /// The level that `change` leads to.
     public func level(after change: RiskChange) -> RiskLevel {
@@ -417,13 +412,11 @@ public struct FileRisk: Sendable {
     }
 
     /// Turns an encrypted variable into `config`. When `remove` cannot take it out of the vault, nothing has changed.
-    /// - Parameter comment: what the vault's comments say about it, which `remove` takes away.
-    func moveToConfig(_ key: String, _ value: String, meta: MetaChange = MetaChange(), comment: KeyMeta?, remove: () throws -> Void) throws {
+    func moveToConfig(_ key: String, _ value: String, meta: MetaChange, remove: () throws -> Void) throws {
         try requireConfigurable()
         try RiskPolicy.update(in: directory, { policy in
             let keys = try encryptedKeys()
             policy.setConfig(value, for: key, in: path)
-            policy.setMeta((policy.meta[path]?[key] ?? KeyMeta()).filled(from: comment), for: key, in: path)
             set(meta, of: key, in: &policy)
             policy.pruneMeta(of: path, keeping: keys)
         }, finish: remove)

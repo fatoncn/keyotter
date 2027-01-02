@@ -81,7 +81,7 @@ public struct VaultIndex: Sendable {
                 let risk = FileRisk(path: vault.path, tier: vault.tier(in: directory), directory: directory, policy: policy)
                 try risk.requireNoConflict(with: vault.keys)
                 entries += (vault.keys + risk.configs.keys.sorted()).map {
-                    let meta = risk.meta(of: $0, in: vault)
+                    let meta = risk.meta(of: $0)
                     return VaultKeyEntry(
                         vaultRelativePath: relative, fullPath: vault.path, keyName: $0, tier: vault.tier, risk: risk.level(of: $0),
                         vaultName: binding.name, displayName: meta.name, description: meta.description,

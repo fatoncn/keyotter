@@ -206,38 +206,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "退出 KeyOtter", action: #selector(NSApplication.terminate), keyEquivalent: "q")
     }
 
-    /// By who is covered: up to six grants are listed right here, more of them one level down. Revoking takes a click in the
-    /// submenu of a grant, so that a slip on a row does nothing.
+    /// One level down, so that the menu itself stays short. Revoking takes a click in the submenu of a grant, so that a slip on a
+    /// row does nothing.
     private func addGrants(_ status: AgentStatus, in vaults: [VaultBinding], to menu: NSMenu) {
-        let (groups, limit) = (status.grantGroups, 6)
-        // By what revoking goes by. The other part of a grant may be in another group.
+        let list = addSubmenu("授权管理与收回（\(status.grants.count) 条）", to: menu)
+        // By what revoking goes by. The other part of a grant may be anywhere in the list.
         let parts = Dictionary(grouping: status.grants, by: \.id)
-        let add = { (grant: AgentStatus.Grant, menu: NSMenu) in
-            self.addGrant(grant, besides: parts[grant.id]?.filter { $0.isDormant != grant.isDormant } ?? [], in: vaults, to: menu)
+        for grant in status.orderedGrants {
+            addGrant(grant, besides: parts[grant.id]?.filter { $0.isDormant != grant.isDormant } ?? [], in: vaults, to: list)
         }
-        if status.grants.count <= limit {
-            for group in groups {
-                addNote(group.title, to: menu)
-                for grant in group.grants { add(grant, menu) }
-            }
-        } else {
-            let shown = groups.count > limit ? limit - 1 : groups.count
-            let more = groups.count > shown ? NSMenu() : nil
-            for (index, group) in groups.enumerated() {
-                let submenu = addSubmenu(group.title, to: index < shown ? menu : more ?? menu)
-                for grant in group.grants { add(grant, submenu) }
-            }
-            if let more { addSubmenu("更多授权分组（另 \(groups.count - shown) 组）", more, to: menu) }
-        }
-        let management = addSubmenu("授权管理与收回", to: menu)
-        if status.grants.contains(where: { $0.isDormant == true }) { self.add("立即恢复已保存授权", #selector(restoreSavedGrants), to: management) }
-        self.add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: management)
+        list.addItem(.separator())
+        if status.grants.contains(where: { $0.isDormant == true }) { add("立即恢复已保存授权", #selector(restoreSavedGrants), to: list) }
+        add("收回全部免弹授权（含已保存）", #selector(lockNow), key: "l", to: list)
     }
 
     /// - Parameter others: what goes together with it, because only some of the variables of a saved grant are in memory.
     private func addGrant(_ grant: AgentStatus.Grant, besides others: [AgentStatus.Grant], in vaults: [VaultBinding], to menu: NSMenu) {
         let (path, time) = (DisplayText.plain(grant.vaultPath), grant.timeDescription)
-        let details = addSubmenu(grant.groupRowSummary(in: vaults), to: menu)
+        let details = addSubmenu(grant.rowSummary(in: vaults), to: menu)
         addNote("范围：\(grant.label)\(grant.programNote.map { " · " + $0 } ?? "")", to: details)
         addNote("文件：\(path)", to: details)
         addNote("有效期：\(time)\(grant.isDormant == true ? "（待恢复）" : "")", to: details)
@@ -382,8 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
     }
 
-    @discardableResult
-    private func addSubmenu(_ title: String, _ submenu: NSMenu = NSMenu(), to menu: NSMenu) -> NSMenu {
+    private func addSubmenu(_ title: String, to menu: NSMenu) -> NSMenu {
+        let submenu = NSMenu()
         submenu.autoenablesItems = false
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
         return submenu

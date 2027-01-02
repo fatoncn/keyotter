@@ -52,11 +52,6 @@ public enum GrantDuration: CaseIterable, Comparable, Sendable {
         guard let match = Self.allCases.first(where: { $0.shortName == shortName }) else { return nil }
         self = match
     }
-
-    public init?(finiteSeconds: Int) {
-        guard let match = Self.allCases.first(where: { $0.finiteSeconds == finiteSeconds }) else { return nil }
-        self = match
-    }
 }
 
 /// The four choices for the preselected duration. `longTerm` follows `GrantLimit`.
