@@ -488,7 +488,7 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(named.summary(in: [VaultBinding("default", "/v")]), "整个 Orca · api / staging \(list) · 剩 6 天 23 小时")
     }
 
-    func testNamesAreCleanedAndOptionalInMessages() throws {
+    func testNamesAreCleanedInMessages() throws {
         let original = grant(["A", "B"], names: ["A": " a\u{202E}b\n", "B": " \t"])
         XCTAssertEqual(original.keyNames, ["A": "a\\u{202e}b"])
         let data = try JSONEncoder().encode(original)
@@ -498,10 +498,8 @@ final class ApprovalSummaryTests: XCTestCase {
         let hostile = try JSONSerialization.data(withJSONObject: object)
         XCTAssertEqual(try JSONDecoder().decode(AgentStatus.Grant.self, from: hostile).keyNames, ["A": "x\\u{1b}[31m"])
         object["keyNames"] = nil
-        let old = try JSONSerialization.data(withJSONObject: object)
-        let decoded = try JSONDecoder().decode(AgentStatus.Grant.self, from: old)
-        XCTAssertEqual(decoded.keyNames, [:], "an older app does not send it")
-        XCTAssertEqual(decoded, grant(["A", "B"]))
+        let incomplete = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertThrowsError(try JSONDecoder().decode(AgentStatus.Grant.self, from: incomplete))
     }
 
     func testShorteningToAlmostNothingIsSafe() {

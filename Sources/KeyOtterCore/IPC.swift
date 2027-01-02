@@ -112,7 +112,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
             self.keyNames = keyNames.mapValues { DisplayText.plain($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.value.isEmpty }
         }
 
-        /// Goes through the same clean-up. An older app does not send the names.
+        /// Goes through the same clean-up.
         public init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             self.init(
@@ -125,7 +125,7 @@ public struct AgentStatus: Codable, Equatable, Sendable {
                 isUnlimited: try values.decodeIfPresent(Bool.self, forKey: .isUnlimited), isDormant: try values.decodeIfPresent(Bool.self, forKey: .isDormant),
                 programIdentifier: try values.decodeIfPresent(String.self, forKey: .programIdentifier),
                 isLaunchAgent: try values.decodeIfPresent(Bool.self, forKey: .isLaunchAgent),
-                keyNames: try values.decodeIfPresent([String: String].self, forKey: .keyNames) ?? [:]
+                keyNames: try values.decode([String: String].self, forKey: .keyNames)
             )
         }
     }

@@ -13,7 +13,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter list [-v <密钥库> | --all]
   keyotter keys [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--desc]
   keyotter set  [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [--key <主密钥>] [--risk <config|standard|asset>]
-                --name <名称> [--desc <描述>] [--scope <范围>] [--reason <用途>] <键名>
+                [--name <名称>] [--desc <描述>] [--scope <范围>] [--reason <用途>] <键名>
   keyotter meta [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) <键名> [--name <名称>] [--desc <描述> | --clear-desc]
   keyotter risk [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) [<键名>] [<config|standard|asset|default>] [--reason <用途>]
   keyotter rm   [-v <密钥库>] (--file <保险库> | -p <项目> -e <环境>) (<键名> | --all) [--reason <用途>]   删除一个键，或整个文件及其设置
@@ -24,7 +24,7 @@ keyotter：用 Touch ID 放行 SOPS/age 密钥的命令行客户端
   keyotter lock                          清除内存中的主密钥，收回资产类和写入授权；普通变量的读取授权保留，要全部收回用 revoke --all
   keyotter log [--limit <条数>] [--json]  查看本机调用日志，默认最近 50 条
 
--p <项目> -e <dev|staging|prod> 即密钥库目录里的 <项目>/<环境>.yaml。
+-p <项目> -e <环境> 即密钥库目录里的 <项目>/<环境>.yaml，没有时依次找 .yml、.json、.env；名称只能含字母、数字、_ 和 -，如 dev、staging、prod。
 --file 在密钥库目录里查找，如 shared/llm.yaml；以 / ./ ../ ~/ 开头或没有密钥库时，按普通路径处理。
 密钥库是绑定了一把主密钥的目录，如个人的 personal 和工作的 work。不写 -v 时，当前目录在哪个密钥库里就用哪个，
 否则用默认密钥库（keyotter status 标「（默认）」，用 config --default-vault 切换）。每个密钥库只用自己的主密钥，一次 run 不能混用两把。
