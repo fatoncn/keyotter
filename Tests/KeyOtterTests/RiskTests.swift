@@ -388,7 +388,7 @@ final class RiskEndToEndTests: MultiKeyTestCase {
             }
             let menu = NSMenu()
             delegate.fill(menu, for: service.status, config: service.config, hotKey: .off, startsAtLogin: false, version: "")
-            let grants = try XCTUnwrap(menu.items.first { $0.title == "授权管理与收回" }?.submenu)
+            let grants = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("授权管理与收回（") }?.submenu)
             let item = try XCTUnwrap(grants.items.first { $0.title.hasPrefix("收回全部") })
             _ = delegate.perform(try XCTUnwrap(item.action), with: item)
             XCTAssertEqual(service.status.grants.count, 0)
@@ -411,7 +411,8 @@ final class RiskEndToEndTests: MultiKeyTestCase {
             let fill = { delegate.fill(menu, for: self.service.status, config: self.service.config, hotKey: .off, startsAtLogin: false, version: "") }
             let remaining = { self.service.status.grants.map { (($0.vaultPath as NSString).lastPathComponent as NSString).deletingPathExtension } }
             let revoke = { (name: String) in
-                let row = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("\(name) · [ONE]") }, name)
+                let list = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("授权管理与收回（") }?.submenu)
+                let row = try XCTUnwrap(list.items.first { $0.title.hasPrefix("\(name) · [ONE]") }, name)
                 XCTAssertEqual(row.action, #selector(NSMenu.submenuAction), "the row itself revokes nothing")
                 let item = try XCTUnwrap(row.submenu?.items.last)
                 XCTAssertEqual(item.title, "收回此条授权")
