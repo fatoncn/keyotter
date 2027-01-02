@@ -207,7 +207,7 @@ final class MenuTests: XCTestCase {
             let list = try grantList()
             // By path, whoever is covered.
             let order = (0..<count).sorted { "app\($0)/" < "app\($1)/" }
-            let rows = order.map { "app\($0)/staging · （3 项） · \($0 % 2 == 0 ? "任务 com.example.job\($0)" : "整个 Orca") · 剩 6 天" }
+            let rows = order.map { "app\($0)/staging · [A] 等 3 项 · \($0 % 2 == 0 ? "任务 com.example.job\($0)" : "整个 Orca") · 剩 6 天" }
             XCTAssertEqual(titles(list), rows + ["收回全部免弹授权（含已保存）"])
             XCTAssertEqual(ids(list), order.map(String.init))
             XCTAssertEqual(list.items.map(\.isSeparatorItem), Array(repeating: false, count: count) + [true, false])
@@ -348,7 +348,7 @@ final class MenuTests: XCTestCase {
         let rows = try grantList().items.filter { $0.representedObject is String }
         XCTAssertEqual(rows.count, 4)
         for row in rows {
-            XCTAssertLessThanOrEqual(row.title.count, 84, row.title)
+            XCTAssertLessThanOrEqual(row.title.count, 94, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
             for detail in [grant.label, grant.vaultPath, grant.keys.map { "• " + $0 }.joined(separator: "\n"), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
                 XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")

@@ -298,11 +298,12 @@ final class ApprovalSummaryTests: XCTestCase {
 
     func testRows() {
         let text = { (grant: AgentStatus.Grant) in grant.rowSummary(in: [VaultBinding("default", "/v")]) }
-        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "api/staging · （7 项） · 整个 Orca · 剩 6 天")
-        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "api/staging · （2 项） · 整个 Orca · 最长剩 1 小时")
+        XCTAssertEqual(text(grant((0..<7).map { "KEY_\($0)" })), "api/staging · [KEY_0] 等 7 项 · 整个 Orca · 剩 6 天")
+        XCTAssertEqual(text(grant(["A", "B"], secondsLeft: 7199, isMixed: true)), "api/staging · [A] 等 2 项 · 整个 Orca · 最长剩 1 小时")
         XCTAssertEqual(
             text(grant(["A"], operation: .write, secondsLeft: 600, risk: .asset)), "写入 api/staging · [A] · 整个 Orca · 资产类 · 剩 10 分钟"
         )
+        XCTAssertEqual(text(grant([])), "api/staging · （0 项） · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A"], isDormant: true)), "api/staging · [A] · 整个 Orca · 待恢复 · 剩 6 天")
         XCTAssertEqual(text(grant(["a\u{202E}b"], label: "c\u{202E}d", path: "/v/a.yaml")), "a · [a\\u{202e}b] · c\\u{202e}d · 剩 6 天")
         // A name never appears without its variable.
@@ -310,9 +311,9 @@ final class ApprovalSummaryTests: XCTestCase {
         XCTAssertEqual(text(grant(["A", "B"], names: ["A": "接口令牌"])), "api/staging · 接口令牌 [A] 等 2 项 · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["B": "接口令牌"])), "api/staging · 接口令牌 [B] 等 2 项 · 整个 Orca · 剩 6 天")
         let long = String(repeating: "长", count: 60)
-        XCTAssertEqual(text(grant(["A"], names: ["A": long])), "api/staging · \(long.prefix(47))… [A] · 整个 Orca · 剩 6 天")
+        XCTAssertEqual(text(grant(["A"], names: ["A": long])), "api/staging · \(long.prefix(57))… [A] · 整个 Orca · 剩 6 天")
         XCTAssertEqual(text(grant(["A", "B"], names: ["A": long, "B": "短名"])), "api/staging · 短名 [B] 等 2 项 · 整个 Orca · 剩 6 天")
-        XCTAssertEqual(text(grant(["A", "B"], names: ["A": long])), "api/staging · \(long.prefix(41))… [A] 等 2 项 · 整个 Orca · 剩 6 天")
+        XCTAssertEqual(text(grant(["A", "B"], names: ["A": long])), "api/staging · \(long.prefix(51))… [A] 等 2 项 · 整个 Orca · 剩 6 天")
     }
 
     /// Several programs, projects and jobs may be allowed to read the same file.
@@ -328,48 +329,60 @@ final class ApprovalSummaryTests: XCTestCase {
             XCTAssertEqual(Set(rows).count, labels.count)
             for (row, (_, target)) in zip(rows, labels) {
                 XCTAssertLessThanOrEqual(target.count, 20, target)
-                XCTAssertLessThanOrEqual(row.count, 84, row)
+                XCTAssertLessThanOrEqual(row.count, 94, row)
                 XCTAssertTrue(row.hasPrefix("api/staging · ") && row.hasSuffix(" · \(target) · 剩 6 天"), row)
             }
         }
     }
 
     func testNamesAreCutBeforeTheyAreLeftOut() {
-        // 52 characters are left for the names and the variables.
+        // 62 characters are left for the names and the variables.
         let text = { (keys: [String], names: [String: String]) in
             let row = self.grant(keys, names: names).rowSummary(in: [VaultBinding("default", "/v")])
-            XCTAssertLessThanOrEqual(row.count, 84, row)
+            XCTAssertLessThanOrEqual(row.count, 94, row)
             return row.dropFirst("api/staging · ".count).dropLast(" · 整个 Orca · 剩 6 天".count)
         }
         let key = { (length: Int) in "VARIABLE" + String(repeating: "K", count: length - 8) }
         let name = "一二三四五六七八九十"
-        // The variable stays whole as long as four characters of the name do.
-        XCTAssertEqual(text([key(39)], [key(39): name]), "\(name) [\(key(39))]")
-        XCTAssertEqual(text([key(42)], [key(42): name]), "一二三四五六… [\(key(42))]")
-        XCTAssertEqual(text([key(44)], [key(44): name]), "一二三四… [\(key(44))]")
-        XCTAssertEqual(text([key(45)], [key(45): name]), "\(name) [\(key(45).prefix(38))…]")
+        // The variable stays whole as long as seven characters of the name do.
+        XCTAssertEqual(text([key(49)], [key(49): name]), "\(name) [\(key(49))]")
+        XCTAssertEqual(text([key(51)], [key(51): name]), "一二三四五六七… [\(key(51))]")
+        XCTAssertEqual(text([key(52)], [key(52): name]), "\(name) [\(key(52).prefix(48))…]")
         // With several, the one that leaves the most room for its name.
-        let (long, short) = (key(38), key(32))
-        XCTAssertEqual(text([long, short], [long: name + name, short: name + name]), "\(name)… [\(short)] 等 2 项")
-        XCTAssertEqual(text([long, "X"], [long: name]), "一二三四… [\(long)] 等 2 项")
-        // Names of any length leave at least seven characters of a longer variable.
+        let (long, short) = (key(40), key(36))
+        XCTAssertEqual(text([long, short], [long: name + name, short: name + name]), "\((name + name).prefix(16))… [\(short)] 等 2 项")
+        XCTAssertEqual(text([key(45), "X"], [key(45): name]), "一二三四五六七… [\(key(45))] 等 2 项")
+        // Two long ones share the room.
         let endless = String(repeating: "名", count: 60)
-        XCTAssertEqual(text([key(60)], [key(60): endless]), "\(endless.prefix(40))… [VARIABL…]")
+        XCTAssertEqual(text([key(60)], [key(60): endless]), "\(endless.prefix(35))… [\(key(60).prefix(22))…]")
         // Nothing to cut in a name that is this short.
-        XCTAssertEqual(text([key(60)], [key(60): "短名"]), "短名 [\(key(60).prefix(46))…]")
+        XCTAssertEqual(text([key(60)], [key(60): "短名"]), "短名 [\(key(60).prefix(56))…]")
     }
 
-    /// Next to the longest path, a write has too little room for a pair.
-    func testWithoutRoomForANameOnlyTheVariableIsLeft() {
+    /// The path gives way, even when everything else in the row is as long as it gets.
+    func testANameAndItsVariableAreNeverLeftOut() {
         let path = "/v/\(String(repeating: "d", count: 37))/live.yaml"
-        for (keys, expected) in [(["VARIABLE_ONE"], "[VARI…]"), (["VARIABLE_ONE", "B"], "（2 项）")] {
+        let (one, two) = (["VARIABLE_ONE"], ["VARIABLE_ONE", "VARIABLE_TWO"])
+        let cases: [(keys: [String], name: String?, expected: String)] = [
+            (one, "示例名称", "示例名称 [VARIAB…]"),
+            (one, "很长的示例名称", "很长的示… [VARIAB…]"),
+            (two, "很长的示例名称", "很长的示… [VARIAB…] 等 2 项"),
+            (one, nil, "[VARIAB…]"),
+            (two, nil, "[VARIAB…] 等 2 项")
+        ]
+        for (keys, name, expected) in cases {
             let grant = grant(
                 keys, label: "项目 example-shop（IDE）", path: path, operation: .write, secondsLeft: 1799, isMixed: true, risk: .asset,
-                names: ["VARIABLE_ONE": "示例名称"]
+                names: name.map { ["VARIABLE_ONE": $0] } ?? [:]
             )
             let row = grant.rowSummary(in: [VaultBinding("default", "/v")])
-            XCTAssertTrue(row.contains("/live · \(expected) · 项目 example-shop（IDE） · 资产类"), row)
+            XCTAssertEqual(row.count, 94, row)
+            XCTAssertTrue(row.hasPrefix("写入 ddd"), row)
+            XCTAssertTrue(row.hasSuffix("/live · \(expected) · 项目 example-shop（IDE） · 资产类 · 最长剩 29 分钟"), row)
         }
+        // Only the second one has a name.
+        let row = grant(two, path: path, names: ["VARIABLE_TWO": "示例"]).rowSummary(in: [VaultBinding("default", "/v")])
+        XCTAssertTrue(row.contains(" · 示例 [VARIABLE_TWO] 等 2 项 · "), row)
     }
 
     /// Files are often called the same in every project, so the directory is what tells the rows apart.
@@ -377,7 +390,7 @@ final class ApprovalSummaryTests: XCTestCase {
         let bindings = [VaultBinding("team-secrets", "/v"), VaultBinding("work", "/w")]
         let text = { (path: String, keys: [String]) in
             let row = self.grant(keys, path: path, secondsLeft: 87 * 86400, isMixed: true).rowSummary(in: bindings)
-            XCTAssertLessThanOrEqual(row.count, 84, row)
+            XCTAssertLessThanOrEqual(row.count, 94, row)
             return row
         }
         let key = "A_VARIABLE_WITH_QUITE_A_LONG_NAME_DATABASE_URL"
@@ -396,7 +409,7 @@ final class ApprovalSummaryTests: XCTestCase {
         // Names that fit nowhere lose their middle, never the whole directory.
         let ends = ["one", "two"].map { text("/v/\(String(repeating: "project-", count: 12))\($0)/live.yaml", [key]) }
         XCTAssertEqual(Set(ends).count, 2)
-        XCTAssertTrue(ends[0].hasPrefix("team-secrets:project-") && ends[0].contains("one/live · [A_VA…]"), ends[0])
+        XCTAssertTrue(ends[0].hasPrefix("team-secrets:project-") && ends[0].contains("one/live · [A_VARI…]"), ends[0])
     }
 
     func testALongPathOutsideEveryVaultStaysAbsolute() {
@@ -404,12 +417,12 @@ final class ApprovalSummaryTests: XCTestCase {
         for bindings in [[VaultBinding("default", "/v")], [VaultBinding("default", "/v"), VaultBinding("work", "/w")]] {
             let row = { (path: String) in
                 let row = self.grant([String(repeating: "K", count: 60)], path: path).rowSummary(in: bindings)
-                XCTAssertEqual(row.count, 84, "uses all of the room: \(row)")
+                XCTAssertEqual(row.count, 94, "uses all of the room: \(row)")
                 return row
             }
             let (two, one) = (row("/\(long)/dev.yaml"), row("/\(long).yaml"))
-            XCTAssertTrue(two.hasPrefix("/directory-") && two.contains("-/dev.yaml · [KKKK…]"), two)
-            XCTAssertTrue(one.hasPrefix("/directory-") && one.contains("-.yaml · [KKKK…]"), one)
+            XCTAssertTrue(two.hasPrefix("/directory-") && two.contains("-/dev.yaml · [KKKKKK…]"), two)
+            XCTAssertTrue(one.hasPrefix("/directory-") && one.contains("-.yaml · [KKKKKK…]"), one)
             XCTAssertTrue(row("/x/\(long)/dev.yaml").hasPrefix("…/directory-"))
             XCTAssertTrue(row("/v/\(long)/dev.yaml").hasPrefix(bindings.count > 1 ? "default:directory-" : "directory-"))
         }
@@ -430,8 +443,9 @@ final class ApprovalSummaryTests: XCTestCase {
                             )
                             for bindings in [[VaultBinding("default", "/v")], [VaultBinding(long, "/v"), VaultBinding("work", "/w")]] {
                                 let text = grant.rowSummary(in: bindings)
-                                XCTAssertLessThanOrEqual(text.count, 84, text)
-                                XCTAssertTrue(text.contains(keys.count > 1 ? "999 项" : keys == ["A"] ? "[A]" : "[\(long.prefix(4))"), text)
+                                XCTAssertLessThanOrEqual(text.count, 94, text)
+                                XCTAssertTrue(text.contains(" · 名称 [\(keys == ["A"] ? "A]" : long.prefix(6))"), text)
+                                XCTAssertEqual(text.contains("] 等 999 项 · "), keys.count > 1, text)
                             }
                         }
                     }
@@ -441,11 +455,11 @@ final class ApprovalSummaryTests: XCTestCase {
     }
 
     func testAVariableUsesTheRoomThatIsLeft() {
-        // 61 characters are left for the variable and its brackets.
-        for (length, isWhole) in [(58, true), (59, true), (60, false)] {
+        // 71 characters are left for the variable and its brackets.
+        for (length, isWhole) in [(68, true), (69, true), (70, false)] {
             let key = String(repeating: "K", count: length)
             let row = grant([key], path: "/v/a.yaml", secondsLeft: 89 * 86400).rowSummary(in: [VaultBinding("default", "/v")])
-            XCTAssertEqual(row, "a · [\(isWhole ? key : key.prefix(58) + "…")] · 整个 Orca · 剩 89 天")
+            XCTAssertEqual(row, "a · [\(isWhole ? key : key.prefix(68) + "…")] · 整个 Orca · 剩 89 天")
         }
     }
 

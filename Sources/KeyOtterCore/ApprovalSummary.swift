@@ -254,36 +254,58 @@ extension AgentStatus.Grant {
 
     /// The longest title of a row, the longest path that goes before the name of a variable, and the longest name of who is covered,
     /// in characters.
-    static let (titleLimit, pathLimit, targetLimit) = (84, 42, 20)
+    static let (titleLimit, pathLimit, targetLimit) = (94, 42, 20)
 
     /// The file comes first; who is covered tells rows for the same file apart. Only the largest unit of time is shown.
     public func rowSummary(in bindings: [VaultBinding]) -> String {
         let target = DisplayText.shortened(DisplayText.plain(label), to: Self.targetLimit)
         let end = " · \(target)\(riskNote) · \(timeDescription.split(separator: " ").prefix(3).joined(separator: " "))"
         let room = max(0, Self.titleLimit - "\(action) · \(end)".count)
-        let path = CompactPath(vaultPath, in: bindings).fitted(to: room - keySummary(0).count, preferred: Self.pathLimit)
+        let path = CompactPath(vaultPath, in: bindings).fitted(to: room - shortestKeySummary, preferred: Self.pathLimit)
         return "\(action)\(path) · \(keySummary(room - path.count))\(end)"
     }
 
-    /// The first name that fits together with its variable. Else the one with the most room for its name, which keeps at least four
-    /// characters, before a whole variable if possible or one with at least seven. Else the number of variables, or the only one.
+    private typealias NamedKey = (name: String, key: String)
+
+    private var namedKeys: [NamedKey] { keys.compactMap { key in keyNames[key].map { ($0, DisplayText.plain(key)) } } }
+    private var moreKeys: String { keys.count > 1 ? " 等 \(keys.count) 项" : "" }
+
+    /// What is always left of a name and of its variable: four and six characters with an ellipsis, or all of a shorter one.
+    private static func shortest(_ pair: NamedKey) -> (name: Int, key: Int) { (min(pair.name.count, 5), min(pair.key.count, 7)) }
+
+    /// The room that a path has to leave for `keySummary`.
+    private var shortestKeySummary: Int {
+        let pairs = namedKeys.map { pair in
+            let widths = Self.shortest(pair)
+            return widths.name + widths.key + " []".count
+        }
+        let single = keys.first.map { min(DisplayText.plain($0).count, 7) + "[]".count }
+        return (pairs.min() ?? single ?? "（0 项）".count) + moreKeys.count
+    }
+
+    /// One variable with its name, if any has one, and how many there are. The first pair that fits; else a whole variable next to the
+    /// longest start of a name, of at least eight characters; else the start of both.
     private func keySummary(_ limit: Int) -> String {
-        let more = keys.count > 1 ? " 等 \(keys.count) 项" : ""
-        for key in keys {
-            guard let name = keyNames[key] else { continue }
-            let text = "\(name) [\(DisplayText.plain(key))]\(more)"
-            if text.count <= limit { return text }
-        }
+        guard let first = keys.first else { return "（0 项）" }
+        let (named, more) = (namedKeys, moreKeys)
         let room = limit - " []\(more)".count
-        let named = keys.compactMap { key in keyNames[key].map { (name: $0, key: DisplayText.plain(key)) } }
-        for shortestKey in [Int.max, 8] {
-            let fitting = named.map { ($0.name, $0.key, width: min($0.name.count, room - min($0.key.count, shortestKey))) }
-                .filter { $0.width >= min($0.0.count, 5) }
-            guard let (name, key, width) = fitting.max(by: { $0.width < $1.width }) else { continue }
-            return "\(Self.start(of: name, to: width)) [\(Self.start(of: key, to: room - width))]\(more)"
+        if let (name, key) = named.first(where: { $0.name.count + $0.key.count <= room }) { return "\(name) [\(key)]\(more)" }
+        let whole = named.filter { room - $0.key.count >= min($0.name.count, 8) }
+        if let (name, key) = whole.min(by: { $0.key.count < $1.key.count }) {
+            return "\(Self.start(of: name, to: room - key.count)) [\(key)]\(more)"
         }
-        guard keys.count == 1 else { return "（\(keys.count) 项）" }
-        return "[\(Self.start(of: DisplayText.plain(keys[0]), to: max(5, limit - 2)))]"
+        let fitting = named.first { pair in
+            let widths = Self.shortest(pair)
+            return widths.name + widths.key <= room
+        }
+        guard let pair = fitting ?? named.first else {
+            return "[\(Self.start(of: DisplayText.plain(first), to: max(5, limit - "[]\(more)".count)))]\(more)"
+        }
+        // Two fifths for the variable, and whatever the name does not need.
+        let shortest = Self.shortest(pair)
+        let nameWidth = max(shortest.name, min(pair.name.count, room - min(pair.key.count, max(8, room * 2 / 5))))
+        let keyWidth = max(shortest.key, room - nameWidth)
+        return "\(Self.start(of: pair.name, to: nameWidth)) [\(Self.start(of: pair.key, to: keyWidth))]\(more)"
     }
 
     private static func start(of text: String, to limit: Int) -> String { text.count > limit ? text.prefix(limit - 1) + "…" : text }
