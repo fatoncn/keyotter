@@ -254,7 +254,7 @@ extension AgentStatus.Grant {
 
     /// The longest title of a row, the longest path that goes before the name of a variable, and the longest name of who is covered,
     /// in characters.
-    static let (titleLimit, pathLimit, targetLimit) = (94, 42, 20)
+    static let (titleLimit, pathLimit, targetLimit) = (96, 42, 20)
 
     /// The file comes first; who is covered tells rows for the same file apart. Only the largest unit of time is shown.
     public func rowSummary(in bindings: [VaultBinding]) -> String {

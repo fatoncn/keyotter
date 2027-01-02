@@ -1040,7 +1040,7 @@ final class LaunchAgentGrantTests: PersistedGrantTestCase {
             operation: .read, keys: ["ONE"], secondsLeft: 86400, isLaunchAgent: true
         )
         let text = long.rowSummary(in: [])
-        XCTAssertLessThanOrEqual(text.count, 94)
+        XCTAssertLessThanOrEqual(text.count, 96)
         XCTAssertTrue(text.contains(" · 任务 com."), text)
         let data = try JSONSerialization.data(withJSONObject: ((try JSONSerialization.jsonObject(with: JSONEncoder().encode(long))) as? [String: Any] ?? [:]).filter { $0.key != "isLaunchAgent" })
         XCTAssertNil(try JSONDecoder().decode(AgentStatus.Grant.self, from: data).isLaunchAgent, "an older app does not send it")

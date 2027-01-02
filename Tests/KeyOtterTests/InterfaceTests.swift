@@ -348,7 +348,7 @@ final class MenuTests: XCTestCase {
         let rows = try grantList().items.filter { $0.representedObject is String }
         XCTAssertEqual(rows.count, 4)
         for row in rows {
-            XCTAssertLessThanOrEqual(row.title.count, 94, row.title)
+            XCTAssertLessThanOrEqual(row.title.count, 96, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
             for detail in [grant.label, grant.vaultPath, grant.keys.map { "• " + $0 }.joined(separator: "\n"), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
                 XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")
