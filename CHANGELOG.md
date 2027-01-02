@@ -4,6 +4,18 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [1.5.1] - 2027-01-02
+
+**菜单里的授权不再分组，统一收进「授权管理与收回」，一级菜单只占一行。**
+
+### 变更
+
+- **授权菜单固定为三层**：一级只有「授权管理与收回（N 条）」，点开是全部授权，再把鼠标移到一条上展开密钥明细。v1.5.0 的按对象分组、不超过 6 条时直接列在一级，以及「更多授权分组」都已去掉。
+- 授权行以文件开头，并写明授权给谁，例如 `web/staging · 接口令牌 [API_TOKEN] · 整个 IDE · 剩 6 天`，同一个文件授权给多个应用或任务时也能分清。先列已生效的，再列待恢复的，并按密钥库和路径排序。
+- 「立即恢复已保存授权」和「收回全部免弹授权（含已保存）」（`⌘L`）在这个列表的末尾。
+
+授权明细、悬浮提示和 `keyotter status` 的内容不变。
+
 ## [1.5.0] - 2027-01-01
 
 **菜单里的授权按被授权对象分组，鼠标移上去就能看到每个密钥的可读名。`keyotter status` 列出全部变量。**
@@ -475,6 +487,7 @@
 - **弹窗与 Touch ID 放行**：可放行一次或当前会话，锁屏、休眠或手动收回后立即失效。
 - **命令行工具**：`init`、`import`、`config`、`keys`、`set`、`run`、`status`、`revoke`、`lock`，`--help` 内含面向 AI agent 的调用规范。
 
+[1.5.1]: https://github.com/fatoncn/keyotter/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/fatoncn/keyotter/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/fatoncn/keyotter/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/fatoncn/keyotter/compare/v1.2.1...v1.3.0

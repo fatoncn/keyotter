@@ -252,12 +252,14 @@ extension AgentStatus.Grant {
         keys.map { key in keyNames[key].map { pair($0, DisplayText.plain(key)) } ?? DisplayText.plain(key) }
     }
 
-    /// The longest title in the menu, and the longest path that goes before the name of a variable, in characters.
-    static let (titleLimit, pathLimit) = (72, 42)
+    /// The longest title of a row, the longest path that goes before the name of a variable, and the longest name of who is covered,
+    /// in characters.
+    static let (titleLimit, pathLimit, targetLimit) = (84, 42, 20)
 
-    /// For a row below the title of its group, which already says who is covered. Only the largest unit of time is shown.
-    public func groupRowSummary(in bindings: [VaultBinding]) -> String {
-        let end = "\(riskNote) · \(timeDescription.split(separator: " ").prefix(3).joined(separator: " "))"
+    /// The file comes first; who is covered tells rows for the same file apart. Only the largest unit of time is shown.
+    public func rowSummary(in bindings: [VaultBinding]) -> String {
+        let target = DisplayText.shortened(DisplayText.plain(label), to: Self.targetLimit)
+        let end = " · \(target)\(riskNote) · \(timeDescription.split(separator: " ").prefix(3).joined(separator: " "))"
         let room = max(0, Self.titleLimit - "\(action) · \(end)".count)
         let path = CompactPath(vaultPath, in: bindings).fitted(to: room - keySummary(0).count, preferred: Self.pathLimit)
         return "\(action)\(path) · \(keySummary(room - path.count))\(end)"
@@ -286,49 +288,6 @@ extension AgentStatus.Grant {
 
     private static func start(of text: String, to limit: Int) -> String { text.count > limit ? text.prefix(limit - 1) + "…" : text }
 
-    /// Cuts the name in "整个 name", "任务 name" or "项目 name（program）", not the word before it. The program is cut only when next to
-    /// nothing is left of the project, and never loses just one of its brackets.
-    fileprivate static func shortenedLabel(_ label: String, to limit: Int) -> String {
-        guard label.count > limit, let space = label.firstIndex(of: " ") else { return shortenedComponent(label, to: limit) }
-        let (kind, name) = (label[...space], String(label[label.index(after: space)...]))
-        guard ["项目 ", "整个 ", "任务 "].contains(String(kind)), limit >= kind.count + 3 else { return shortenedComponent(label, to: limit) }
-        if kind == "项目 ", let bracket = openingBracket(in: name) {
-            let (project, program) = (String(name[..<bracket]), String(name[name.index(after: bracket)...].dropLast()))
-            let room = limit - kind.count - 2
-            let shortProject = shortenedComponent(project, to: max(3, room - program.count))
-            guard room > shortProject.count else { return kind + shortenedComponent(project, to: limit - kind.count) }
-            let shortProgram = shortenedComponent(program, to: room - shortProject.count)
-            // The program may have lost more than it had to, which leaves room for more of the project.
-            let longerProject = shortenedComponent(project, to: room - shortProgram.count)
-            return "\(kind)\(longerProject.count > shortProject.count ? longerProject : shortProject)（\(shortProgram)）"
-        }
-        return kind + shortenedComponent(name, to: limit - kind.count)
-    }
-
-    /// Leaves out what is in brackets at the end first, and never leaves one bracket without the other.
-    private static func shortenedComponent(_ text: String, to limit: Int) -> String {
-        guard text.count > limit else { return text }
-        if let bracket = openingBracket(in: text), bracket > text.startIndex { return shortenedComponent(String(text[..<bracket]), to: limit) }
-        var result = Array(DisplayText.shortened(text, to: limit))
-        var (open, unmatched): ([Int], [Int]) = ([], [])
-        for (index, character) in result.enumerated() {
-            if character == "（" { open.append(index) }
-            if character == "）", open.popLast() == nil { unmatched.append(index) }
-        }
-        for index in (open + unmatched).sorted(by: >) { result.remove(at: index) }
-        return String(result)
-    }
-
-    /// The one that belongs to the closing bracket at the end. Both names may have brackets of their own.
-    private static func openingBracket(in name: String) -> String.Index? {
-        guard name.hasSuffix("）") else { return nil }
-        var depth = 0
-        return name.indices.last {
-            depth += name[$0] == "）" ? 1 : name[$0] == "（" ? -1 : 0
-            return depth == 0
-        }
-    }
-
     private func vaultLabel(in bindings: [VaultBinding]) -> String { ApprovalSummary.label(forVault: vaultPath, in: bindings).name }
     private var action: String { operation == .write ? "写入 " : "" }
     private var riskNote: String { (risk == .asset ? " · 资产类" : "") + (isDormant == true ? " · 待恢复" : "") }
@@ -356,26 +315,11 @@ extension AgentStatus.Grant {
     }
 }
 
-/// The grants that cover the same program, project or job.
-public struct GrantGroup {
-    /// Active ones first.
-    public let grants: [AgentStatus.Grant]
-    var isActive: Bool { grants.first?.isDormant != true }
-
-    /// Cut like the rows; each grant's submenu has the whole label.
-    public var title: String {
-        let count = "（\(grants.count) 条）"
-        return AgentStatus.Grant.shortenedLabel(grants[0].label, to: AgentStatus.Grant.titleLimit - count.count) + count
-    }
-}
-
 extension AgentStatus {
-    /// For the menu, in an order that does not depend on when something was approved.
-    public var grantGroups: [GrantGroup] {
-        let order = { (grant: Grant) in (grant.isDormant == true ? 1 : 0, grant.vaultName ?? "", grant.vaultPath, grant.id) }
-        return Dictionary(grouping: grants, by: \.label).sorted { $0.key < $1.key }
-            .map { GrantGroup(grants: $0.value.sorted { order($0) < order($1) }) }
-            .reduce(into: [[], []]) { $0[$1.isActive ? 0 : 1].append($1) }.flatMap { $0 }
+    /// For the menu: active ones first, in an order that does not depend on when something was approved.
+    public var orderedGrants: [Grant] {
+        let order = { (grant: Grant) in (grant.isDormant == true ? 1 : 0, grant.vaultName ?? "", grant.vaultPath, grant.label, grant.id) }
+        return grants.sorted { order($0) < order($1) }
     }
 
     /// Says what is protected right now. "Locked" and "unlocked" were read as the state of the vaults.

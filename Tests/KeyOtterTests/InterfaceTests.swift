@@ -139,6 +139,7 @@ final class MenuTests: XCTestCase {
     private func submenu(_ title: String, in menu: NSMenu? = nil) throws -> NSMenu { try XCTUnwrap(item(title, in: menu).submenu) }
     private func preferences() throws -> NSMenu { try submenu("偏好设置") }
     private func vaults() throws -> NSMenu { try submenu("密钥库") }
+    private func grantList() throws -> NSMenu { try submenu("授权管理与收回（") }
 
     private func checked(_ menu: NSMenu) -> [String] { menu.items.filter { $0.state == .on }.map(\.title) }
 
@@ -196,47 +197,31 @@ final class MenuTests: XCTestCase {
         assertIsTidy(menu)
     }
 
-    func testUpToSixGrantsAreListedBelowWhoIsCovered() throws {
-        for count in 1...6 {
-            fill(.unlocked, grants: grants(count), config: demoConfig)
-            let rows = (0..<count).map { "app\($0)/staging · （3 项） · 剩 6 天" }
-            let head = ["免弹授权中（\(count) 条）", "快速填密…", "整个 Orca（\(count) 条）"]
-            XCTAssertEqual(titles(menu), head + rows + ["授权管理与收回", "云同步：检查中…"] + bottom)
-            XCTAssertFalse(try item("整个 Orca").isEnabled)
-            XCTAssertEqual(ids(menu), (0..<count).map { "\($0)" })
-            let management = try submenu("授权管理与收回")
-            XCTAssertEqual(titles(management), ["收回全部免弹授权（含已保存）"])
-            XCTAssertEqual(try item("收回全部", in: management).keyEquivalent, "l")
-            XCTAssertEqual(try item("收回全部", in: management).keyEquivalentModifierMask, .command)
-            assertIsTidy(menu)
-        }
-        fill(.unlocked, grants: grants(4) { $0 % 2 == 0 ? "项目 web（Orca）" : "整个 Orca" }, config: demoConfig)
-        let rows = ["整个 Orca（2 条）", "app1/staging", "app3/staging", "项目 web（Orca）（2 条）", "app0/staging", "app2/staging"]
-        XCTAssertEqual(titles(menu).dropFirst(2).prefix(6).map { $0.components(separatedBy: " · ")[0] }, rows)
-        fill(.unlocked, config: demoConfig)
-        XCTAssertFalse(titles(menu).contains { $0.contains("授权管理") || $0.contains("整个 Orca") })
-        assertIsTidy(menu)
-    }
-
-    func testMoreGrantsAreOneLevelDown() throws {
-        for (count, groupCount) in [(7, 1), (17, 3), (12, 6), (7, 7), (20, 9)] {
-            fill(.unlocked, grants: grants(count) { "任务 com.example.job\($0 % groupCount)" }, config: demoConfig)
-            let expected = (0..<groupCount).map { group in (0..<count).filter { $0 % groupCount == group }.map { "\($0)" } }
-            let groupTitles = expected.enumerated().map { "任务 com.example.job\($0.offset)（\($0.element.count) 条）" }
-            let shown = groupCount > 6 ? 5 : groupCount
-            let overflow = groupCount > 6 ? ["更多授权分组（另 \(groupCount - 5) 组）"] : []
-            let head = ["免弹授权中（\(count) 条）", "快速填密…"]
-            XCTAssertEqual(titles(menu), head + groupTitles.prefix(shown) + overflow + ["授权管理与收回", "云同步：检查中…"] + bottom)
+    func testEveryGrantIsListedOneLevelDown() throws {
+        for count in [1, 2, 6, 7, 17] {
+            fill(.unlocked, grants: grants(count) { $0 % 2 == 0 ? "任务 com.example.job\($0)" : "整个 Orca" }.reversed(), config: demoConfig)
+            let entry = "授权管理与收回（\(count) 条）"
+            XCTAssertEqual(titles(menu), ["免弹授权中（\(count) 条）", "快速填密…", entry, "云同步：检查中…"] + bottom)
             XCTAssertEqual(ids(menu), [], "no grant on the first level")
-            let more = try overflow.first.map { try submenu($0) }
-            if let more { XCTAssertEqual(titles(more), Array(groupTitles.dropFirst(5))) }
-            for (index, title) in groupTitles.enumerated() {
-                let group = try submenu(title, in: index < shown ? menu : more)
-                XCTAssertEqual(Set(ids(group)), Set(expected[index]))
-                XCTAssertTrue(group.items.allSatisfy { $0.submenu != nil })
+            XCTAssertTrue(try item(entry).isEnabled)
+            let list = try grantList()
+            // By path, whoever is covered.
+            let order = (0..<count).sorted { "app\($0)/" < "app\($1)/" }
+            let rows = order.map { "app\($0)/staging · （3 项） · \($0 % 2 == 0 ? "任务 com.example.job\($0)" : "整个 Orca") · 剩 6 天" }
+            XCTAssertEqual(titles(list), rows + ["收回全部免弹授权（含已保存）"])
+            XCTAssertEqual(ids(list), order.map(String.init))
+            XCTAssertEqual(list.items.map(\.isSeparatorItem), Array(repeating: false, count: count) + [true, false])
+            for row in list.items.prefix(count) {
+                XCTAssertEqual(row.action, #selector(NSMenu.submenuAction), "a click on the row revokes nothing")
+                XCTAssertEqual(row.submenu?.items.last?.title, "收回此条授权")
             }
+            XCTAssertEqual(try item("收回全部", in: list).keyEquivalent, "l")
+            XCTAssertEqual(try item("收回全部", in: list).keyEquivalentModifierMask, .command)
             assertIsTidy(menu)
         }
+        fill(.unlocked, config: demoConfig)
+        XCTAssertFalse(titles(menu).contains { $0.contains("授权管理") })
+        assertIsTidy(menu)
     }
 
     func testTheSubmenuOfAGrantShowsEverything() throws {
@@ -249,7 +234,7 @@ final class MenuTests: XCTestCase {
                 isDormant: isDormant ? true : nil, programIdentifier: "com.example.ide", keyNames: names
             )
             fill(.locked, grants: [grant], config: demoConfig)
-            let row = try item("web/staging · 接口令牌 [API_TOKEN] 等 5 项")
+            let row = try item("web/staging · 接口令牌 [API_TOKEN] 等 5 项 · 整个 IDE · ", in: grantList())
             XCTAssertEqual(row.action, #selector(NSMenu.submenuAction), "AppKit's own for a row that only opens its submenu")
             XCTAssertTrue(row.isEnabled)
             let details = try XCTUnwrap(row.submenu)
@@ -290,7 +275,7 @@ final class MenuTests: XCTestCase {
         for extra in [0, 6] {
             let more = (0..<extra).map { build("extra\($0)", "整个 IDE", ["A"], [:], false) }
             fill(.locked, grants: [active, dormant, single] + more, config: demoConfig)
-            let rows = (menu.items + menu.items.flatMap { $0.submenu?.items ?? [] }).filter { $0.submenu != nil && $0.representedObject is String }
+            let rows = try grantList().items.filter { $0.submenu != nil }
             XCTAssertEqual(rows.count, 3 + extra)
             for row in rows {
                 let isDormant = row.title.contains("待恢复")
@@ -309,17 +294,18 @@ final class MenuTests: XCTestCase {
         for count in [1, 3, 8] {
             var grants = grants(count)
             fill(.locked, grants: grants, config: demoConfig)
-            XCTAssertFalse(titles(try submenu("授权管理与收回")).contains("立即恢复已保存授权"), "all of them are in memory")
+            XCTAssertFalse(titles(try grantList()).contains("立即恢复已保存授权"), "all of them are in memory")
             grants[0] = .init(
                 id: "0", scope: .host, label: "整个 Orca", ownerPID: 0, keyName: "default", vaultName: "default",
                 vaultPath: "/Users/demo/vaults/app0/staging.yaml", operation: .read, keys: ["A"], secondsLeft: 604799, isDormant: true
             )
             fill(.locked, grants: grants, config: demoConfig)
-            XCTAssertEqual(titles(try submenu("授权管理与收回")), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
+            let list = try grantList()
+            XCTAssertEqual(titles(list).suffix(2), ["立即恢复已保存授权", "收回全部免弹授权（含已保存）"])
+            XCTAssertEqual(list.items.map(\.isSeparatorItem), Array(repeating: false, count: count) + [true, false, false])
             XCTAssertFalse(titles(menu).contains("立即恢复已保存授权"))
-            let rows = count > 6 ? try submenu("整个 Orca（8 条）") : menu
-            let row = try item("app0/staging · [A] · 待恢复", in: rows)
-            XCTAssertEqual(row.representedObject as? String, ids(rows).last, "after the active ones")
+            let row = try item("app0/staging · [A] · 整个 Orca · 待恢复", in: list)
+            XCTAssertEqual(row.representedObject as? String, ids(list).last, "after the active ones")
             XCTAssertTrue(row.toolTip?.contains("\n重启前批准，可从菜单或首次读取时用 Touch ID 恢复\n") == true)
             assertIsTidy(menu)
         }
@@ -340,7 +326,7 @@ final class MenuTests: XCTestCase {
             with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
             characters: "l", charactersIgnoringModifiers: "l", isARepeat: false, keyCode: 37
         ))
-        for count in [1, 2, 6, 7] {
+        for count in [1, 7] {
             fill(.unlocked, grants: grants(count), config: demoConfig, delegate: delegate)
             let generation = service.currentLockGeneration
             XCTAssertTrue(menu.performKeyEquivalent(with: commandL), "\(count)")
@@ -359,18 +345,15 @@ final class MenuTests: XCTestCase {
             )
         }
         fill(.unlocked, grants: grants, config: demoConfig)
-        let rows = menu.items.filter { $0.representedObject is String }
+        let rows = try grantList().items.filter { $0.representedObject is String }
         XCTAssertEqual(rows.count, 4)
         for row in rows {
-            XCTAssertLessThanOrEqual(row.title.count, 72, row.title)
+            XCTAssertLessThanOrEqual(row.title.count, 84, row.title)
             let grant = try XCTUnwrap(grants.first { $0.id == row.representedObject as? String })
             for detail in [grant.label, grant.vaultPath, grant.keys.map { "• " + $0 }.joined(separator: "\n"), "资产类，锁屏即失效", "主密钥 default", "PID 7"] {
                 XCTAssertTrue(row.toolTip?.contains(detail) == true, "the tool tip has everything")
             }
         }
-        for title in titles(menu) { XCTAssertLessThanOrEqual(title.count, 72, title) }
-        fill(.unlocked, grants: grants + grants, config: demoConfig)
-        for title in titles(menu) { XCTAssertLessThanOrEqual(title.count, 72, title) }
     }
 
     func testTheToolTipKeepsTheIdentifierBehindAnApplicationName() throws {
@@ -381,7 +364,7 @@ final class MenuTests: XCTestCase {
             )
             grant.programIdentifier = identifier
             fill(.locked, grants: [grant], config: demoConfig)
-            return try XCTUnwrap(menu.items.first { $0.representedObject as? String == "1" }?.toolTip).components(separatedBy: "\n")
+            return try XCTUnwrap(grantList().items.first { $0.representedObject as? String == "1" }?.toolTip).components(separatedBy: "\n")
         }
         for label in ["整个 IDE", "项目 web（IDE）", "项目 com.example.ide（IDE）"] {
             XCTAssertEqual(try toolTip(label, "com.example.ide")[0...1], [label, "程序标识 com.example.ide"])
