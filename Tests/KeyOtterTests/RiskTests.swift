@@ -104,6 +104,36 @@ final class RiskPolicyTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(loaded.values, [vaults, other], "a failure is remembered as well")
     }
 
+    func testSavedNamesFallBackToTheCommentsOfTheVault() throws {
+        let text = "# 名称：注释甲\nA: ENC[x]\n# Name: 注释乙\nB: ENC[y]\n# 用途：只有用途\nC: ENC[z]\nsops:\n    mac: m\n"
+        let (inside, damaged, outside) = (vaults + "/a.yaml", vaults + "/b.yaml", directory + "/outside.yaml")
+        for path in [inside, outside] { try text.write(toFile: path, atomically: true, encoding: .utf8) }
+        try "# 名称：甲\nA: {\n".write(toFile: damaged, atomically: true, encoding: .utf8)
+        try write(#"{"version": 1, "meta": {"a.yaml": {"A": {"name": "甲"}, "B": {"description": "乙的用途"}}, "b.yaml": {"B": {"name": "乙"}}}}"#)
+        let read = Recorder<String>()
+        let build = { [config] in
+            SavedKeyNames(config: config, loadComments: {
+                read.append($0)
+                return (try? VaultFile(path: $0))?.comments
+            })
+        }
+        var names = build()
+        XCTAssertEqual(names.names(of: ["A"], inVault: inside), ["A": "甲"])
+        XCTAssertEqual(read.values, [], "every name is saved, so the vault is not read")
+        for _ in 0..<3 {
+            XCTAssertEqual(names.names(of: ["A", "B", "C", "D"], inVault: inside), ["A": "甲", "B": "注释乙"])
+            XCTAssertEqual(names.names(of: ["A", "B"], inVault: outside), ["A": "注释甲", "B": "注释乙"], "not in a bound directory")
+            XCTAssertEqual(names.names(of: ["A", "B"], inVault: damaged), ["B": "乙"], "what is saved stays")
+            XCTAssertEqual(names.names(of: ["A"], inVault: vaults + "/missing.yaml"), [:])
+        }
+        XCTAssertEqual(read.values, [inside, outside, damaged, vaults + "/missing.yaml"], "each one once, failures included")
+        // The comments are still there when the settings cannot be read.
+        try write("{")
+        names = build()
+        XCTAssertEqual(names.names(of: ["A", "B"], inVault: inside), ["A": "注释甲", "B": "注释乙"])
+        XCTAssertThrowsError(try risk(inside), "only the names are forgiving")
+    }
+
     func testFileIsTidyAndKeepsItsMode() throws {
         try RiskPolicy.update(in: vaults) {
             $0.apply(RiskChange(key: "B", level: .asset), to: "x/a.yaml")

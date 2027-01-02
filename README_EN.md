@@ -145,7 +145,7 @@ When a request does not allow the preselected scope, the window starts at a narr
 
 「密钥库」 can also create or attach further vault directories, show each of them in Finder, and copy public keys, which are not secrets and need no Touch ID. A master key without a directory, for example after unbinding it, appears as 「未绑定主密钥 <name>」. Give it one with `keyotter config --bind-vault <name> --vault-dir <dir>`.
 
-While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. All grants are in the menu under 「授权管理与收回（N 条）」 (manage and revoke N grants). Each row shows the file, the variables, who is covered and the time left, with active grants before those that wait to be restored. Hover over a grant for its full path, time left, policy and every approved variable, shown as `name（VARIABLE）`. Only 「收回此条授权」 (revoke this grant) in there revokes it; clicking the row does not. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is at the end of the list.
+While grants are active, the otter in the menu bar holds a key; otherwise its mouth is closed. All grants are in the menu under 「授权管理与收回（N 条）」 (manage and revoke N grants). Each row shows the file, the variables, who is covered and the time left, with active grants before those that wait to be restored. Hover over a grant for its full path, time left, policy and every approved variable, shown as `name（VARIABLE）`. The names come from `.keyotter.json`, or else from the plain comments in the vault, without decrypting anything; a variable with neither is shown by itself. Only 「收回此条授权」 (revoke this grant) in there revokes it; clicking the row does not. 「收回全部免弹授权（含已保存）」 (revoke everything, saved grants included) is at the end of the list.
 
 ## Best Practices
 

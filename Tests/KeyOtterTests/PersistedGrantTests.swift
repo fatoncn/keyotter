@@ -317,7 +317,7 @@ final class PersistedGrantTests: PersistedGrantTestCase {
             XCTAssertEqual([try grant().isDormant == true, try grant().keys.count == 4], [isDormant, true])
             XCTAssertEqual(try grant().keyNames, names)
             XCTAssertEqual(chmod(file, 0), 0)
-            XCTAssertEqual(try grant().keyNames, names, "the vault is not read")
+            XCTAssertEqual(try grant().keyNames, names, "a vault that cannot be read takes nothing away")
             XCTAssertEqual(chmod(file, 0o600), 0)
             let listed = try cli("status").stdout
             XCTAssertTrue(listed.contains("[示例 FIVE (FIVE), 示例 FOUR (FOUR), ONE, 示例 (TWO)]"), listed)
