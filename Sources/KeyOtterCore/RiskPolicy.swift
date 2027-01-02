@@ -218,43 +218,25 @@ struct RiskPolicy: Codable, Equatable, Sendable {
     }
 }
 
-/// What `.keyotter.json`, or else the plain comments of the vault, call the variables of existing grants. Nothing is decrypted. For
-/// display only: what cannot be read means no names here, because a grant has to stay visible to be revoked. Everything that goes
-/// by the levels keeps failing instead.
+/// What `.keyotter.json` calls the variables of existing grants, for display only: settings that cannot be read mean no names
+/// here, because a grant has to stay visible to be revoked. Everything that goes by the levels keeps failing instead.
 struct SavedKeyNames {
     private let config: KeyOtterConfig
     private let load: (String) throws -> RiskPolicy
     /// By vault directory, so that each one is read once. Nil for one that could not be read.
     private var policies: [String: RiskPolicy?] = [:]
-    private let loadComments: (String) -> [String: KeyMeta]?
-    /// The same by vault file, which is only read when `.keyotter.json` leaves out a name.
-    private var comments: [String: [String: KeyMeta]?] = [:]
 
-    init(
-        config: KeyOtterConfig, load: @escaping (String) throws -> RiskPolicy = { try RiskPolicy.load(from: $0).policy },
-        loadComments: @escaping (String) -> [String: KeyMeta]? = { (try? VaultFile(path: $0))?.comments }
-    ) {
-        (self.config, self.load, self.loadComments) = (config, load, loadComments)
+    init(config: KeyOtterConfig, load: @escaping (String) throws -> RiskPolicy = { try RiskPolicy.load(from: $0).policy }) {
+        (self.config, self.load) = (config, load)
     }
 
     /// - Parameter path: canonical.
     mutating func names(of keys: some Sequence<String>, inVault path: String) -> [String: String] {
-        let (keys, saved) = (Array(keys), savedMeta(ofVault: path))
-        var names: [String: String] = keys.reduce(into: [:]) { $0[$1] = saved[$1]?.name }
-        let unnamed = keys.filter { names[$0] == nil }
-        guard !unnamed.isEmpty else { return names }
-        let file = canonicalPath(path) ?? path
-        let found = comments[file] ?? loadComments(file)
-        comments[file] = .some(found)
-        for key in unnamed { names[key] = found?[key]?.name }
-        return names
-    }
-
-    private mutating func savedMeta(ofVault path: String) -> [String: KeyMeta] {
         guard let root = config.vault(containing: path).map({ canonicalPath($0.path) ?? $0.path }) else { return [:] }
         let policy = policies[root] ?? (try? load(root))
         policies[root] = .some(policy)
-        return VaultBinding.relativePath(of: path, below: root).flatMap { policy?.meta[$0] } ?? [:]
+        guard let policy, let file = VaultBinding.relativePath(of: path, below: root), let meta = policy.meta[file] else { return [:] }
+        return keys.reduce(into: [:]) { $0[$1] = meta[$1]?.name }
     }
 }
 
@@ -313,13 +295,8 @@ public struct FileRisk: Sendable {
     /// The values of the variables of level `config`.
     public var configs: [String: String] { policy.configs[path] ?? [:] }
 
-    /// What to call a variable. Each field comes from `.keyotter.json`, or else from the comments of the vault.
-    public func meta(of key: String, in file: VaultFile?) -> KeyMeta {
-        (policy.meta[path]?[key] ?? KeyMeta()).filled(from: file?.comments[key])
-    }
-
-    /// The part of `meta(of:in:)` that `.keyotter.json` holds.
-    public func savedMeta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
+    /// What to call a variable.
+    public func meta(of key: String) -> KeyMeta { policy.meta[path]?[key] ?? KeyMeta() }
 
     /// The level that `change` leads to.
     public func level(after change: RiskChange) -> RiskLevel {
@@ -435,13 +412,11 @@ public struct FileRisk: Sendable {
     }
 
     /// Turns an encrypted variable into `config`. When `remove` cannot take it out of the vault, nothing has changed.
-    /// - Parameter comment: what the vault's comments say about it, which `remove` takes away.
-    func moveToConfig(_ key: String, _ value: String, meta: MetaChange = MetaChange(), comment: KeyMeta?, remove: () throws -> Void) throws {
+    func moveToConfig(_ key: String, _ value: String, meta: MetaChange, remove: () throws -> Void) throws {
         try requireConfigurable()
         try RiskPolicy.update(in: directory, { policy in
             let keys = try encryptedKeys()
             policy.setConfig(value, for: key, in: path)
-            policy.setMeta((policy.meta[path]?[key] ?? KeyMeta()).filled(from: comment), for: key, in: path)
             set(meta, of: key, in: &policy)
             policy.pruneMeta(of: path, keeping: keys)
         }, finish: remove)

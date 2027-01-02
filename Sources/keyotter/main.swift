@@ -570,13 +570,8 @@ func showOrSetMeta(_ options: inout Options) throws {
         syncGit(VaultChange(.meta, vault: vault.path, key: key, touchesFile: false, touchesSettings: true), pushes: pushes)
         vault = try load()
     }
-    let (meta, saved) = (vault.meta(of: key), vault.levels.savedMeta(of: key))
-    let describe = { (title: String, text: String?, saved: String?) in
-        print("\(title)：" + (text.map { "\(DisplayText.plain($0))（\(saved == nil ? "文件注释" : ".keyotter.json")）" } ?? "未填写"))
-    }
-    describe("名称", meta.name, saved.name)
-    describe("描述", meta.description, saved.description)
-    if clearsDescription, meta.description != nil { fputs("keyotter: 已清除 .keyotter.json 里的描述，现在显示的来自文件注释，可直接编辑该文件修改\n", stderr) }
+    let meta = vault.meta(of: key)
+    for (title, text) in [("名称", meta.name), ("描述", meta.description)] { print("\(title)：" + (text.map(DisplayText.plain) ?? "未填写")) }
 }
 
 /// Deletes a variable, or with `--all` the whole vault. Only `config` variables can go without the app.

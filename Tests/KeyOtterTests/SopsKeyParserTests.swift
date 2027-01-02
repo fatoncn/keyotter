@@ -168,65 +168,30 @@ final class SopsKeyParserTests: XCTestCase {
         ] { XCTAssertThrowsError(try recipients(text, .json), text) }
     }
 
-    // MARK: Comments
-
-    /// "name|description" of every variable, in YAML and dotenv alike.
-    private func meta(_ text: String, line: UInt = #line) throws -> [String] {
-        let read = { (text: String, format: VaultFormat) in
-            try SopsKeyParser.contents(of: Data(text.utf8), format: format).entries.map { "\($0.meta.name ?? "")|\($0.meta.description ?? "")" }
+    /// Comments say nothing about a variable, whatever they look like, and never change what is read next to them.
+    func testCommentsAreSkipped() throws {
+        let comments = [
+            "# 名称：甲", "# Name: a", "#用途: b", "# A: ENC[y]", "# A=ENC[y]", "#ENC[AES256_GCM,data:名称：x,type:comment]", "#\u{301}", "# x\r",
+            "# a\u{2028}B: ENC[y]", "# a\u{0B}B=ENC[y]", "# a\u{85}sops:", "# sops_age__list_0__map_recipient=age1fake", "# 名称：甲\n\n# 用途：乙"
+        ]
+        let yaml = "sops:\n    mac: m\n    age:\n        - recipient: age1real\n          enc: x\n"
+        let dotenv = "sops_mac=m\nsops_age__list_0__map_recipient=age1real\nsops_age__list_0__map_enc=x\n"
+        for comment in comments {
+            for (format, text) in [
+                (VaultFormat.yaml, "\(comment)\nA: ENC[x]\n\(comment)\nB: y\n\(comment)\n\(yaml)\(comment)\n"),
+                (.dotenv, "\(comment)\nA=ENC[x]\n\(comment)\nB=y\n\(comment)\n\(dotenv)\(comment)\n")
+            ] {
+                let contents = try SopsKeyParser.contents(of: Data(text.utf8), format: format)
+                XCTAssertEqual(contents.entries.map(\.name), ["A", "B"], text)
+                XCTAssertEqual(contents.entries.map(\.isEncrypted), [true, false], text)
+                XCTAssertEqual(contents.recipients, ["age1real"], text)
+            }
         }
-        let yaml = try read(text + "sops:\n    mac: m\n", .yaml)
-        let dotenv = try read(text.replacingOccurrences(of: ": ENC", with: "=ENC") + "sops_mac=m\n", .dotenv)
-        XCTAssertEqual(yaml, dotenv, line: line)
-        return yaml
-    }
-
-    func testCommentsNameTheNextVariable() throws {
-        for label in ["名称", "名字", "Name", "name", "NAME"] {
-            for colon in [":", "：", " : "] { XCTAssertEqual(try meta("# \(label)\(colon)甲\nA: ENC[x]\n"), ["甲|"], label + colon) }
-        }
-        for label in ["用途", "描述", "说明", "Purpose", "description"] {
-            for colon in [":", "："] { XCTAssertEqual(try meta("#\(label)\(colon) 做事 \nA: ENC[x]\n"), ["|做事"], label + colon) }
-        }
-        XCTAssertEqual(try meta("# 名称：甲\n# 用途：地址是 https://a：b\n# 轮换：每季度\n# 旧钥匙串：x\n# OLD: ENC[y]\n# 随手一写\nA: ENC[x]\n"), ["甲|地址是 https://a：b"])
-        XCTAssertEqual(try meta("# 用途：\nA: ENC[x]\n"), ["|"])
-        XCTAssertEqual(try meta("# 名称：甲\r\n# 用途：做事\r\nA: ENC[x]\r\n"), ["甲|做事"], "Windows line ends")
-        XCTAssertEqual(try meta("# 用途：剩下的\n# 用途：自己的\nA: ENC[x]\n"), ["|自己的"], "the nearest one counts")
-    }
-
-    func testCommentsNeverReachAnotherVariable() throws {
-        for gap in ["\n", "  \n", "\r\n", "B: ENC[y]\n"] {
-            XCTAssertEqual(try meta("# 名称：甲\n\(gap)A: ENC[x]\n").last, "|", gap.debugDescription)
-        }
-        let yaml = { (text: String) in try SopsKeyParser.contents(of: Data((text + "sops:\n    mac: m\n").utf8), format: .yaml).entries.map(\.meta.name) }
-        for gap in ["---\n", "...\n", "  # 缩进\n", "\t# x\n"] { XCTAssertEqual(try yaml("# 名称：甲\n\(gap)A: ENC[x]\n"), [nil], gap.debugDescription) }
-        XCTAssertEqual(try yaml("  # 名称：甲\nA: ENC[x]\n"), [nil], "indented")
-        XCTAssertEqual(try yaml("A: ENC[x] # 名称：甲\nB: ENC[y]\n"), [nil, nil])
+        let keys = { (text: String) in try SopsKeyParser.keys(in: Data((text + yaml).utf8), format: .yaml) }
+        for gap in ["---\n", "  # 缩进\n", "\t# x\n"] { XCTAssertEqual(try keys("# 名称：甲\n\(gap)A: ENC[x]\n"), ["A"], gap.debugDescription) }
+        XCTAssertEqual(try keys("A: ENC[x] # 名称：甲\nB: ENC[y]\n"), ["A", "B"])
         // Part of a value, not comments.
-        XCTAssertEqual(try yaml("A: \"x\n# 名称：甲\"\nB: ENC[y]\n"), [nil, nil])
-        XCTAssertEqual(try yaml("A: |\n  # 名称：甲\nB: ENC[y]\n"), [nil, nil])
-        XCTAssertEqual(try yaml("A: >\n  x\n# 名称：甲\nB: ENC[y]\n"), [nil, "甲"])
-    }
-
-    func testEncryptedCommentsAreSkipped() throws {
-        let encrypted = "#ENC[AES256_GCM,data:名称：x,type:comment]\n"
-        XCTAssertEqual(try meta("# 名称：甲\n\(encrypted)A: ENC[x]\n"), ["甲|"])
-        XCTAssertEqual(try meta("\(encrypted)A: ENC[x]\n"), ["|"])
-    }
-
-    /// Only line feeds end a line, so a comment cannot smuggle in one of another kind.
-    func testCommentsEndAtLineFeedsOnly() throws {
-        for (separator, code) in [("\u{2028}", "2028"), ("\u{0B}", "b"), ("\u{85}", "85"), ("\r", "d")] {
-            XCTAssertEqual(try meta("# 用途：a\(separator)# 名称：b\nA: ENC[x]\n"), ["|a\\u{\(code)}# 名称：b"], code)
-        }
-    }
-
-    func testOnlyTheCommentsOfOneVariableAreRemoved() throws {
-        let text = "# 开头\n# 名称：甲\n# 轮换：每季度\n# 用途：做事\nA: ENC[x]\n# 名称：乙\nB: ENC[y]\n\nsops:\n    mac: m\n"
-        let remove = { (key: String) in String(decoding: try SopsKeyParser.removingMeta(of: key, from: Data(text.utf8), format: .yaml), as: UTF8.self) }
-        XCTAssertEqual(try remove("A"), text.replacingOccurrences(of: "# 名称：甲\n", with: "").replacingOccurrences(of: "# 用途：做事\n", with: ""))
-        XCTAssertEqual(try remove("B"), text.replacingOccurrences(of: "# 名称：乙\n", with: ""))
-        XCTAssertEqual(try remove("C"), text)
+        for value in ["\"x\n# 名称：甲\"", "|\n  # 名称：甲", ">\n  x\n# 名称：甲"] { XCTAssertEqual(try keys("A: \(value)\nB: ENC[y]\n"), ["A", "B"], value) }
     }
 
     func testFormatFromPath() throws {

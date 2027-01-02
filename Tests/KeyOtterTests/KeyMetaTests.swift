@@ -97,13 +97,12 @@ final class KeyMetaTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(policy.meta.keys.sorted(), ["b.yaml"])
     }
 
-    func testEachFieldFallsBackByItself() throws {
-        let (saved, comment) = (try KeyMeta(name: "甲"), try KeyMeta(name: "乙", description: "说明"))
-        XCTAssertEqual(saved.filled(from: comment), try KeyMeta(name: "甲", description: "说明"))
-        XCTAssertEqual(KeyMeta().filled(from: comment), comment)
-        XCTAssertEqual(saved.filled(from: nil), saved)
-        XCTAssertEqual(MetaChange(try KeyMeta(name: "丙")).applied(to: comment), try KeyMeta(name: "丙", description: "说明"))
-        XCTAssertEqual(MetaChange(clearsDescription: true).applied(to: comment), try KeyMeta(name: "乙"))
+    func testEachFieldChangesByItself() throws {
+        let current = try KeyMeta(name: "乙", description: "说明")
+        XCTAssertEqual(MetaChange().applied(to: current), current)
+        XCTAssertEqual(MetaChange(try KeyMeta(name: "丙")).applied(to: current), try KeyMeta(name: "丙", description: "说明"))
+        XCTAssertEqual(MetaChange(try KeyMeta(description: "新")).applied(to: current), try KeyMeta(name: "乙", description: "新"))
+        XCTAssertEqual(MetaChange(clearsDescription: true).applied(to: current), try KeyMeta(name: "乙"))
     }
 }
 
@@ -208,7 +207,7 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         try startService()
         try createCommentedVault("a.yaml", demo)
         let client = AgentClient(socketPath: store.socketPath) { _ in true }
-        for (key, risk) in [("TWO", RiskLevel?.none), ("NEW", nil), ("URL", .config)] {
+        for (key, risk) in [("ONE", RiskLevel?.none), ("TWO", nil), ("NEW", nil), ("URL", .config)] {
             let response = try client.send(.set(file: personal + "/a.yaml", key: key, value: "v", meta: nil, risk: risk, hints: RequestHints()))
             guard case .failure(let message) = response else { return XCTFail("\(response)") }
             XCTAssertTrue(message.contains("--name"), message)
@@ -216,35 +215,29 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         XCTAssertEqual(prompts, 0)
     }
 
-    func testCommentsStandInForMissingNames() throws {
+    func testCommentsInAVaultAreNotNames() throws {
         try startService()
-        try createCommentedVault("a.yaml", demo)
-        XCTAssertEqual(try cli("keys", "--file", "a.yaml").stdout, "ONE\nTWO\n")
-        XCTAssertEqual(try cli("keys", "--file", "a.yaml", "--desc").stdout, "ONE\t旧名\t旧用途\nTWO\t\t只有用途\n")
-        XCTAssertEqual(try meta("--file", "a.yaml", "ONE").stdout, "名称：旧名（文件注释）\n描述：旧用途（文件注释）\n")
-        XCTAssertEqual(try meta("--file", "a.yaml", "TWO").stdout, "名称：未填写\n描述：只有用途（文件注释）\n")
+        for file in ["a.yaml", "a.env"] {
+            try createCommentedVault(file, file == "a.yaml" ? demo : demo.replacingOccurrences(of: ": ", with: "="))
+            let before = prompts
+            XCTAssertEqual(try cli("keys", "--file", file).stdout, "ONE\nTWO\n")
+            XCTAssertEqual(try cli("keys", "--file", file, "--desc").stdout, "ONE\t\t\nTWO\t\t\n")
+            for key in ["ONE", "TWO"] { XCTAssertEqual(try meta("--file", file, key).stdout, "名称：未填写\n描述：未填写\n") }
+            assertFails(try set("ONE", file: file, value: "new"), 1, "--name")
+            assertFails(try set("ONE", "--desc", "x", file: file, value: "new"), 1, "--name")
+            XCTAssertEqual(prompts, before, "not worth a prompt")
+            XCTAssertEqual(try set("ONE", "--name", "新名", file: file, value: "new").stderr, "")
+            XCTAssertEqual(presented.values.last?.vaults.first?.meta, ["ONE": try KeyMeta(name: "新名")])
+            XCTAssertEqual(try saved("ONE", file: file), try KeyMeta(name: "新名"), "nothing is copied from the comments")
+            XCTAssertEqual(try meta("--file", file, "ONE").stdout, "名称：新名\n描述：未填写\n")
 
-        // A name in a comment counts.
-        XCTAssertEqual(try set("ONE", value: "new").stderr, "")
-        XCTAssertEqual(presented.values.last?.vaults.first?.meta, ["ONE": try KeyMeta(name: "旧名", description: "旧用途")])
-        XCTAssertNil(policyText())
-        assertFails(try set("TWO", value: "new"), 1, "--name")
-        assertFails(try set("TWO", "--desc", "x", value: "new"), 1, "--name")
-        XCTAssertEqual(try set("TWO", "--name", "新名", value: "new").stderr, "")
-        XCTAssertEqual(presented.values.last?.vaults.first?.meta, ["TWO": try KeyMeta(name: "新名", description: "只有用途")])
-        XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "新名"), "the description is not copied")
-        XCTAssertEqual(try meta("--file", "a.yaml", "TWO").stdout, "名称：新名（.keyotter.json）\n描述：只有用途（文件注释）\n")
-
-        // Reading never depends on a name.
-        try createCommentedVault("b.yaml", "BARE: v\n")
-        XCTAssertEqual(try cli("run", "--file", "a.yaml", "--file", "b.yaml", "--reason", "测试", "--", "/usr/bin/true").status, 0)
-        let shown = try XCTUnwrap(presented.values.last?.vaults)
-        XCTAssertEqual(shown.map(\.meta), [
-            ["ONE": try KeyMeta(name: "旧名", description: "旧用途"), "TWO": try KeyMeta(name: "新名", description: "只有用途")], [:]
-        ])
+            // Reading never depends on a name.
+            XCTAssertEqual(try cli("run", "--file", file, "--reason", "测试", "--", "/usr/bin/true").status, 0)
+            XCTAssertEqual(presented.values.last?.vaults.map(\.meta), [["ONE": try KeyMeta(name: "新名")]])
+        }
         let index = try service.quickFillIndex()
-        XCTAssertEqual(index.entries.map(\.displayName), ["旧名", "新名", nil])
-        XCTAssertEqual(index.search("只有").map(\.keyName), ["TWO"])
+        XCTAssertEqual(index.entries.map(\.displayName), ["新名", nil, "新名", nil])
+        XCTAssertEqual(index.search("用途").map(\.keyName), [])
     }
 
     func testNothingIsSavedUnlessTheValueIs() throws {
@@ -298,12 +291,12 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         }
         XCTAssertNil(policyText())
 
-        XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "乙", "--desc", "新说明").stdout, "名称：乙（.keyotter.json）\n描述：新说明（.keyotter.json）\n")
+        XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "乙", "--desc", "新说明").stdout, "名称：乙\n描述：新说明\n")
         XCTAssertEqual(try meta("--file", "a.yaml", "TWO", "--name", "丙").stderr, "")
         XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "丙", description: "新说明"))
         let cleared = try meta("--file", "a.yaml", "TWO", "--clear-desc")
-        XCTAssertEqual(cleared.stdout, "名称：丙（.keyotter.json）\n描述：只有用途（文件注释）\n")
-        XCTAssertTrue(cleared.stderr.contains("文件注释"), "says why there still is one")
+        XCTAssertEqual(cleared.stdout, "名称：丙\n描述：未填写\n")
+        XCTAssertEqual(cleared.stderr, "")
         XCTAssertEqual(try saved("TWO"), try KeyMeta(name: "丙"))
 
         XCTAssertEqual(try digest(), before)
@@ -347,21 +340,21 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
         for file in ["a.yaml", "a.env"] {
             if service == nil { try startService() }
             try createCommentedVault(file, file == "a.yaml" ? demo : demo.replacingOccurrences(of: ": ", with: "="))
+            XCTAssertEqual(try meta("--file", file, "ONE", "--name", "甲", "--desc", "说明").status, 0)
+            try RiskPolicy.update(in: personal) { $0.setMeta(try KeyMeta(description: "没有名称"), for: "TWO", in: file) }
             let shown = { (key: String) in try self.meta("--file", file, key).stdout }
             for level in ["asset", "standard", "config", "standard", "config"] {
                 XCTAssertEqual(try cli("risk", "--file", file, "ONE", level).status, 0, level)
-                let expected = try level == "config" || (saved("ONE", file: file)) != nil ? ".keyotter.json" : "文件注释"
-                XCTAssertEqual(try shown("ONE"), "名称：旧名（\(expected)）\n描述：旧用途（\(expected)）\n", level)
-                // sops leaves the comments of a deleted variable above the next one.
-                XCTAssertEqual(try shown("TWO"), "名称：未填写\n描述：只有用途（文件注释）\n", level)
+                XCTAssertEqual(try shown("ONE"), "名称：甲\n描述：说明\n", level)
+                // sops leaves the comments of a deleted variable above the next one, where they mean nothing either.
+                XCTAssertEqual(try shown("TWO"), "名称：未填写\n描述：没有名称\n", level)
             }
             let text = try String(contentsOfFile: personal + "/" + file, encoding: .utf8)
-            XCTAssertFalse(text.contains("旧名"))
-            XCTAssertTrue(text.contains("轮换：每季度"), "other comments are not ours to delete")
+            XCTAssertTrue(text.contains("轮换：每季度"), "comments are not ours to delete")
             // The last one takes the vault with it, but stays a variable.
             XCTAssertEqual(try cli("risk", "--file", file, "TWO", "config").status, 0)
             XCTAssertFalse(FileManager.default.fileExists(atPath: personal + "/" + file))
-            XCTAssertEqual(try saved("TWO", file: file), try KeyMeta(description: "只有用途"))
+            XCTAssertEqual(try saved("TWO", file: file), try KeyMeta(description: "没有名称"))
         }
     }
 
@@ -379,8 +372,9 @@ final class KeyMetaEndToEndTests: MultiKeyTestCase {
     func testLevelRequestsShowNames() throws {
         try startService(deciding: .deny)
         try createCommentedVault("prod.yaml", demo)
+        XCTAssertEqual(try meta("--file", "prod.yaml", "ONE", "--name", "甲").status, 0)
         _ = try cli("risk", "--file", "prod.yaml", "ONE", "standard")
-        XCTAssertEqual(presented.values.last?.vaults.first?.meta["ONE"]?.name, "旧名")
+        XCTAssertEqual(presented.values.last?.vaults.first?.meta["ONE"]?.name, "甲")
         XCTAssertEqual(presented.values.last?.vaults.first?.assetKeys, ["ONE"])
         XCTAssertEqual(try set("URL", "--risk", "config", "--name", "地址", file: "prod.yaml").status, 0)
         _ = try cli("risk", "--file", "prod.yaml", "URL", "standard")
@@ -453,16 +447,10 @@ final class KeyMetaWindowTests: XCTestCase {
         }
     }
 
-    func testHostileTextStaysHarmless() throws {
-        // Whatever gets here has been through `KeyMeta`, but the window does not rely on it.
-        let comment = KeyMeta(comment: (String(repeating: "\u{202E}很长", count: 500), String(repeating: "x\u{2028}", count: 500)))
-        XCTAssertEqual(comment.name?.unicodeScalars.count, 60)
-        XCTAssertTrue(comment.name?.hasPrefix("\\u{202e}很长") == true)
-        XCTAssertTrue(comment.name?.hasSuffix("…") == true)
-        XCTAssertEqual(comment.description?.unicodeScalars.count, 200)
-        XCTAssertNoThrow(try KeyMeta(name: comment.name, description: comment.description), "can be saved as it is")
-        let long = VaultSummary(path: "/v/a.yaml", keys: [String(repeating: "LONG_", count: 60)], meta: [String(repeating: "LONG_", count: 60): comment])
-        XCTAssertLessThan(height([long]), 780)
+    func testTheLongestTextsFit() throws {
+        let meta = try KeyMeta(name: String(repeating: "很", count: 60), description: String(repeating: "长", count: 200))
+        let key = String(repeating: "LONG_", count: 60)
+        XCTAssertLessThan(height([VaultSummary(path: "/v/a.yaml", keys: [key], meta: [key: meta])]), 780)
     }
 
     func testOverviewCountsEveryVariable() throws {

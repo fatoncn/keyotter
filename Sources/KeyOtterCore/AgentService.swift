@@ -718,7 +718,7 @@ public final class AgentService: @unchecked Sendable {
     private static func summary(
         of vault: VaultFile, _ keys: [String], _ levels: FileRisk, in binding: VaultBinding?, meta: MetaChange = MetaChange(), risk: RiskLevel? = nil
     ) -> VaultSummary {
-        let shown = keys.map { ($0, meta.applied(to: levels.meta(of: $0, in: vault))) }.filter { !$0.1.isEmpty }
+        let shown = keys.map { ($0, meta.applied(to: levels.meta(of: $0))) }.filter { !$0.1.isEmpty }
         return VaultSummary(
             path: vault.path, keys: keys, vaultName: binding?.name, meta: Dictionary(uniqueKeysWithValues: shown),
             assetKeys: Set(keys.filter { (risk ?? levels.level(of: $0)) == .asset })
@@ -748,7 +748,7 @@ public final class AgentService: @unchecked Sendable {
             let current = try reload(path, config, masterKey).file
             let value = try value(current)
             try SopsAdapter.validate(key: key, value: value)
-            try levels.moveToConfig(key, value, meta: meta, comment: current.comments[key]) { try sops.remove(current, key: key, secret: secret, broker: broker) }
+            try levels.moveToConfig(key, value, meta: meta) { try sops.remove(current, key: key, secret: secret, broker: broker) }
         }
         dropOutdatedGrants(for: path, config: config)
     }
